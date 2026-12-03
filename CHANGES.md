@@ -1,3 +1,8 @@
+# v2.1.2 · 修复收纳框开机定位 / Organizer startup position
+
+- 修复开启开机自启后，收纳框先出现在屏幕左上角，过一会儿才回到设定位置的问题。现在会等待 Windows 工作区就绪，首次显示时就位于设定位置。
+- Fixed the organizer briefly appearing in the upper-left corner after signing in to Windows with automatic startup enabled. It now waits for the desktop work area and first appears at the configured position.
+
 # v2.1.1 · 收纳图标、右键菜单与任务栏修复 / Organizer and taskbar fixes
 
 - 收纳图标原先按悬停放大尺寸准备，静止时再次缩小，细线容易发虚。现在按实际像素准备常态图标，高分辨率图标缩小时保留更多细节。透明底板和背景透明度动画复用绘制结果，减少重复重绘。

@@ -4,7 +4,7 @@
 <p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>下载最新安装包</strong></a> · <a href="#功能展示">功能展示</a> · <a href="https://light-block-desktop.vercel.app/?lang=zh">产品官网</a> · <a href="README.en.md">English</a> · <a href="CHANGES.md">更新日志</a></p>
 
 
-**v2.1.1 正式版。** 收纳图标按实际显示尺寸绘制，右键优先打开收纳操作。修复搜索结果还原后收缩异常，以及收纳和桌面便签干扰任务栏显隐。
+**v2.1.2 正式版。** 修复开启开机自启后，收纳框先出现在屏幕左上角，过一会儿才回到设定位置的问题。现在会等待 Windows 工作区就绪，首次显示时就位于设定位置。
 
 ## 下载与安装
 

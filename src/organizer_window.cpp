@@ -116,7 +116,7 @@ struct Shelf {
     uint64_t generation{};
     int hovered{-1},pressed_tile{-1},scroll{},height{},target{};
     POINT pressed{};
-    RECT layout_work{};
+    RECT layout_work{},startup_work{};
     ULONGLONG animation{},opacity_tick{},change_started{};
     lb::motion::Spring height_motion,header_motion,opacity_motion;
     lb::desktop_surface::Buffer surface,content_black,content_white;
@@ -170,18 +170,35 @@ std::vector<std::wstring> desktop_roots() {
 int cell_size() { return metrics().cell_width; }
 int row_size() { return metrics().row_height; }
 int base_height() { return metrics().collapsed_height(); }
-RECT monitor_work() {
-    MONITORINFO info{sizeof info};GetMonitorInfoW(MonitorFromWindow(shelf.window,MONITOR_DEFAULTTOPRIMARY),&info);RECT work=info.rcWork;
+HMONITOR startup_monitor() {
+    POINT anchor{};
+    if(g_app.settings.organizer_custom_position)anchor={g_app.settings.organizer_x,g_app.settings.organizer_y};
+    return MonitorFromPoint(anchor,MONITOR_DEFAULTTOPRIMARY);
+}
+RECT monitor_work(HMONITOR monitor) {
+    MONITORINFO info{sizeof info};
+    RECT work{};
+    if(!GetMonitorInfoW(monitor,&info)||!IntersectRect(&work,&info.rcWork,&info.rcMonitor))return {};
     // GetWindowRect remains valid while our helper hides the bar with an empty
     // region. No synchronous Explorer IPC or system work-area writes here.
     for(auto name:{L"Shell_TrayWnd",L"Shell_SecondaryTrayWnd"})for(HWND bar=nullptr;(bar=FindWindowExW(nullptr,bar,name,nullptr));){RECT bounds{};if(GetWindowRect(bar,&bounds))work=reserve_taskbar(work,info.rcMonitor,bounds);}
     return work;
 }
+RECT monitor_work(){
+    if(g_app.settings.organizer_custom_position&&!shelf.dragging)return monitor_work(startup_monitor());
+    return monitor_work(MonitorFromWindow(shelf.window,MONITOR_DEFAULTTOPRIMARY));
+}
 int width(RECT work) { size_t count=shelf.model?(g_app.settings.organizer_view==2?shelf.model->groups.size()+shelf.views.pinned_count(*shelf.model):shelf.views.list(*shelf.model,g_app.settings.organizer_view,L"",L"").size()):10;int cells=std::clamp(int(count)+1,4,11);return std::max(1,std::min(cell_size()*cells+scaled(24),int(work.right-work.left)-scaled(32))); }
 int width(){return width(monitor_work());}
+RECT layout_bounds(RECT work,int height){
+    return shelf_bounds(work,width(work),height,g_app.settings.organizer_alignment,scaled(22),
+                       g_app.settings.organizer_custom_position!=0,g_app.settings.organizer_x,g_app.settings.organizer_y);
+}
 bool place(int height,RECT const* known_work=nullptr) {
     if(shelf.dragging&&shelf.moving) return false;
-    RECT work=known_work?*known_work:monitor_work(),bounds=shelf_bounds(work,width(work),height,g_app.settings.organizer_alignment,scaled(22),g_app.settings.organizer_custom_position!=0,g_app.settings.organizer_x,g_app.settings.organizer_y);
+    RECT work=known_work?*known_work:monitor_work();
+    if(IsRectEmpty(&work))return false;
+    RECT bounds=layout_bounds(work,height);
     RECT current{};GetWindowRect(shelf.window,&current);bool changed=!EqualRect(&current,&bounds);
     bool presented=false;
     if(changed&&known_work&&shelf.model){
@@ -193,7 +210,6 @@ bool place(int height,RECT const* known_work=nullptr) {
     if(changed&&!presented){if(floating_preview()||shelf.fixture)SetWindowPos(shelf.window,HWND_TOP,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,SWP_NOACTIVATE|SWP_NOREDRAW);else lb::desktop_layer::place(shelf.window,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,SWP_NOREDRAW);}
     shelf.height=bounds.bottom-bounds.top;shelf.layout_work=work;position_edits();
     if(changed&&!presented)InvalidateRect(shelf.window,nullptr,FALSE);
-    if(!shelf.fixture&&!IsWindowVisible(shelf.window))ShowWindow(shelf.window,SW_SHOWNA);
     return presented;
 }
 LRESULT CALLBACK outside_click(int code,WPARAM wp,LPARAM lp) {
@@ -552,6 +568,7 @@ void rebuild_loose() {
     std::unordered_map<std::wstring,Entry const*> pending;
     for(auto const& entry:shelf.model->entries)if(entry.loose)pending.emplace(entry.path,&entry);
     RECT work=monitor_work();
+    if(IsRectEmpty(&work))return;
     int loose_width=std::max(scaled(184),cell_size()),loose_height=row_size()+scaled(30);
     std::erase_if(shelf.loose,[&](auto const& item){
         auto found=pending.find(item->path);
@@ -670,7 +687,7 @@ LRESULT CALLBACK shelf_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
             if(finish_file_rename()&&shelf.stopping&&shutdown()&&g_app.settings.organizer_enabled) configure();
         }
         else if(wp==5){KillTimer(window,5);if(interaction_busy())SetTimer(window,5,200,nullptr);else {rebuild_loose();schedule_collect();reflow();}}
-        else if(wp==6&&!interaction_busy()){auto work=monitor_work();if(!EqualRect(&work,&shelf.layout_work))reflow();if(!shelf.fixture&&!floating_preview()){auto host=lb::desktop_layer::host();lb::desktop_layer::maintain(window,host);for(auto const& item:shelf.loose)lb::desktop_layer::maintain(item->window,host);}}return 0;
+        else if(wp==6&&!interaction_busy()){auto work=monitor_work();if(!IsRectEmpty(&work)&&!EqualRect(&work,&shelf.layout_work))reflow();if(!shelf.fixture&&!floating_preview()){auto host=lb::desktop_layer::host();lb::desktop_layer::maintain(window,host);for(auto const& item:shelf.loose)lb::desktop_layer::maintain(item->window,host);}}return 0;
     case changed_message:if(wp==shelf.token)desktop_changed();return 0;
     case WM_APP+93:{
         std::set<std::wstring> ready;
@@ -702,7 +719,8 @@ LRESULT CALLBACK shelf_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     case WM_DESTROY:RemovePropW(window,lb::desktop_layer::surface_property);if(shelf.scan){shelf.scan->cancelled=true;shelf.scan.reset();}KillTimer(window,9);shelf.views={};shelf.painted={};for(auto timer:{1,2,3,4,5,6,7,8})KillTimer(window,timer);if(shelf.search)DestroyWindow(std::exchange(shelf.search,nullptr));if(shelf.editor)DestroyWindow(std::exchange(shelf.editor,nullptr));shelf.surface.clear();shelf.content_black.clear();shelf.content_white.clear();shelf.plates.clear();shelf.search_alpha=-1;if(shelf.edit_brush)DeleteObject(std::exchange(shelf.edit_brush,nullptr));shelf.icons.stop();if(shelf.outside) UnhookWindowsHookEx(std::exchange(shelf.outside,nullptr));shelf.window=nullptr;shelf.search=nullptr;shelf.editor=nullptr;shelf.editor_anchor=nullptr;shelf.editing_file=false;shelf.editing_entry.clear();shelf.drag_entry.clear();shelf.drag_group.clear();shelf.drag_groups=shelf.drag_started=shelf.dragging=shelf.menu=false;for(auto font:{shelf.font,shelf.small,shelf.heading})if(font)DeleteObject(font);shelf.font=shelf.small=shelf.heading=nullptr;shelf.hovers.clear();return 0;
     }return DefWindowProcW(window,message,wp,lp);
 }
-bool show_shelf(std::vector<RootListing> const* initial=nullptr) {
+bool show_shelf(RECT work,std::vector<RootListing> const* initial=nullptr) {
+    if(IsRectEmpty(&work))return false;
     wchar_t layer_fixture[2]{};shelf.layer_preview=shelf.preview&&GetEnvironmentVariableW(L"LIGHTBLOCK_ORGANIZER_LAYER_FIXTURE",layer_fixture,2)&&layer_fixture[0]==L'1';
     ++shelf.generation;
     shelf.model=std::make_unique<Model>(g_app.data);
@@ -716,10 +734,29 @@ bool show_shelf(std::vector<RootListing> const* initial=nullptr) {
     if(!loaded)return false;
     shelf.dpi=GetDpiForSystem();shelf_fonts();
     WNDCLASSW cls{};cls.hInstance=g_app.instance;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.lpfnWndProc=shelf_proc;cls.lpszClassName=L"LightBlockDesktopNative.Organizer";RegisterClassW(&cls);cls.style=CS_DBLCLKS;cls.lpfnWndProc=loose_proc;cls.lpszClassName=L"LightBlockDesktopNative.LooseIcon";RegisterClassW(&cls);
-    HWND window=CreateWindowExW((floating_preview()?WS_EX_APPWINDOW:WS_EX_TOOLWINDOW)|WS_EX_LAYERED,L"LightBlockDesktopNative.Organizer",tr(L"轻块桌面 · 收纳",L"Light Block Desktop · Organizer"),WS_POPUP,0,0,scaled(1050),base_height(),floating_preview()?nullptr:GetShellWindow(),nullptr,g_app.instance,nullptr);
+    RECT bounds=layout_bounds(work,base_height());
+    HWND window=CreateWindowExW((floating_preview()?WS_EX_APPWINDOW:WS_EX_TOOLWINDOW)|WS_EX_LAYERED,L"LightBlockDesktopNative.Organizer",tr(L"轻块桌面 · 收纳",L"Light Block Desktop · Organizer"),WS_POPUP,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,floating_preview()?nullptr:GetShellWindow(),nullptr,g_app.instance,nullptr);
     if(!window) return false;
     if(UINT dpi=GetDpiForWindow(window);dpi&&dpi!=shelf.dpi){shelf.dpi=dpi;shelf_fonts();}
-    shelf.enabled=true;shelf.expanded=false;shelf.mouse_inside=false;shelf.header_motion.reset(0);shelf.height_motion.reset(base_height());shelf.group.clear();appearance(window,scaled(36));place(base_height());SetTimer(window,6,750,nullptr);rebuild_loose();schedule_collect();arrival_anchor.valid=false;if(!shelf.fixture&&!shelf.outside)shelf.outside=SetWindowsHookExW(WH_MOUSE_LL,outside_click,g_app.instance,0);shelf.watcher.start(shelf.roots,window,changed_message,shelf.token);desktop_changed();return true;
+    shelf.expanded=false;shelf.mouse_inside=false;shelf.header_motion.reset(0);shelf.target=base_height();shelf.height_motion.reset(shelf.target);shelf.group.clear();
+    appearance(window,scaled(36));
+    bounds=layout_bounds(work,shelf.target);
+    RECT client{0,0,bounds.right-bounds.left,bounds.bottom-bounds.top};
+    POINT origin{bounds.left,bounds.top};
+    // Prepare the actual pixels and their screen destination while still hidden.
+    // A layout or DPI message alone must never reveal a partially initialized shelf.
+    if(!render_frame(window,client,client,false,&origin)){
+        DestroyWindow(window);return false;
+    }
+    RECT current_work=monitor_work(startup_monitor());
+    if(!EqualRect(&work,&current_work)){DestroyWindow(window);return false;}
+    shelf.height=client.bottom;shelf.layout_work=work;position_edits();
+    HWND after=floating_preview()||shelf.fixture?HWND_TOP:lb::desktop_layer::anchor(window,lb::desktop_layer::host());
+    UINT flags=SWP_NOACTIVATE|SWP_NOOWNERZORDER|(shelf.fixture?0:SWP_SHOWWINDOW);
+    if(!SetWindowPos(window,after,bounds.left,bounds.top,client.right,client.bottom,flags)){
+        DestroyWindow(window);return false;
+    }
+    shelf.enabled=true;SetTimer(window,6,750,nullptr);rebuild_loose();schedule_collect();arrival_anchor.valid=false;if(!shelf.fixture&&!shelf.outside)shelf.outside=SetWindowsHookExW(WH_MOUSE_LL,outside_click,g_app.instance,0);shelf.watcher.start(shelf.roots,window,changed_message,shelf.token);desktop_changed();return true;
 }
 bool can_show_shelf(){
     return g_app.settings.organizer_enabled&&!g_app.close_requested&&!shelf.stopping&&!shelf.session_suspended&&shelf.ready;
@@ -728,6 +765,16 @@ void acknowledge_shelf(){
     if(!shelf.fixture)UpdateWindow(shelf.window);
     SetEvent(shelf.ready.get());shelf.retry_seconds=0;
     SetTimer(g_app.window,17,1500,nullptr);
+}
+void finish_startup_scan(RECT work) {
+    // The icon lease's existing timer samples the shell without blocking logon.
+    // Keep Explorer's icons available across missing or changing work areas.
+    if(can_show_shelf()&&(IsRectEmpty(&work)||!EqualRect(&work,&shelf.startup_work))){
+        shelf.startup_work=work;return;
+    }
+    auto scan=std::move(shelf.startup_scan);
+    if(can_show_shelf()&&show_shelf(work,&scan->listing))acknowledge_shelf();
+    else if(shelf.stop)SetEvent(shelf.stop.get());
 }
 bool start_lease(bool restore_only) {
     auto ready_name=L"Local\\LightBlockNative.ShelfReady."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(shelf.token+1);
@@ -757,7 +804,7 @@ bool configure(bool preview) {
     if(shelf.lease&&WaitForSingleObject(shelf.lease.get(),0)!=WAIT_OBJECT_0) { if(!g_app.settings.organizer_enabled&&!shelf.preview) shutdown();else if(shelf.window) { reflow();rebuild_loose();appearance(shelf.window,scaled(26));schedule_collect();InvalidateRect(shelf.window,nullptr,FALSE); }return true; }
     shelf.stopping=false;
     if(shelf.window) { if(!g_app.settings.organizer_enabled&&!preview) return shutdown();reflow();rebuild_loose();appearance(shelf.window,scaled(26));schedule_collect();InvalidateRect(shelf.window,nullptr,FALSE);return true; }
-    shelf.preview=preview;if(preview) return show_shelf();
+    shelf.preview=preview;if(preview) return show_shelf(monitor_work(startup_monitor()));
     std::error_code error;
     bool restore=std::filesystem::exists(std::filesystem::path(g_app.data)/L"native-desktop-icons.json",error);
     if(!g_app.settings.organizer_enabled&&!restore) return true;
@@ -806,10 +853,7 @@ void tick(UINT timer) {
         if(restart&&g_app.settings.organizer_enabled) configure();
         else if(g_app.settings.organizer_enabled||(recover&&code)) retry_after_shell_settles();
     }else if(shelf.startup_scan&&shelf.startup_scan->done){
-        auto scan=std::move(shelf.startup_scan);
-        // Explorer keeps its icons visible until a complete shelf is ready.
-        if(can_show_shelf()&&show_shelf(&scan->listing))acknowledge_shelf();
-        else if(shelf.stop)SetEvent(shelf.stop.get());
+        finish_startup_scan(monitor_work(startup_monitor()));
     }
 }
 void desktop_changed() { if(shelf.window){++shelf.change_serial;auto now=GetTickCount64();if(!shelf.change_started)shelf.change_started=now;SetTimer(shelf.window,2,now-shelf.change_started>=1000?1:250,nullptr);} }
@@ -856,8 +900,9 @@ bool message(UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_APP+90) {
         if(!can_show_shelf()){
             if(shelf.stop)SetEvent(shelf.stop.get());
-        }else if(shelf.window)acknowledge_shelf();
+        }else if(shelf.window){if(shelf.enabled)acknowledge_shelf();}
         else if(!shelf.startup_scan){
+            shelf.startup_work={};
             shelf.roots=desktop_roots();
             shelf.startup_scan=begin_scan(shelf.roots);
             if(!shelf.startup_scan&&shelf.stop)SetEvent(shelf.stop.get());
@@ -1084,10 +1129,12 @@ static bool startup_scan_test(){
     auto data=std::wstring(g_app.data);auto previous_window=g_app.window;
     auto fixture=shelf.fixture;auto stopping=shelf.stopping;auto enabled=shelf.enabled;
     auto roots=shelf.roots;auto dpi=shelf.dpi;
+    auto settings=g_app.settings;
     scope_exit restore([&]{
         shelf.watcher.stop();if(shelf.window)DestroyWindow(shelf.window);
         shelf.startup_scan.reset();shelf.model.reset();shelf.ready.reset();shelf.lease.reset();shelf.stop.reset();
         shelf.fixture=fixture;shelf.stopping=stopping;shelf.enabled=enabled;shelf.roots=std::move(roots);shelf.dpi=dpi;
+        g_app.settings=settings;shelf.startup_work={};
         if(g_app.window)DestroyWindow(g_app.window);g_app.window=previous_window;
         StringCchCopyW(g_app.data,LB_PATH,data.c_str());
     });
@@ -1097,6 +1144,9 @@ static bool startup_scan_test(){
     shelf.ready.reset(CreateEventW(nullptr,TRUE,FALSE,nullptr));shelf.stop.reset(CreateEventW(nullptr,TRUE,FALSE,nullptr));
     shelf.lease.reset(CreateEventW(nullptr,TRUE,FALSE,nullptr));shelf.roots={desktop.wstring()};
     if(!shelf.ready||!shelf.stop||!shelf.lease||!g_app.window)return false;
+    g_app.settings.organizer_custom_position=0;
+    RECT work=monitor_work(startup_monitor());
+    if(IsRectEmpty(&work))return false;
     auto wait=[](auto const& job){
         auto until=GetTickCount64()+3000;
         while(job&&!job->done&&GetTickCount64()<until)Sleep(2);
@@ -1104,16 +1154,32 @@ static bool startup_scan_test(){
     };
     shelf.startup_scan=begin_scan({(directory/L"Offline").wstring()});
     if(!wait(shelf.startup_scan))return false;
+    shelf.startup_work={};
+    tick(17);
     tick(17);
     if(shelf.window||WaitForSingleObject(shelf.ready.get(),0)!=WAIT_TIMEOUT||
        WaitForSingleObject(shelf.stop.get(),0)!=WAIT_OBJECT_0)return false;
-    for(int cycle=0;cycle<3;++cycle){
+    for(int cycle=0;cycle<4;++cycle){
         ResetEvent(shelf.stop.get());ResetEvent(shelf.ready.get());shelf.stopping=false;
+        g_app.settings.organizer_alignment=cycle%3;
+        g_app.settings.organizer_custom_position=cycle==3;
+        g_app.settings.organizer_x=work.left+18;g_app.settings.organizer_y=work.top+37;
         shelf.roots={desktop.wstring()};shelf.startup_scan=begin_scan(shelf.roots);
         if(!wait(shelf.startup_scan))return false;
+        shelf.startup_work={};
+        RECT transient=work;
+        transient.bottom-=32;
+        for(RECT pending:{RECT{},transient,RECT{},work}){
+            finish_startup_scan(pending);
+            if(!shelf.startup_scan||shelf.window||WaitForSingleObject(shelf.ready.get(),0)!=WAIT_TIMEOUT||
+               WaitForSingleObject(shelf.stop.get(),0)!=WAIT_TIMEOUT)return false;
+        }
         tick(17);
         if(!shelf.window||IsWindowVisible(shelf.window)||shelf.outside||
            WaitForSingleObject(shelf.ready.get(),0)!=WAIT_OBJECT_0)return false;
+        RECT actual{},expected=layout_bounds(work,base_height());
+        if(!GetWindowRect(shelf.window,&actual)||!EqualRect(&actual,&expected)||
+           shelf.painted.cx!=actual.right-actual.left||shelf.painted.cy!=actual.bottom-actual.top)return false;
         if(!std::any_of(shelf.model->entries.begin(),shelf.model->entries.end(),[](auto const& e){return e.name==L"Visible.txt"&&!e.loose;}))return false;
         shutdown(); // The fake lease stays alive until its owner acknowledges stop.
         if(shelf.window||shelf.model||shelf.scan||shelf.surface.pixels()||WaitForSingleObject(shelf.stop.get(),0)!=WAIT_OBJECT_0)return false;
