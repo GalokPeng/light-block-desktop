@@ -47,7 +47,7 @@ class CaptureTools final:public QWidget {
     uintptr_t owner_;UiCaptureCallback callback_;UiCaptureState state_{};bool updating_{};
     QVBoxLayout* bars_;QFrame* picker_;QFrame* actions_;QFrame* crop_bar_;QToolButton* crop_;QWidget* side_;QStackedWidget* panels_;
     std::map<int,QToolButton*> tools_;std::map<int,QWidget*> fields_;std::vector<QToolButton*> color_buttons_;
-    std::array<int,7> choices_{1,5,3,7,8,9,11};QToolButton *move_{},*undo_{},*redo_{},*pin_{},*record_{},*longshot_{},*copy_{},*save_{},*smart_{},*manual_{};
+    std::array<int,7> choices_{1,5,4,7,8,9,11};QToolButton *move_{},*undo_{},*redo_{},*pin_{},*record_{},*longshot_{},*copy_{},*save_{},*smart_{},*manual_{};
     int parameter_group_{-1};
     QString t(char const* zh,char const* en)const{return translated(state_,zh,en);}
     void send(int command,int value=0,QString const& text={}) { if(updating_)return;if(state_.cropping){if(command==CaptureClose)command=CaptureCropCancel;else if(command!=CaptureCropApply&&command!=CaptureCropCancel)return;}auto callback=callback_;auto owner=owner_;if(callback) callback(owner,command,value,ui::w(text)); }
@@ -66,7 +66,7 @@ class CaptureTools final:public QWidget {
         auto panel=strip();auto row=capture_ui::row(panel);panel->setProperty("captureGroup",group);
         if(group==0) { select_button(row,1);select_button(row,2);row->addWidget(divider());auto fill=new QCheckBox(t("填充","Fill"));row->addWidget(fill);fields_[CaptureFill]=fill;connect(fill,&QCheckBox::toggled,this,[this](bool v){send(CaptureFill,v);}); }
         if(group==1) {select_button(row,5);select_button(row,6);row->addWidget(divider());}
-        if(group==2) {select_button(row,3);select_button(row,4);row->addWidget(divider());}
+        if(group==2) {select_button(row,4);select_button(row,3);row->addWidget(divider());}
         if(group==5) {auto label=new QLabel(t("模式","Mode"));row->addWidget(label);auto mode=new capture_ui::ComboBox;mode->setEditable(false);mode->setProperty("captureMode",true);mode->setFixedWidth(100);mode->setAccessibleName(t("马赛克模式","Mosaic mode"));mode->addItem(t("框选","Region"),9);mode->addItem(t("涂抹","Brush"),10);row->addWidget(mode);label->setBuddy(mode);connect(mode,&QComboBox::currentIndexChanged,this,[this,mode]{send(CaptureSelectTool,mode->currentData().toInt());});row->addWidget(divider());}
         if(group==0||group==2) {auto line=new capture_ui::ComboBox;line->setEditable(false);line->setFixedWidth(82);line->addItem(t("实线","Solid"),0);line->addItem(t("虚线","Dashed"),1);line->setAccessibleName(t("线型","Line style"));line->setProperty("captureField",CaptureDash);row->addWidget(line);connect(line,&QComboBox::currentIndexChanged,this,[this,line]{send(CaptureDash,line->currentData().toInt());});}
         if(group==0||group==1||group==2||group==5) {auto width=choice(row,CaptureWidth,t("粗细","Width"),{1,2,3,4,6,8,10,12,16,20,24,32,36,48,64,80});width->setProperty("captureField",CaptureWidth);}
@@ -114,7 +114,7 @@ public:
     void refresh(UiCaptureState const& next) {
         if(next.mode<0){state_.mode=-1;side_->hide();hide();return;}
         updating_=true;state_=next;int group=state_.tool==1||state_.tool==2?0:state_.tool==5||state_.tool==6?1:state_.tool==3||state_.tool==4?2:state_.tool==7?3:state_.tool==8?4:state_.tool==9||state_.tool==10?5:state_.tool==11?6:-1;parameter_group_=group;
-        for(auto [g,b]:tools_){b->setChecked(group==g);if(g==group){choices_[g]=state_.tool;b->setIcon(icon(tool_key(state_.tool),g==0||g==1||g==2||g==5));b->setToolTip(tool_name(state_.tool,state_.english));}b->setEnabled(!(state_.mode==3&&g==5));if(g==5)b->setToolTip(state_.mode==3?t("视频标注暂不支持马赛克（截图可用）","Mosaic is available for screenshots, not video annotations"):tool_name(choices_[g],state_.english));}
+        for(auto [g,b]:tools_){b->setChecked(group==g);if(g==group){choices_[g]=state_.tool;b->setIcon(icon(tool_key(state_.tool),g==0||g==1||g==2||g==5));auto name=tool_name(state_.tool,state_.english);b->setToolTip(name);b->setAccessibleName(name);}b->setEnabled(!(state_.mode==3&&g==5));if(g==5)b->setToolTip(state_.mode==3?t("视频标注暂不支持马赛克（截图可用）","Mosaic is available for screenshots, not video annotations"):tool_name(choices_[g],state_.english));}
         picker_->setVisible(state_.mode==0);actions_->setVisible(state_.mode!=0&&!state_.cropping);crop_bar_->setVisible(state_.cropping);crop_->setVisible(state_.mode==2);panels_->setVisible(state_.mode!=0&&!state_.cropping&&group>=0&&group<7);if(group>=0&&group<7)panels_->setCurrentIndex(group);
         move_->setVisible(state_.mode==2||state_.mode==3);move_->setChecked(state_.tool==0);smart_->setChecked(state_.smart);manual_->setChecked(!state_.smart);undo_->setEnabled(state_.can_undo);redo_->setEnabled(state_.can_redo);record_->setVisible(state_.mode==1);longshot_->setVisible(state_.mode==1);copy_->setVisible(state_.mode!=3);save_->setVisible(state_.mode!=3);pin_->setIcon(icon(state_.mode==3?"done":"pin"));pin_->setToolTip(state_.mode==3?t("完成标注","Finish annotations"):t("贴到屏幕","Pin to screen"));
         auto value=[&](int field){switch(field){case CaptureWidth:return state_.width;case CaptureRadius:return state_.radius;case CaptureDash:return state_.dashed;case CaptureFontSize:return state_.font_size;case CaptureNumber:return state_.number;case CaptureBlockSize:return state_.block_size;default:return 0;}};
@@ -150,6 +150,19 @@ void fixture_callback(uintptr_t,int command,int value,wchar_t const*) {
 int tests(wchar_t const* directory){
     QString dir=ui::s(directory);QDir().mkpath(dir);Fixture fixture;auto& s=fixture.state;s.mode=1;s.tool=1;s.color=0x6868ff;s.width=4;s.font_size=24;s.number=1;s.block_size=14;s.can_undo=1;s.left=100;s.top=100;s.right=1000;s.bottom=540;wcscpy_s(s.font,L"Microsoft YaHei UI");
     QScopedValueRollback<Fixture*> test_scope(active_fixture,&fixture);fixture.id=create(0,fixture_callback,&s);auto id=fixture.id;bool ok=id!=0;auto p=instances[id];if(!p)return false;
+    auto click_tool=[&](char const* property,int number,int expected) {
+        for(auto b:p->findChildren<QToolButton*>()){
+            auto v=b->property(property);
+            if(!v.isValid()||v.toInt()!=number||!b->isVisible())continue;
+            b->click();
+            return s.tool==expected&&b->isChecked()&&b->accessibleName()==tool_name(expected,s.english);
+        }
+        return false;
+    };
+    ok=click_tool("captureMainGroup",1,5)&&p->snapshot(dir+"/capture-pencil.png")&&
+       click_tool("captureMainGroup",2,4)&&p->snapshot(dir+"/capture-arrow.png")&&
+       click_tool("captureTool",3,3)&&click_tool("captureMainGroup",1,5)&&click_tool("captureMainGroup",2,3)&&
+       click_tool("captureTool",4,4)&&ok;
     for(auto [tool,name]:{std::pair{1,"shapes"},std::pair{7,"text"},std::pair{9,"mosaic"},std::pair{8,"numbers"},std::pair{11,"eraser"},std::pair{0,"selection"}}){s.tool=tool;update(id,&s);qApp->processEvents();ok=p->snapshot(dir+"/capture-"+name+".png")&&p->checks()&&ok;}
     QComboBox *mosaic_mode=nullptr,*eraser_size=nullptr;QWidget *mosaic_width=nullptr,*mosaic_radius=nullptr;
     for(auto box:p->findChildren<QComboBox*>()){int group=box->parentWidget()->property("captureGroup").toInt();if(box->property("captureMode").toBool())mosaic_mode=box;if(group==6&&box->property("captureField").toInt()==CaptureWidth)eraser_size=box;if(group==5&&box->property("captureField").toInt()==CaptureWidth)mosaic_width=box;if(group==5&&box->property("captureField").toInt()==CaptureRadius)mosaic_radius=box;}

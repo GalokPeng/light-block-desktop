@@ -12,6 +12,26 @@ bool snapshots(QString const& directory) {
     struct SnapshotTheme {QString previous;~SnapshotTheme(){qApp->setStyleSheet(previous);}} fixture_theme{qApp->styleSheet()};
     qApp->setStyleSheet(fixture_theme.previous+"\n"+styleSheet());
     QDir().mkpath(directory);resize(1250,850);ensurePolished();root_->layout()->activate();QElapsedTimer wait;wait.start();while(wait.elapsed()<800) { qApp->processEvents(QEventLoop::AllEvents,20);QThread::msleep(5); }
+    if(qEnvironmentVariable("LIGHTBLOCK_TEST_SCOPE")=="taskbar"){
+        navigate(1);
+        auto page=pages_->widget(1);
+        for(auto section:page->findChildren<QToolButton*>())if(section->text()==t("原生任务栏","Native taskbar"))section->setChecked(true);
+        auto checkbox=[&](QString const& name)->QCheckBox* {
+            for(auto control:page->findChildren<QCheckBox*>())if(control->accessibleName()==name)return control;
+            return nullptr;
+        };
+        auto fill=checkbox(t("其他窗口铺满","Let windows fill the taskbar area"));
+        auto hide=checkbox(t("自动隐藏","Auto-hide the taskbar"));
+        bool ok=fill&&hide&&fill->isVisible()&&hide->isVisible()&&fill->isChecked()&&hide->isChecked()&&hide->isEnabled();
+        if(ok) {
+            fill->click();ok=!hide->isChecked()&&!hide->isEnabled();
+            hide->click();fill->click();ok=ok&&hide->isChecked()&&hide->isEnabled();
+            hide->click();fill->click();fill->click();ok=ok&&!hide->isChecked()&&hide->isEnabled();
+            hide->click();ok=ok&&fill->isChecked()&&hide->isChecked();
+        }
+        QFile report(directory+"/ui-checks.json");
+        return report.open(QIODevice::WriteOnly)&&report.write(QJsonDocument(QJsonObject{{"taskbar_switches",ok}}).toJson())>0&&ok;
+    }
     if(qEnvironmentVariable("LIGHTBLOCK_TEST_SCOPE")=="organizer"){
         navigate(1);auto area=qobject_cast<QScrollArea*>(pages_->widget(1));
         for(auto toggle:area->findChildren<QToolButton*>())if(toggle->isCheckable()&&toggle->arrowType()!=Qt::NoArrow)toggle->setChecked(true);

@@ -8,7 +8,11 @@ struct LayoutStatus {
     LONG appearance_revision,appearance_color,appearance_opacity,appearance_flags,appearance_radius,appearance_reserved;
 };
 static_assert(sizeof(LayoutStatus)==104);
-struct Control { LONG sequence,enabled,color,opacity,radius;ULONGLONG parent_created; };
+struct Control {
+    LONG sequence,enabled,color,opacity,radius;
+    ULONGLONG parent_created;
+    LONG expand_work_area,auto_hide;
+};
 void configure();
 bool has_session();
 bool transition_tests();

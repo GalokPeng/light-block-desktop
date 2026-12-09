@@ -78,7 +78,10 @@ inline void draw_icon(QPainter& painter, QString const& key, QColor color) {
     } else if (key == "full") {
         line({{10,4},{4,4},{4,10}}); line({{14,4},{20,4},{20,10}});
         line({{20,14},{20,20},{14,20}}); line({{10,20},{4,20},{4,14}});
-    } else if (key == "pen") { line({{4,16},{8,9},{12,15},{19,5}}); line({{15,5},{19,5},{20,9}}); }
+    } else if (key == "pen") {
+        line({{3,21},{4.5,15.5},{17,3},{21,7},{8.5,19.5},{3,21}});
+        line({{14,6},{18,10}});
+    }
     else if (key == "highlight") { line({{5,15},{15,5},{20,10},{10,20},{5,20},{5,15}}); line({{8,12},{13,17}}); line({{3,22},{15,22}}); }
     else if (key == "line") line({{4,19},{20,5}});
     else if (key == "arrow") { line({{4,19},{20,5}}); line({{13,5},{20,5},{20,12}}); }

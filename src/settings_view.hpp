@@ -9,6 +9,15 @@ void section_caption(int group) {
     wchar_t const* en[]={L"Playback and system",L"Desktop organizer",L"Native taskbar",L"Pointer",L"Capture and recording",L"Tool preferences"};
     auto caption=std::wstring(s_options.expanded[group]?L"⌄  ":L"›  ")+tr(zh[group],en[group]);SetWindowTextW(s_options.sections[group],caption.c_str());
 }
+void sync_taskbar_auto_hide() {
+    bool available=s_options.draft.taskbar_expand_work_area!=0;
+    for(UINT n=0;n<ARRAYSIZE(options);++n) {
+        if(options[n].offset!=offsetof(Settings,taskbar_auto_hide)) continue;
+        EnableWindow(s_options.controls[n],available);
+        EnableWindow(s_options.labels[n],available);
+        SendMessageW(s_options.controls[n],BM_SETCHECK,available&&s_options.draft.taskbar_auto_hide?BST_CHECKED:BST_UNCHECKED,0);
+    }
+}
 void place_options() {
     if(!s_options.window||!s_options.viewport) return;RECT client{};GetClientRect(s_options.window,&client);
     int width=client.right,height=std::max(option_px(80),int(client.bottom)-option_px(70));
@@ -92,6 +101,7 @@ LRESULT CALLBACK options_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         s_options.start=CreateWindowExW(0,L"BUTTON",tr(L"开始截屏",L"Start capture"),WS_CHILD|BS_OWNERDRAW|WS_TABSTOP,0,0,1,1,s_options.viewport,reinterpret_cast<HMENU>(13),g_app.instance,nullptr);
         s_options.status=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,0,0,1,1,window,nullptr,g_app.instance,nullptr);
         for(HWND child:{s_options.startup,s_options.night,s_options.save,s_options.start,s_options.status}) SendMessageW(child,WM_SETFONT,WPARAM(g_app.font),TRUE);
+        sync_taskbar_auto_hide();
         return 0;
     }
     case WM_SIZE:place_options();return 0;
@@ -107,7 +117,12 @@ LRESULT CALLBACK options_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         else if(id==12||id==IDOK) { if(apply()) SetWindowTextW(s_options.status,tr(L"设置已保存",L"Settings saved")); }
         else if(id==13) PostMessageW(g_app.window,WM_COMMAND,701,0);
         else if(id>=100&&id<100+int(ARRAYSIZE(options))) {
-            auto const& field=options[id-100];if(field.kind==COLOR) { static COLORREF colors[16];CHOOSECOLORW choose{sizeof choose};choose.hwndOwner=g_app.window;choose.rgbResult=COLORREF(get_value(&field));choose.lpCustColors=colors;choose.Flags=CC_FULLOPEN|CC_RGBINIT;if(ChooseColorW(&choose)) { set_value(&field,int(choose.rgbResult));wchar_t label[30];StringCchPrintfW(label,30,L"#%02X%02X%02X",GetRValue(choose.rgbResult),GetGValue(choose.rgbResult),GetBValue(choose.rgbResult));SetWindowTextW(s_options.controls[id-100],label); } }
+            auto const& field=options[id-100];
+            if(HIWORD(wp)==BN_CLICKED&&(field.offset==offsetof(Settings,taskbar_expand_work_area)||field.offset==offsetof(Settings,taskbar_auto_hide))) {
+                set_value(&field,SendMessageW(s_options.controls[id-100],BM_GETCHECK,0,0)==BST_CHECKED);
+                sync_taskbar_auto_hide();
+            }
+            if(field.kind==COLOR) { static COLORREF colors[16];CHOOSECOLORW choose{sizeof choose};choose.hwndOwner=g_app.window;choose.rgbResult=COLORREF(get_value(&field));choose.lpCustColors=colors;choose.Flags=CC_FULLOPEN|CC_RGBINIT;if(ChooseColorW(&choose)) { set_value(&field,int(choose.rgbResult));wchar_t label[30];StringCchPrintfW(label,30,L"#%02X%02X%02X",GetRValue(choose.rgbResult),GetGValue(choose.rgbResult),GetBValue(choose.rgbResult));SetWindowTextW(s_options.controls[id-100],label); } }
         }return 0;
     }
     case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:case WM_CTLCOLOREDIT:case WM_CTLCOLORLISTBOX:SetTextColor(HDC(wp),option_fg());SetBkColor(HDC(wp),option_bg());return LRESULT(s_options.brush);

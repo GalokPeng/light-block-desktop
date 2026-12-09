@@ -98,6 +98,18 @@ RecoveryLease::~RecoveryLease() {restore();}
 bool RecoveryLease::work(HWND bar,RECT before,RECT after) {if(!data_->initialize(bar)) return false;auto next=data_->record;if(!next.work) {next.before=before;next.after=after;next.work=true;}if(!save(data_->path,next)) return false;data_->record=next;return true;}
 bool RecoveryLease::region(HWND bar,int kind,RECT bounds) {if(!data_->initialize(bar)) return false;auto next=data_->record;if(!next.region) {next.region=true;next.region_present=kind!=ERROR;next.bounds=bounds;}if(!save(data_->path,next)) return false;data_->record=next;return true;}
 bool RecoveryLease::topmost(HWND bar) {if(!data_->initialize(bar)) return false;auto next=data_->record;next.topmost=true;if(!save(data_->path,next)) return false;data_->record=next;return true;}
+bool RecoveryLease::release_visibility() {
+    auto next=data_->record;
+    if(!next.region&&!next.topmost) return true;
+    next.region=false;next.topmost=false;
+    if(next.work) {
+        if(!save(data_->path,next)) return false;
+    }else {
+        std::error_code error;std::filesystem::remove(data_->path,error);
+        if(error) return false;
+    }
+    data_->record=next;return true;
+}
 bool RecoveryLease::restore() noexcept {try {if(!data_||!data_->initialized) return true;if(!finish(data_->path,data_->record,true)) return false;data_->record={};data_->initialized=false;return true;}catch(...) {return false;}}
 bool recovery_pending() {std::error_code error;return std::filesystem::exists(receipt(),error);}
 bool recover_visibility() noexcept {try {if(!recovery_pending()) return true;Record record;if(!load(receipt(),record)) return false;return finish(receipt(),record,false);}catch(...) {return false;}}

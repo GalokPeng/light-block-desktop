@@ -17,6 +17,7 @@
 #include "directory_watch_tests.hpp"
 #include "icon_cache.hpp"
 bool settings_display_tests();
+bool settings_taskbar_behavior_test();
 int settings_describe(int id,UiSetting* out);
 int settings_change(int id,int value);
 bool settings_runtime_tests();
@@ -209,6 +210,7 @@ int run_self_tests(const wchar_t *report) {
     check(lb::organizer::surface_tests((std::filesystem::path(g_app.data)/L"alpha-surface-fixture").wstring()),L"organizer-real-hwnd-alpha-resize-owned-search-unicode-cleanup");
     check(lb::motion::tests(),L"interruptible-motion-retains-velocity-reduced-motion-idle-settle");
     check(settings_patch_test(),L"single-setting-commit-retains-unrelated-state-and-rolls-back-save-failure");
+    check(settings_taskbar_behavior_test(),L"taskbar-split-modes-legacy-defaults-dependency-preference-and-reload");
     check(lb::recording::export_test((std::filesystem::path(g_app.data)/L"recording-fixture").wstring()),L"bundled-video-trim-and-two-gif-export-modes");
     check(lb::recording::audio::tests(std::filesystem::path(g_app.data)/L"recording-audio-fixture"),L"wasapi-timestamp-silence-overlap-and-synthetic-single-dual-audio-mux");
     check(lb::recording::audio::lifetime_tests(std::filesystem::path(g_app.data)/L"recording-audio-lifetime"),L"wasapi-blocked-prepare-release-bounded-self-owned-worker");

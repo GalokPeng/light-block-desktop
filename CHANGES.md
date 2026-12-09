@@ -1,3 +1,10 @@
+# v2.1.3 · 任务栏显隐与截屏标注 / Taskbar controls and screenshot annotations
+
+- 任务栏美化新增「其他窗口铺满」和「自动隐藏」两个开关，默认同时开启。截屏工具栏改用铅笔表示自由画笔，旁边的工具默认绘制直线箭头，也可切换为普通直线。
+- 关闭「其他窗口铺满」会恢复任务栏预留空间，并暂时停用自动隐藏。再次开启时恢复上次的自动隐藏偏好。
+- Taskbar styling now has separate controls for letting windows fill the taskbar area and automatically hiding the taskbar. Both default to on. In Capture, the pencil draws freehand and the adjacent tool draws a straight arrow by default, with a plain line available.
+- Turning off window expansion restores the reserved taskbar space. Turning it back on restores the previous auto-hide preference.
+
 # v2.1.2 · 修复收纳框开机定位 / Organizer startup position
 
 - 修复开启开机自启后，收纳框先出现在屏幕左上角，过一会儿才回到设定位置的问题。现在会等待 Windows 工作区就绪，首次显示时就位于设定位置。

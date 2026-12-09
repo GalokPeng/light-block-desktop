@@ -56,6 +56,7 @@ struct Settings {
     int organizer_icon_size,organizer_opacity,organizer_glass,icon_opacity;
     int organizer_custom_position,organizer_x,organizer_y;
     int taskbar_enabled,taskbar_radius,taskbar_opacity;
+    int taskbar_expand_work_area,taskbar_auto_hide;
     int cursor_theme,cursor_scale,cursor_particles,particle_style;
     int capture_enabled,capture_modifiers,capture_key,record_resolution,record_fps,record_lossless;
     int clipboard_enabled,notes_background,hotkeys_enabled,wallpaper_sound;

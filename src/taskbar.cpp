@@ -206,11 +206,22 @@ struct Visibility {
     void restore() {
         restore_region();if(topmost_changed && same()) SetWindowPos(bar,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);topmost_changed=false;work.restore();if(!recovery.restore()) log_line(L"Taskbar visibility recovery remains pending");else {region.hidden=false;region.saved.reset();}bar=nullptr;pid=0;
     }
-    void update(HWND current,RECT const& bounds,bool hide,bool reveal) {
+    bool expand(HWND current,RECT const& bounds,bool& focus_changed) {
         if(current!=bar || window_pid(current)!=pid) { restore();bar=current;pid=window_pid(current); }
-        APPBARDATA data{sizeof data};if(SHAppBarMessage(ABM_GETSTATE,&data)&ABS_AUTOHIDE) { restore();return; }
-        auto active=GetForegroundWindow();bool focus_changed=active!=foreground;foreground=active;if(focus_changed)work.next_check=0;
+        APPBARDATA data{sizeof data};if(SHAppBarMessage(ABM_GETSTATE,&data)&ABS_AUTOHIDE) { restore();return false; }
+        auto active=GetForegroundWindow();focus_changed=active!=foreground;foreground=active;
+        if(focus_changed) work.next_check=0;
         work.expand(bar,bounds,recovery);
+        return true;
+    }
+    void stop_auto_hide() {
+        revealed=false;
+        if(!region.restore(bar)) return;
+        if(topmost_changed&&!SetWindowPos(bar,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)) return;
+        topmost_changed=false;
+        recovery.release_visibility(); // On a write failure the next tick retries.
+    }
+    void update(RECT const& bounds,bool hide,bool reveal,bool focus_changed) {
         bool was_revealed=revealed;
         bool applied=region.apply(bar,bounds,hide,[&](int kind,RECT area){return recovery.region(bar,kind,area);});
         revealed=reveal&&applied;
@@ -253,7 +264,10 @@ void configure() {
         client.control=static_cast<Control*>(MapViewOfFile(client.mapping.get(),FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(Control)));if(!client.control) return;
     }
     FILETIME created{},exit{},kernel{},user{};GetProcessTimes(GetCurrentProcess(),&created,&exit,&kernel,&user);
-    InterlockedIncrement(&client.control->sequence);client.control->enabled=1;client.control->color=LONG(g_app.settings.taskbar_color);client.control->opacity=g_app.settings.taskbar_opacity;client.control->radius=g_app.settings.taskbar_radius;client.control->parent_created=(ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime;MemoryBarrier();InterlockedIncrement(&client.control->sequence);client.stopping=false;
+    InterlockedIncrement(&client.control->sequence);client.control->enabled=1;client.control->color=LONG(g_app.settings.taskbar_color);client.control->opacity=g_app.settings.taskbar_opacity;client.control->radius=g_app.settings.taskbar_radius;
+    client.control->expand_work_area=g_app.settings.taskbar_expand_work_area;
+    client.control->auto_hide=g_app.settings.taskbar_expand_work_area&&g_app.settings.taskbar_auto_hide;
+    client.control->parent_created=(ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime;MemoryBarrier();InterlockedIncrement(&client.control->sequence);client.stopping=false;
     if(client.process) return;
     wchar_t executable[LB_PATH*2+4],profile[LB_PATH*2+4],command[LB_PATH*4+200];quote_arg(executable,ARRAYSIZE(executable),g_app.exe);quote_arg(profile,ARRAYSIZE(profile),g_app.data);
     StringCchPrintfW(command,ARRAYSIZE(command),L"%s --taskbar-helper --parent-pid %lu --data-dir %s",executable,GetCurrentProcessId(),profile);
@@ -428,12 +442,16 @@ int helper_main(int argc,wchar_t **argv) {
         else {if(status.state==3||status.state==4) {log_line(L"taskbar layout stopped, state=%ld error=%ld",status.state,status.error);return ERROR_NOT_SUPPORTED;}if(epoch.expired(GetTickCount64(),15000)) {log_line(L"taskbar layout status timed out");return ERROR_TIMEOUT;}}
         // Layout reconstruction may briefly stop publishing geometry. Continue
         // visibility checks using the last layout instead of freezing hidden state.
+        if(!wanted.expand_work_area) {visibility.restore();continue;}
         status=last_layout;RECT bounds{};if(!GetWindowRect(bar,&bounds)||bounds.right<=bounds.left||bounds.bottom<=bounds.top) continue;
         MONITORINFO monitor{sizeof monitor};RECT screen=bounds;
         if(GetMonitorInfoW(MonitorFromWindow(bar,MONITOR_DEFAULTTOPRIMARY),&monitor)){
             screen=monitor.rcMonitor;LONG height=bounds.bottom-bounds.top;
             if(std::abs(bounds.bottom-screen.bottom)<=height){bounds.top=screen.bottom-height;bounds.bottom=screen.bottom;}
         }
+        bool focus_changed=false;
+        if(!visibility.expand(bar,bounds,focus_changed)) continue;
+        if(!wanted.auto_hide) {visibility.stop_auto_hide();continue;}
         RECT strip=bounds;
         if(status.host_width>0&&status.group_left>=0&&status.group_right>status.group_left&&status.group_right<=status.host_width) {
             double scale=double(bounds.right-bounds.left)/status.host_width;strip.left=bounds.left+LONG(std::lround(status.group_left*scale));strip.right=bounds.left+LONG(std::lround(status.group_right*scale));
@@ -444,7 +462,7 @@ int helper_main(int argc,wchar_t **argv) {
         // bottom-edge gesture can otherwise fall entirely between 120 ms ticks.
         if(!edge&&hovering&&!visibility.revealed)edge=recent_edge(cursor,screen);
         bool reveal=reveal_at_edge(coverage.covered,edge,hovering,visibility.revealed&&visibility.bar==bar);
-        visibility.update(bar,bounds,coverage.covered&&!reveal,reveal);
+        visibility.update(bounds,coverage.covered&&!reveal,reveal,focus_changed);
     }
     return 0;
     } catch(std::exception const&) { log_line(L"taskbar helper exception; restoring through RAII");return ERROR_NOT_SUPPORTED; }

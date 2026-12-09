@@ -281,7 +281,7 @@ void vector_tool(HDC dc,RECT const& rect,int id,COLORREF foreground,bool complet
     case 12:g.DrawEllipse(&pen,3.5f,3.5f,17.f,17.f);break;
     case 13:line(4,20,20,4);break;
     case 14:line(4,19,20,4);line(11,4,20,4);line(20,4,20,13);break;
-    case 15:{PointF points[]={{3,17},{7,10},{12,16},{17,6},{21,9}};g.DrawLines(&pen,points,5);break;}
+    case 15:{PointF points[]={{3,21},{4.5f,15.5f},{17,3},{21,7},{8.5f,19.5f},{3,21}};g.DrawLines(&pen,points,6);line(14,6,18,10);break;}
     case 16:{PointF points[]={{5,14},{13,4},{20,10},{12,20},{5,20},{5,14}};g.DrawLines(&pen,points,6);line(5,14,12,20);line(3,22,14,22);break;}
     case 17:line(4,4,20,4);line(12,4,12,21);line(9,21,15,21);break;
     case 18:g.DrawEllipse(&pen,2,2,20,20);line(10,8,12,6);line(12,6,12,18);line(9,18,15,18);break;

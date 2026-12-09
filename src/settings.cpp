@@ -49,7 +49,9 @@ static const Field options[]={
  F(0,wallpaper_sound,"视频壁纸声音","Video wallpaper sound",CHECK,0,1,"",""),
  F(4,record_system_audio,"录制系统声音","Record system audio",CHECK,0,1,"",""),
  F(4,record_microphone,"录制麦克风","Record microphone",CHECK,0,1,"",""),
- F(1,icon_opacity,"图标底板不透明度","Icon background opacity",SLIDER,0,100,"","")
+ F(1,icon_opacity,"图标底板不透明度","Icon background opacity",SLIDER,0,100,"",""),
+ F(2,taskbar_expand_work_area,"其他窗口铺满","Let windows fill the taskbar area",CHECK,0,1,"",""),
+ F(2,taskbar_auto_hide,"自动隐藏","Auto-hide the taskbar",CHECK,0,1,"","")
 };
 #undef F
 static struct { HWND window,viewport,sections[6],controls[ARRAYSIZE(options)],labels[ARRAYSIZE(options)],startup,night,save,start,status;HBRUSH brush;int page,family,scroll,content;bool expanded[6],startup_checked,startup_initial;UINT hotkey_id;Settings draft,baseline; } s_options;
@@ -216,6 +218,7 @@ static BOOL apply(void) {
         else if(f->kind==SLIDER) value=int(SendMessageW(control,TBM_GETPOS,0,0));
         else if(f->kind==COMBO) { value=int(SendMessageW(control,CB_GETCURSEL,0,0));if(f->offset==offsetof(Settings,monitor))value=int(SendMessageW(control,CB_GETITEMDATA,value,0));if(f->offset==offsetof(Settings,record_resolution)) value=resolutions[std::clamp(value,0,3)];if(f->offset==offsetof(Settings,record_fps)) value=rates[std::clamp(value,0,5)]; }
         else if(f->kind==HOTKEY) { WORD key=WORD(SendMessageW(control,HKM_GETHOTKEY,0,0));BYTE flags=HIBYTE(key);int mods=((flags&HOTKEYF_CONTROL)?MOD_CONTROL:0)|((flags&HOTKEYF_ALT)?MOD_ALT:0)|((flags&HOTKEYF_SHIFT)?MOD_SHIFT:0);value=LOBYTE(key)|(mods<<16);baseline|=s_options.baseline.capture_modifiers<<16; }
+        if(f->offset==offsetof(Settings,taskbar_auto_hide)&&!g_app.settings.taskbar_expand_work_area) continue;
         if(value==baseline) continue;
         if(!settings_change(int(n),value)) { SetWindowTextW(s_options.status,tr(L"此项未能应用，已保留原设置。",L"This change could not be applied; the previous value was retained."));return FALSE; }
         int actual=value;if(f->kind==HOTKEY) { actual=value&0xffff;s_options.baseline.capture_modifiers=(value>>16)&15; }
@@ -229,6 +232,9 @@ int settings_describe(int id,UiSetting* out) {
     if(!out) return 0;*out={};out->id=id;
     if(id==int(ARRAYSIZE(options))) { out->section=0;out->kind=CHECK;out->value=startup_enabled();StringCchCopyW(out->label,160,tr(L"开机启动",L"Start with Windows"));return 1; }
     if(id<0||id>=int(ARRAYSIZE(options))) return 0;auto const& field=options[id];out->section=field.page;out->kind=field.kind;out->low=field.low;out->high=field.high;memcpy(&out->value,reinterpret_cast<BYTE*>(&g_app.settings)+field.offset,sizeof(int));StringCchCopyW(out->label,160,tr(field.zh,field.en));StringCchCopyW(out->choices,800,tr(field.choices_zh,field.choices_en));
+    if(field.offset==offsetof(Settings,taskbar_auto_hide)&&!g_app.settings.taskbar_expand_work_area) {
+        out->disabled=1;out->value=0;
+    }
     if(field.kind==COMBO) {
         for(auto p=out->choices;*p;++p) if(*p==L'|') ++out->choice_count;if(*out->choices) ++out->choice_count;
         if(field.offset==offsetof(Settings,monitor)) {describe_displays(*out);return 1;}
@@ -240,6 +246,7 @@ int settings_change(int id,int value) {
     if(g_app.close_requested) return 0;
     if(id==int(ARRAYSIZE(options))) { bool ok=startup_set(value!=0);if(!ok) set_status(GetLastError()==ERROR_FILENAME_EXCED_RANGE?L"启动路径过长，请将软件放到较短的目录后再开启自启动。":L"开机启动未能更改",GetLastError()==ERROR_FILENAME_EXCED_RANGE?L"Startup command is too long. Move the app to a shorter folder first.":L"Startup could not be changed.");return ok; }
     if(id<0||id>=int(ARRAYSIZE(options))) return 0;auto const& field=options[id];Settings before=g_app.settings;Settings next=before;
+    if(field.offset==offsetof(Settings,taskbar_auto_hide)&&!before.taskbar_expand_work_area) return 0;
     if(field.kind==COMBO) { UiSetting description{};settings_describe(id,&description);if(std::find(description.choice_values,description.choice_values+description.choice_count,value)==description.choice_values+description.choice_count) return 0; }
     else if(field.kind!=HOTKEY&&(value<field.low||value>field.high)) return 0;
     if(field.kind==HOTKEY) { next.capture_key=value&0xffff;next.capture_modifiers=(value>>16)&15;if(!valid_capture_hotkey(UINT(next.capture_modifiers),UINT(next.capture_key))){set_status(L"请使用 Ctrl、Alt 或 Win 组合键；F12 和工具快捷键保留。",L"Use Ctrl, Alt or Win; F12 and tool shortcuts are reserved.");return 0;} }
@@ -258,7 +265,9 @@ int settings_change(int id,int value) {
     if(field.offset==offsetof(Settings,wallpaper_sound)){apply_wallpaper_audio();PostMessageW(g_app.window,WM_COMMAND,507,0);}
     // Commit one field. Never copy a stale page snapshot over asynchronous module state.
     if(field.page==1) { if(!lb::organizer::configure()&&g_app.settings.organizer_enabled) { g_app.settings.organizer_enabled=0;save_config();set_status(L"桌面收纳未能启动，原桌面保持不变",L"Organizer could not start. Your original desktop is unchanged.");return 0; } }
-    else if(field.page==2) lb::taskbar::configure();
+    else if(field.page==2) {
+        if(next.taskbar_enabled||before.taskbar_enabled) lb::taskbar::configure();
+    }
     else if(field.page==3) {
         if(field.offset==offsetof(Settings,cursor_theme)||field.offset==offsetof(Settings,cursor_color)||field.offset==offsetof(Settings,cursor_scale)) { if(!lb::pointer::configure()&&g_app.settings.cursor_theme) { g_app.settings.cursor_theme=0;save_config();set_status(L"指针美化未能启动，已保留系统指针",L"Pointer styling could not start. System cursors were retained.");return 0; } }
         else if(!lb::particles::configure()) { g_app.settings.cursor_particles=0;save_config();set_status(L"鼠标特效未能启动",L"Pointer effect could not start.");return 0; }
@@ -266,6 +275,29 @@ int settings_change(int id,int value) {
     else if(field.offset==offsetof(Settings,monitor)) player_settings_changed();
     else if(field.offset==offsetof(Settings,fit)||field.offset==offsetof(Settings,fullscreen_pause)||field.offset==offsetof(Settings,battery_pause)) player_refresh_settings();
     return 1;
+}
+bool settings_taskbar_behavior_test() {
+    const auto before=g_app.settings;
+    lb::scope_exit restore([&]{g_app.settings=before;save_config();});
+    // Simulate an existing profile from before the two settings were introduced.
+    if(!WritePrivateProfileStringW(L"taskbar",L"taskbar_expand_work_area",nullptr,g_app.config)||
+       !WritePrivateProfileStringW(L"taskbar",L"taskbar_auto_hide",nullptr,g_app.config)) return false;
+    load_config();g_app.settings.taskbar_enabled=0; // Do not acquire Explorer in a settings test.
+    int expand=-1,hide=-1;
+    for(unsigned n=0;n<ARRAYSIZE(options);++n) {
+        if(options[n].offset==offsetof(Settings,taskbar_expand_work_area)) expand=int(n);
+        if(options[n].offset==offsetof(Settings,taskbar_auto_hide)) hide=int(n);
+    }
+    auto state=[&](int fill,int preference){
+        UiSetting d{};
+        return g_app.settings.taskbar_expand_work_area==fill&&g_app.settings.taskbar_auto_hide==preference&&
+               settings_describe(hide,&d)&&d.disabled==!fill&&d.value==(fill&&preference);
+    };
+    if(expand<0||hide<0||!state(1,1)||!settings_change(expand,0)||settings_change(hide,0)||!state(0,1)) return false;
+    load_config();if(!state(0,1)||!settings_change(expand,1)||!state(1,1)||!settings_change(hide,0)||!state(1,0)) return false;
+    if(!settings_change(expand,0)||settings_change(hide,1)||!state(0,0)) return false;
+    load_config();if(!state(0,0)||!settings_change(expand,1)||!state(1,0)) return false;
+    load_config();return state(1,0)&&settings_change(hide,1)&&state(1,1);
 }
 bool settings_patch_test() {
     auto before=g_app.settings;auto draft=s_options.draft;wchar_t config[LB_PATH];StringCchCopyW(config,LB_PATH,g_app.config);lb::scope_exit restore([&]{g_app.settings=before;s_options.draft=draft;StringCchCopyW(g_app.config,LB_PATH,config);save_config();});

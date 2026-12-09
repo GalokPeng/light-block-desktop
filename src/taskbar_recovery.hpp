@@ -12,6 +12,7 @@ public:
     bool work(HWND bar,RECT before,RECT after);
     bool region(HWND bar,int previous_kind,RECT bounds);
     bool topmost(HWND bar);
+    bool release_visibility();
     bool restore() noexcept;
 };
 bool recovery_pending();
