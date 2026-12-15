@@ -94,7 +94,7 @@ class Surface final : public QWidget,public QAbstractNativeEventFilter {
         if(request_.desktop) {
             SYSTEM_POWER_STATUS power{};bool battery=request_.settings.battery_pause&&GetSystemPowerStatus(&power)&&power.ACLineStatus==0;
             bool paused=locked_||display_off_||battery||
-                (request_.settings.fullscreen_pause&&request_.fullscreen&&request_.fullscreen(uintptr_t(handle_),request_.settings.monitor));
+                (request_.fullscreen&&request_.fullscreen(uintptr_t(handle_),request_.settings.monitor));
             if(result_->ready&&paused!=auto_paused_) {auto_paused_=paused;playback();}
         }
         if(request_.embed&&result_->ready) {

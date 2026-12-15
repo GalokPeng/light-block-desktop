@@ -1,3 +1,4 @@
+#include "preferences.hpp"
 #include "lb.h"
 #include "json.h"
 #include "network.h"
@@ -23,7 +24,7 @@ static void prune_previews(uintmax_t budget=128*1024*1024){
     }catch(...){/* Cache cleanup must not interrupt downloading or playback. */}
 }
 static void report_download_result() {
-    prune_previews();
+    if(lb::prefs::number("autoClean",1,0,1))prune_previews(uintmax_t(lb::prefs::number("cacheMiB",256,32,8192))*1048576);
     if(SUCCEEDED(online.result)) {
         if(online.preview_job) set_status(L"预览文件已就绪，校验通过。",L"Preview file is ready and verified.");
         else set_status(L"壁纸下载并校验完成，可以应用到桌面。",L"Wallpaper downloaded and verified. You can apply it to your desktop.");
@@ -138,7 +139,15 @@ static DWORD WINAPI download_thread(void *unused) {
         if(CopyFileW(cached.c_str(),temporary.c_str(),FALSE)&&hash_file(temporary.c_str(),L"SHA1",actual,41)&&!_wcsicmp(actual,item->sha1)&&!InterlockedCompareExchange(&online.cancel,0,0))reused=MoveFileExW(temporary.c_str(),online.job_path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
         if(!reused)DeleteFileW(temporary.c_str());
     }
-    online.result=reused?S_OK:download_https(item->url,online.job_path,20000000,item->bytes,L"SHA1",item->sha1,&online.cancel,progress,NULL,stage_changed);
+    online.result=S_OK;
+    if(!reused)for(int attempt=0;attempt<3;++attempt){
+        if(attempt)for(int t=0;t<attempt*7&&!InterlockedCompareExchange(&online.cancel,0,0);++t)Sleep(100);
+        if(InterlockedCompareExchange(&online.cancel,0,0)){online.result=HRESULT_FROM_WIN32(ERROR_CANCELLED);break;}
+        online.result=download_https(item->url,online.job_path,20000000,item->bytes,L"SHA1",item->sha1,&online.cancel,progress,NULL,stage_changed);
+        if(SUCCEEDED(online.result)||online.result==E_ACCESSDENIED||online.result==E_INVALIDARG||
+           online.result==HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)||online.result==HRESULT_FROM_WIN32(ERROR_DISK_FULL))break;
+        log_line(L"catalog transfer attempt %d failed hr=0x%08lx",attempt+1,DWORD(online.result));
+    }
     if(SUCCEEDED(online.result)) { auto metadata=receipt(*item,online.job_path);if(!metadata.empty()) write_utf8_atomic((std::wstring(online.job_path)+L".verified").c_str(),metadata.c_str()); }
     PostMessageW(online.window?online.window:g_app.window,WM_ONLINE_DONE,0,0);return 0;
 }

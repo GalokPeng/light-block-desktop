@@ -1,3 +1,4 @@
+#include "preferences.hpp"
 #include "recording_audio.hpp"
 #include "network.h"
 #include <audioclient.h>
@@ -6,6 +7,9 @@
 #include <mutex>
 
 namespace lb::recording::audio {
+static std::atomic_int peaks[2];
+static std::atomic<ULONGLONG> measured[2];
+int level(bool system){return GetTickCount64()-measured[system].load()<250?peaks[system].load():0;}
 namespace {
 uint64_t qpc_time(){LARGE_INTEGER tick{},frequency{};QueryPerformanceCounter(&tick);QueryPerformanceFrequency(&frequency);return uint64_t((long double)tick.QuadPart*10000000.L/frequency.QuadPart);}
 void checked(HRESULT result){if(FAILED(result))throw winrt::hresult_error(result);}
@@ -35,7 +39,45 @@ public:
     }
     uint64_t frames() const{return frames_;}
 };
-struct Endpoint {winrt::com_ptr<IMMDevice> device;winrt::com_ptr<IAudioClient> client;winrt::com_ptr<IAudioCaptureClient> capture;Wave wave;DWORD rate{};bool running{};};
+struct Mixer {
+    bool system{},noise{},floating{};
+    int stride{},sample_bytes{2};float gain{1},envelope{1};unsigned rate{};
+    std::vector<BYTE> scratch;
+    BYTE const* process(BYTE const* data,UINT32 frames,bool silent){
+        if(silent||!data||!stride){peaks[system]=0;return nullptr;}
+        size_t bytes=size_t(frames)*stride;int step=sample_bytes;
+        auto sample=[&](size_t n){
+            if(floating){float x;memcpy(&x,data+n,4);return std::isfinite(x)?x:0.f;}
+            // WASAPI integer PCM is little endian, left-aligned in the container.
+            int32_t wide{};memcpy(reinterpret_cast<BYTE*>(&wide)+4-step,data+n,step);
+            return float(double(wide)/2147483648.);
+        };
+        auto meter=[&](float value){
+            peaks[system]=std::max(int(std::min(value,1.f)*100),level(system)*9/10);measured[system]=GetTickCount64();
+        };
+        float peak=0;
+        for(size_t n=0;n<bytes;n+=step)peak=std::max(peak,std::abs(sample(n)));
+        if(!noise&&gain==1.f){meter(peak);return data;}
+        scratch.resize(bytes);
+        float target=noise&&peak<.012f?.12f:1.f;
+        float smoothing=1.f-std::exp(-1.f/(rate*(target<envelope?.09f:.003f)));
+        float output=0;
+        for(size_t n=0;n<bytes;n+=step){
+            if(n%stride==0)envelope+=(target-envelope)*smoothing;
+            auto x=std::clamp(sample(n)*gain*envelope,-1.f,1.f);
+            output=std::max(output,std::abs(x));
+            if(floating)memcpy(scratch.data()+n,&x,4);
+            else{
+                double scale=double(1ULL<<(8*step-1));
+                auto scaled=int32_t(std::clamp(std::round(double(x)*scale),-scale,scale-1));
+                memcpy(scratch.data()+n,&scaled,step);
+            }
+        }
+        meter(output);
+        return scratch.data();
+    }
+};
+struct Endpoint {Mixer mix;winrt::com_ptr<IMMDevice> device;winrt::com_ptr<IAudioClient> client;winrt::com_ptr<IAudioCaptureClient> capture;Wave wave;DWORD rate{};bool running{};};
 class DeviceChanges final:public IMMNotificationClient{
     std::atomic<ULONG> refs_{1};bool system_,microphone_;
 public:
@@ -52,9 +94,20 @@ public:
 };
 void initialize(Endpoint& endpoint,bool system,std::filesystem::path const& path){
     winrt::com_ptr<IMMDeviceEnumerator> enumerator;checked(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,__uuidof(IMMDeviceEnumerator),enumerator.put_void()));
-    checked(enumerator->GetDefaultAudioEndpoint(system?eRender:eCapture,eConsole,endpoint.device.put()));
+    auto device=prefs::text(system?"outputDevice":"inputDevice");
+    if(device.empty())checked(enumerator->GetDefaultAudioEndpoint(system?eRender:eCapture,eConsole,endpoint.device.put()));
+    else checked(enumerator->GetDevice(device.c_str(),endpoint.device.put()));
     checked(endpoint.device->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,endpoint.client.put_void()));
     WAVEFORMATEX* format{};checked(endpoint.client->GetMixFormat(&format));scope_exit free_format([&]{CoTaskMemFree(format);});endpoint.rate=format->nSamplesPerSec;
+    auto& mix=endpoint.mix;mix.system=system;mix.rate=endpoint.rate;mix.stride=format->nBlockAlign;
+    auto tag=format->wFormatTag==WAVE_FORMAT_EXTENSIBLE&&format->cbSize>=22?
+        reinterpret_cast<WAVEFORMATEXTENSIBLE*>(format)->SubFormat.Data1:format->wFormatTag;
+    mix.floating=tag==3&&format->wBitsPerSample==32;
+    mix.sample_bytes=format->wBitsPerSample/8;
+    if((!mix.floating&&(tag!=1||mix.sample_bytes<2||mix.sample_bytes>4||format->wBitsPerSample%8))||
+        mix.stride!=format->nChannels*mix.sample_bytes)throw winrt::hresult_error(AUDCLNT_E_UNSUPPORTED_FORMAT);
+    mix.gain=prefs::number(system?"systemGain":"micGain",100,0,200)*.01f;
+    mix.noise=!system&&prefs::number("gate",0,0,1);
     checked(endpoint.client->Initialize(AUDCLNT_SHAREMODE_SHARED,system?AUDCLNT_STREAMFLAGS_LOOPBACK:0,1000000,0,format,nullptr));
     checked(endpoint.client->GetService(__uuidof(IAudioCaptureClient),endpoint.capture.put_void()));endpoint.wave.open(path,format);
 }
@@ -81,7 +134,7 @@ struct Capture::Impl {
         try{
             checked(apartment.result());
             winrt::com_ptr<IMMDeviceEnumerator> devices;checked(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,__uuidof(IMMDeviceEnumerator),devices.put_void()));
-            winrt::com_ptr<DeviceChanges> changes;changes.attach(new DeviceChanges(system,microphone));checked(devices->RegisterEndpointNotificationCallback(changes.get()));scope_exit unwatch([&]{devices->UnregisterEndpointNotificationCallback(changes.get());});
+            winrt::com_ptr<DeviceChanges> changes;changes.attach(new DeviceChanges(system&&prefs::text("outputDevice").empty(),microphone&&prefs::text("inputDevice").empty()));checked(devices->RegisterEndpointNotificationCallback(changes.get()));scope_exit unwatch([&]{devices->UnregisterEndpointNotificationCallback(changes.get());});
             for(bool is_system:{true,false})if(is_system?system:microphone){
                 if(stop||*stop_signal)return;
                 detail=is_system?tr(L"系统声音：",L"System audio: "):tr(L"麦克风：",L"Microphone: ");auto path=directory/(is_system?L"system.wav":L"microphone.wav");initialize(endpoints[count],is_system,path);++count;
@@ -97,7 +150,7 @@ struct Capture::Impl {
                     while(available&&!stop&&!*stop_signal){BYTE* data{};UINT32 frames{};DWORD flags{};UINT64 device_position{},timestamp{};checked(endpoint.capture->GetBuffer(&data,&frames,&flags,&device_position,&timestamp));scope_exit release([&]{endpoint.capture->ReleaseBuffer(frames);});
                         if(flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)timestamp=qpc_time()-uint64_t(frames)*10000000ULL/endpoint.rate;
                         // Ignore packets predating video launch; pad missing QPC time with zeros.
-                        if(timestamp>=origin)endpoint.wave.packet(data,frames,timestamp-origin,(flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0);
+                        if(timestamp>=origin)endpoint.wave.packet(endpoint.mix.process(data,frames,(flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0),frames,timestamp-origin,(flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0);
                         release.release();checked(endpoint.capture->ReleaseBuffer(frames));checked(endpoint.capture->GetNextPacketSize(&available));
                     }
                 }
@@ -162,6 +215,18 @@ HRESULT mux(std::filesystem::path const& video,std::vector<std::filesystem::path
 bool tests(std::filesystem::path const& directory){
     try{DeviceChanges changes(true,false);changes.OnDefaultDeviceChanged(eCapture,eConsole,L"synthetic");changes.OnDefaultDeviceChanged(eRender,eCommunications,L"synthetic");if(changes.changed)return false;changes.OnDefaultDeviceChanged(eRender,eConsole,L"synthetic");if(!changes.changed)return false;
         std::filesystem::create_directories(directory);WAVEFORMATEX format{};format.wFormatTag=WAVE_FORMAT_PCM;format.nChannels=1;format.nSamplesPerSec=48000;format.wBitsPerSample=16;format.nBlockAlign=2;format.nAvgBytesPerSec=96000;
+        Mixer mixer;mixer.stride=2;mixer.rate=48000;mixer.gain=2;
+        int16_t stimulus[]{20000,-20000,500};int16_t mixed[3]{};
+        memcpy(mixed,mixer.process(reinterpret_cast<BYTE*>(stimulus),3,false),6);
+        if(mixed[0]!=32767||mixed[1]!=-32768||mixed[2]!=1000||stimulus[0]!=20000)return false;
+        mixer.stride=mixer.sample_bytes=3;BYTE packed[]{0,0,0x30,0,0,0xd0};
+        auto p=mixer.process(packed,2,false);if(p[2]!=0x60||p[5]!=0xa0)return false;
+        mixer.stride=mixer.sample_bytes=4;int32_t pcm=-5000000,mixed32{};
+        memcpy(&mixed32,mixer.process(reinterpret_cast<BYTE*>(&pcm),1,false),4);if(mixed32!=-10000000)return false;
+        mixer.floating=true;float voice=-.26f,boost{};
+        memcpy(&boost,mixer.process(reinterpret_cast<BYTE*>(&voice),1,false),4);if(std::abs(boost+.52f)>.001f)return false;
+        mixer.gain=1.f;
+        if(mixer.process(reinterpret_cast<BYTE*>(&voice),1,false)!=reinterpret_cast<BYTE*>(&voice))return false;
         std::array<int16_t,480> samples{};samples.fill(12000);Wave wave;auto file=directory/L"aligned.wav";wave.open(file,&format);wave.packet(reinterpret_cast<BYTE const*>(samples.data()),480,100000,false);wave.packet(nullptr,480,200000,true);wave.packet(reinterpret_cast<BYTE const*>(samples.data()),480,200000,false);wave.finish(400000);if(wave.frames()!=1920)return false;
         unique_handle input(CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));std::array<BYTE,4096> bytes{};DWORD read{};if(!input||!ReadFile(input.get(),bytes.data(),DWORD(bytes.size()),&read,nullptr))return false;
         uint64_t length{};memcpy(&length,bytes.data()+28,8);size_t offset=sizeof(uint32_t)*14+sizeof format+8;if(length!=3840||read!=offset+3840)return false;

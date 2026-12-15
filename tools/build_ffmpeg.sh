@@ -26,7 +26,7 @@ export TMPDIR=.
     --enable-static --disable-shared --disable-autodetect --disable-network \
     --disable-debug --disable-doc --disable-ffplay --disable-ffprobe --disable-pthreads \
     --disable-indevs --enable-indev=gdigrab,lavfi --disable-outdevs \
-    --disable-encoders --enable-encoder=libx264,ffv1,gif,png,aac,flac,pcm_s16le,rawvideo,wrapped_avframe \
+    --disable-encoders --enable-d3d11va --enable-mediafoundation --enable-encoder=h264_mf,libx264,ffv1,gif,png,aac,flac,pcm_s16le,rawvideo,wrapped_avframe \
     --disable-muxers --enable-muxer=mp4,matroska,gif,image2,image2pipe,null,rawvideo,h264,pcm_s16le \
     --disable-filters --enable-filter=abuffer,abuffersink,aformat,amix,anull,apad,aresample,asetpts,buffer,buffersink,color,crop,format,fps,hflip,null,overlay,pad,palettegen,paletteuse,rotate,scale,testsrc2,transpose,vflip \
     --enable-gpl --enable-version3 --enable-libx264 --enable-zlib \

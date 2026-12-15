@@ -1,3 +1,18 @@
+# v2.2.0 · 壁纸轮播、图库整理与桌面工具 / Wallpaper rotation, library and desktop tools
+
+- 壁纸支持顺序、随机和昼夜轮播。静态图、GIF 和视频可以组合播放，也可以在缩略图中勾选指定壁纸。
+- 右键壁纸可重命名、打开所在位置、压缩为副本或压缩并替换。压缩后自动选中结果，清除可能遮挡它的筛选条件。精简了壁纸设置栏。
+- 动态壁纸新增三档性能模式和遮挡暂停。在线下载支持排队、失败重试和断点续传，续传需要源站支持。
+- 收纳支持自定义计时、排除项、文件夹预览、多选移组和撤销。优化大量图标加载、多屏布局和任务栏异常恢复。
+- 截图可在本机识别文字和二维码，长截图可微调最近的接缝。录屏新增硬件编码检测、软件回退、音源选择、独立音量与异常录制找回。
+- 新增桌面恢复、配置备份与导入、剪贴板隐私控制、缓存清理和诊断报告。「关于」只展示当前版本的更新，商店版使用简短的更新状态。
+- Rotate images, GIFs and videos together or separately. Choose individual thumbnails, shuffle them or switch libraries by time of day.
+- Right-click a wallpaper to rename it, reveal its location or compress it. Keep a copy or replace the library entry. The new file is selected automatically in a simpler wallpaper view.
+- Choose from three playback profiles and pause covered wallpapers. Online downloads queue, retry and resume where supported.
+- Customize collection delays and exclusions, preview folders, move multiple items between groups and undo moves. Improved large desktop handling, multi-monitor layouts and taskbar recovery.
+- Recognize text and QR codes locally and fine-tune the latest scrolling capture seam. Recording adds hardware encoder checks, software fallback, audio device and volume controls, and interrupted recording recovery.
+- Restore desktop settings, back up profiles, manage clipboard privacy, clean caches and export diagnostics. About shows only this release. Store updates use shorter status labels.
+
 # v2.1.3 · 任务栏显隐与截屏标注 / Taskbar controls and screenshot annotations
 
 - 任务栏美化新增「其他窗口铺满」和「自动隐藏」两个开关，默认同时开启。截屏工具栏改用铅笔表示自由画笔，旁边的工具默认绘制直线箭头，也可切换为普通直线。

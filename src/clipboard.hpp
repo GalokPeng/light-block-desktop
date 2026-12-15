@@ -8,6 +8,7 @@ class Store {
     sql::Database database_;
 public:
     explicit Store(std::filesystem::path const& path);
+    void prune();
     bool add(Item const& item);
     std::vector<Item> list(std::wstring const& query);
     std::optional<Item> get(int64_t id);
@@ -15,6 +16,7 @@ public:
     void remove(int64_t id);
     void clear();
 };
+void retention_changed();
 bool configure();
 void request_image_editor();
 bool shutdown();

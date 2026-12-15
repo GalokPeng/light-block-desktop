@@ -49,6 +49,68 @@ bool snapshots(QString const& directory) {
     bool ok=true;QJsonObject report;report["width"]=width();report["height"]=height();report["python_runtime"]=false;report["fixture_layout_visible"]=isVisible();report["fixture_offscreen"]=testAttribute(Qt::WA_DontShowOnScreen);report["isolated_fixtures_inherit_main_theme"]=!styleSheet().isEmpty()&&qApp->styleSheet().contains(styleSheet());
     report["toggle_blocked_refresh_reversal_idle_settle"]=Toggle::fixture_tests();ok=report["toggle_blocked_refresh_reversal_idle_settle"].toBool()&&ok;
     for(int page=0;page<6;++page) { navigate(page);root_->layout()->activate();qApp->processEvents();QImage frame(size(),QImage::Format_ARGB32);frame.fill(Qt::transparent);render(&frame);ok=frame.save(directory+QString("/cpp-page-%1.png").arg(page))&&ok; }
+    if(QFileInfo(s(state.data)).fileName().startsWith("lb-gallery-fixture-")&&qEnvironmentVariableIsSet("LB_TEST_GALLERY")){
+        navigate(0);auto sizeBefore=size();resize(960,620);qApp->processEvents();
+        grab().save(directory+"/compact.png");
+        bool fits=preview_->mapTo(root_,QPoint(0,preview_->height())).y()<filter_group_->button(0)->mapTo(root_,QPoint(0,0)).y();
+        report["compact_wallpaper_layout"]=fits;ok=fits&&ok;
+        auto testMode=qEnvironmentVariable("LB_TEST_GALLERY");
+        auto hasCopy=[&]{
+            for(auto const& entry:items_)if(entry.title=="Fixture · 压缩副本"&&entry.kind==2&&QFileInfo(entry.path).size()>0)return entry.index;
+            return -1;
+        };
+        bool check=false;
+        if(testMode=="new"){
+            int index=-1;for(auto const& item:items_)if(item.builtin==4)index=item.index;
+            if(index>=0){
+                auto original=items_[index].path;
+                QTimer::singleShot(0,this,[]{
+                    if(auto prompt=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){prompt->setTextValue("Fixture");prompt->accept();}
+                });
+                local_grid_->rename_item(index);filter_group_->button(2)->click();search_->setText("Fixture");
+                QTimer exit;exit.setInterval(200);
+                QObject::connect(&exit,&QTimer::timeout,this,[]{if(auto error=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))error->reject();});
+                exit.start();local_grid_->compress(index,false);
+                QElapsedTimer elapsed;elapsed.start();
+                while(hasCopy()<0&&elapsed.elapsed()<30000){qApp->processEvents();QThread::msleep(12);}
+                check=hasCopy()>=0&&selected_==hasCopy()&&filter_==-1&&search_->text().isEmpty()&&QFileInfo::exists(original);
+                grab().save(directory+"/copy.png");
+                bool multi=false,gallery=false;
+                QTimer::singleShot(1,this,[&]{
+                    auto d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
+                    auto buttons=d->findChildren<QPushButton*>("rotationType");
+                    if(buttons.size()==3){
+                        buttons[1]->click();multi=buttons[0]->isChecked()&&!buttons[1]->isChecked()&&buttons[2]->isChecked()&&plus::read()["rotationKinds"].toInt()==5;
+                        d->grab().save(directory+"/rotation.png");
+                    }
+                    QTimer::singleShot(50,this,[&]{
+                        auto picker=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!picker)return;
+                        auto list=picker->findChild<QListWidget*>("rotationGallery");
+                        if(list&&list->count()>1){
+                            list->item(0)->setCheckState(Qt::Checked);gallery=true;
+                            picker->grab().save(directory+"/gallery.png");
+                        }
+                        picker->accept();
+                    });
+                    plus::pickRotation(d,"Gallery","rotationSet");d->accept();
+                });
+                plus::rotation(this);check=check&&multi&&gallery&&!plus::read()["rotationSet"].toString().isEmpty();
+            }
+        }else{
+            bool renamed=false;for(auto const& entry:items_)if(entry.builtin==4&&entry.title=="Fixture")renamed=true;
+            check=renamed&&hasCopy()>=0&&plus::read()["rotationKinds"].toInt()==5;
+            if(check&&testMode=="replace"){
+                auto old=items_[hasCopy()].path;auto prefix=s(state.data)+"/conversions/lb-"+QUuid::createUuid().toString(QUuid::Id128);
+                auto file=plus::convertWallpaper(items_[0].path,0,prefix,std::make_shared<std::atomic_bool>(false));
+                auto temp=QDir::toNativeSeparators(file);auto dest=QDir::toNativeSeparators(s(state.data)+"/media/1-Static.jpg");
+                check=!file.isEmpty()&&plus::backend()->finish_conversion(w(old),w(temp),w(dest),1);
+                QElapsedTimer elapsed;elapsed.start();
+                while(check&&QFileInfo::exists(old)&&elapsed.elapsed()<10000){qApp->processEvents();QThread::msleep(12);}
+                refresh_state();check=check&&!QFileInfo::exists(old)&&hasCopy()<0&&selected_>=0&&items_[selected_].path==dest&&items_[selected_].kind==0;
+            }
+        }
+        report["gallery_integration"]=check;ok=check&&ok;resize(sizeBefore);navigate(5);
+    }
     UiSetting before{};api.setting(0,&before);auto combo=fit_;combo->setCurrentIndex(combo->findData(before.value==0?1:0));UiSetting after{};api.setting(0,&after);bool instant=after.value==(before.value==0?1:0);combo->setCurrentIndex(combo->findData(before.value));report["immediate_setting_signal"]=instant;ok=instant&&ok;
     navigate(1);auto area=qobject_cast<QScrollArea*>(pages_->widget(1));for(auto toggle:area->findChildren<QToolButton*>())if(toggle->isCheckable()&&toggle->arrowType()!=Qt::NoArrow)toggle->setChecked(true);
     auto bar=area->verticalScrollBar();
@@ -84,6 +146,19 @@ bool snapshots(QString const& directory) {
     if(items_.size()>5) { select(5);preview_->host->show();preview_->play->hide();suspend_preview();bool reset=preview_->host->isHidden()&&!preview_->play->isHidden();report["hidden_preview_restores_play_action"]=reset;ok=reset&&ok;select(0); }
     auto focusPage=new FocusPage;focusPage->resize(880,610);focusPage->ensurePolished();focusPage->layout()->activate();bool focus=focusPage->fixture_tests(directory);delete focusPage;report["focus_ui"]=focus;ok=focus&&ok;
     auto filePage=new FileWorkbench;bool files=filePage->fixture_tests(directory);delete filePage;report["file_previews"]=files;ok=files&&ok;
+    bool backup_ok=backup::fixture_tests();report["backup_roundtrip_reject_traversal_and_rollback"]=backup_ok;ok=backup_ok&&ok;
+    auto title=pages_->widget(5)->findChild<QToolButton*>("releaseHistory");
+    bool history=title&&title->isChecked();
+    if(history){
+        bool versionFound=false,older=false;
+        for(auto entry:pages_->widget(5)->findChildren<QLabel*>()){
+            if(entry->text().startsWith("v" LB_VERSION_UTF8 " ·")||entry->text().startsWith("v" LB_VERSION_UTF8 "  ·"))versionFound=true;
+            else if(entry->text().startsWith("v2.1.3"))older=true;
+        }
+        title->click();history=versionFound&&!older&&!title->isChecked();title->click();history=history&&title->isChecked();
+    }
+    report["bundled_release_history_toggle"]=history;ok=history&&ok;
+    bool extra=plus::fixtures(report);report["extended_features"]=extra;ok=extra&&ok;
     bool storage_ok=storage::fixture_tests();report["storage_measure_and_safe_cover_cleanup"]=storage_ok;ok=storage_ok&&ok;
     bool local_library=LocalLibraryView::fixture_tests(directory);report["local_library_virtualization"]=local_library;ok=local_library&&ok;
     // The decoration fixture owns its theme while it pumps Qt events. A Main

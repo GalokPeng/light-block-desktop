@@ -1,3 +1,4 @@
+#include "preferences.hpp"
 #include "recording.hpp"
 #include "media_process.hpp"
 #include "timeline.hpp"
@@ -77,7 +78,7 @@ std::wstring media_failure(HRESULT error,std::filesystem::path const& log={}){
 UiRecordingState ui_state(Session const& state) {
     UiRecordingState out{};out.phase=state.phase;out.english=g_app.english;out.paused=!owns_player(state)||preview_player(state).paused;out.stopping=state.stopping;out.stop_hotkey=state.stop_hotkey;
     out.editing_crop=state.phase==6&&state.crop_mode;
-    out.system_audio=state.settings.record_system_audio;out.microphone=state.settings.record_microphone;out.audio_merging=state.audio_merging;
+    out.system_level=audio::level(true);out.mic_level=audio::level(false);out.system_audio=state.settings.record_system_audio;out.microphone=state.settings.record_microphone;out.audio_merging=state.audio_merging;
     out.has_audio=state.metadata.audio;out.preview_muted=!owns_player(state)||preview_player(state).muted;
     out.can_undo=!state.past.empty();out.can_redo=!state.future.empty();
     out.width=state.source_width;out.height=state.source_height;
@@ -177,6 +178,38 @@ HRESULT probe_media(std::filesystem::path const& source,std::filesystem::path co
     }first=end+1; }
     if(!video||info.width<2||info.height<2||info.width>16384||info.height>16384||uint64_t(info.width)*info.height>32*1024*1024||!std::isfinite(info.fps)||info.fps<1||info.fps>240) return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);return S_OK;
 }
+// A complete fragment stays independently decodable if the process loses power.
+void fragment_options(std::vector<std::wstring>& args,bool lossless,int fps){
+    if(lossless)args.insert(args.end(),{L"-cluster_time_limit",L"1000"});
+    // Hardware MFTs can supply codec parameters only with the first packet.
+    // delay_moov writes the header with those parameters before the first fragment.
+    else args.insert(args.end(),{L"-g",std::to_wstring(fps),L"-movflags",L"+frag_keyframe+delay_moov+default_base_moof"});
+    args.insert(args.end(),{L"-flush_packets",L"1"});
+}
+std::wstring recording_id(){
+    FILETIME now{};GetSystemTimeAsFileTime(&now);
+    return std::to_wstring((uint64_t(now.dwHighDateTime)<<32)|now.dwLowDateTime);
+}
+HRESULT open_or_recover(std::filesystem::path& source,std::filesystem::path const& log,media::Control& control,MediaInfo& info){
+    auto marker=source.wstring()+L".interrupted";
+    bool mkv=source.extension()==L".mkv";
+    if(source.parent_path()!=log.parent_path()||!source.filename().wstring().starts_with(L"recording-")||
+        (!mkv&&source.extension()!=L".mp4")||!std::filesystem::exists(marker))
+        return probe_media(source,log,control,info);
+    unique_handle lock(CreateFileW(marker.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+    if(!lock)return HRESULT_FROM_WIN32(GetLastError());
+    auto destination=source.parent_path()/(L"recovered-"+recording_id()+source.extension().wstring());
+    auto temp=export_temporary(destination,L".recover-partial");
+    scope_exit cleanup([&]{std::error_code ec;std::filesystem::remove(temp,ec);});
+    control.timeout_ms=180000;
+    auto result=media::run({L"-fflags",L"+discardcorrupt",L"-i",source.wstring(),L"-map",L"0:v:0",L"-map",L"0:a?",
+        L"-c",L"copy",L"-f",mkv?L"matroska":L"mp4",temp.wstring()},log,control);
+    if(FAILED(result.error))return result.error;
+    auto hr=probe_media(temp,log,control,info);
+    if(FAILED(hr)||control.cancel)return FAILED(hr)?hr:HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if(!MoveFileExW(temp.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH))return HRESULT_FROM_WIN32(GetLastError());
+    lock.reset();DeleteFileW(marker.c_str());source=destination;return S_OK;
+}
 // A studio job owns only its worker and immutable request. It never reuses the
 // recording session or hides its controls, so opening the workbench is immediate.
 struct Studio {
@@ -196,7 +229,10 @@ void studio_poll(){
         StringCchPrintfW(job.view.message,512,L"%s (0x%08X)",text,unsigned(job.error));if(!job.detail.empty()){auto full=std::wstring(job.view.message)+L"\n"+job.detail.substr(job.detail.size()>360?job.detail.size()-360:0);StringCchCopyW(job.view.message,512,full.c_str());}
     }else if(job.probing){
         job.view.phase=2;job.view.width=job.info.width;job.view.height=job.info.height;job.view.duration_ms=job.info.duration;job.view.fps=job.info.fps;
-        StringCchCopyW(job.view.message,512,tr(L"素材已就绪；导出时保留原文件。",L"Media ready. Exports preserve the source."));
+        bool recovered=job.source!=std::filesystem::path(job.view.source);
+        StringCchCopyW(job.view.source,4096,job.source.c_str());
+        if(recovered)StringCchCopyW(job.view.message,512,tr(L"已另存可读取的片段，原件保留。末尾和未合并的声音可能缺失。",L"Readable fragments saved separately. Original kept. The end or unmixed audio may be missing."));
+        else StringCchCopyW(job.view.message,512,tr(L"素材已就绪；导出时保留原文件。",L"Media ready. Exports preserve the source."));
     }else {job.view.phase=4;job.view.progress=100;StringCchCopyW(job.view.destination,4096,job.destination.c_str());StringCchCopyW(job.view.message,512,tr(L"导出完成，原素材保持不变。",L"Export complete. Source preserved."));}
     ++job.view.serial;
 }
@@ -207,7 +243,7 @@ int studio_open(wchar_t const* path){
         if(!path||!*path||wcslen(path)>=4096)return 0;auto source=std::filesystem::absolute(path).lexically_normal();if(!std::filesystem::is_regular_file(source))return 0;
         auto next=std::make_unique<Studio>();next->view.serial=studio?studio->view.serial+1:1;next->view.phase=1;next->source=source;next->probing=true;next->control.timeout_ms=15000;StringCchCopyW(next->view.source,4096,source.c_str());StringCchCopyW(next->view.message,512,tr(L"正在读取素材…",L"Reading media…"));
         auto &job=*next;auto directory=std::filesystem::path(g_app.data)/L"recordings";std::filesystem::create_directories(directory);auto log=directory/(L"studio-probe-"+std::to_wstring(GetTickCount64())+L".log");
-        job.worker=std::thread([&job,log]{try{job.error=probe_media(job.source,log,job.control,job.info);if(FAILED(job.error))job.detail=media_failure(job.error,log);}catch(...){job.error=E_FAIL;}std::error_code ignored;std::filesystem::remove(log,ignored);job.done=true;});studio=std::move(next);return 1;
+        job.worker=std::thread([&job,log]{try{job.error=open_or_recover(job.source,log,job.control,job.info);if(FAILED(job.error))job.detail=media_failure(job.error,log);}catch(...){job.error=E_FAIL;}std::error_code ignored;std::filesystem::remove(log,ignored);job.done=true;});studio=std::move(next);return 1;
     }catch(...){return 0;}
 }
 int studio_export(UiStudioExport const* request){
@@ -475,6 +511,29 @@ void begin_recording(Session& current){
     int fps=std::clamp(current.settings.record_fps?current.settings.record_fps:24,12,60);
     update_controls(current);protect_recording_controls(current);
     launch_job(current,[&current,fps,english=bool(g_app.english)]{
+        auto resolution=std::to_wstring((current.region.right-current.region.left+1)&~1L)+L"x"+std::to_wstring((current.region.bottom-current.region.top+1)&~1L);
+        int64_t bitrate=std::clamp<int64_t>(int64_t(current.region.right-current.region.left)*(current.region.bottom-current.region.top)*fps/4,3000000,60000000);
+        bool hardware=false;
+        if(!current.settings.record_lossless&&prefs::number("hardware",1,0,1)){
+            media::Control probe;probe.timeout_ms=5500;probe.heartbeat=[&]{if(current.control.cancel||current.control.stop)probe.cancel=true;};
+            auto probe_path=current.directory/(L"encoder-probe-"+std::to_wstring(current.began)+L".mp4");
+            scope_exit discard([&]{DeleteFileW(probe_path.c_str());});
+            // A successful MFT initialization alone doesn't guarantee a decodable MP4.
+            std::vector<std::wstring> sample{L"-f",L"lavfi",L"-i",L"color=size="+resolution+L":rate="+std::to_wstring(fps),
+                L"-frames:v",L"3",L"-an",L"-pix_fmt",L"nv12",L"-c:v",L"h264_mf",L"-hw_encoding",L"1",
+                L"-b:v",std::to_wstring(bitrate),L"-f",L"mp4"};
+            fragment_options(sample,false,fps);sample.push_back(probe_path.wstring());
+            auto trial=media::run(sample,current.directory/L"encoder-probe.log",probe);
+            if(SUCCEEDED(trial.error)&&trial.progress.frames==3&&!probe.cancel){
+                probe.timeout_ms=2500;
+                auto decoded=media::run({L"-xerror",L"-i",probe_path.wstring(),L"-an",L"-f",L"null",L"-"},
+                    current.directory/L"encoder-readback.log",probe);
+                hardware=SUCCEEDED(decoded.error)&&decoded.progress.frames==3;
+                trial.error=hardware?S_OK:FAILED(decoded.error)?decoded.error:HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            log_line(L"recording encoder=%s probe=0x%08lx",hardware?L"h264_mf":L"libx264",DWORD(trial.error));
+            if(current.control.cancel||current.control.stop){current.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);return;}
+        }
         bool with_audio=current.settings.record_system_audio||current.settings.record_microphone;
         auto audio_directory=current.directory/(L"audio-"+std::to_wstring(current.began));
         std::unique_ptr<audio::Capture> sound;
@@ -488,16 +547,39 @@ void begin_recording(Session& current){
             current.control.heartbeat=[&]{if(FAILED(sound->status()))current.control.stop=true;if(current.control.cancel)*current.audio_stop=true;};
         }
         std::vector<std::wstring> args{L"-thread_queue_size",L"8",L"-f",L"gdigrab",L"-draw_mouse",L"1",L"-framerate",std::to_wstring(fps),L"-offset_x",std::to_wstring(current.region.left),L"-offset_y",std::to_wstring(current.region.top),L"-video_size",std::to_wstring(current.region.right-current.region.left)+L"x"+std::to_wstring(current.region.bottom-current.region.top),L"-i",L"desktop",L"-an",L"-threads",std::to_wstring(std::clamp(std::thread::hardware_concurrency()/2,2u,6u)),L"-filter_threads",L"2"};
-        if(current.settings.record_lossless)args.insert(args.end(),{L"-c:v",L"ffv1",L"-level",L"3",L"-f",L"matroska"});
+        auto input=args;
+        if(hardware)args.insert(args.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"h264_mf",L"-hw_encoding",L"1",L"-b:v",std::to_wstring(bitrate),L"-pix_fmt",L"nv12",L"-f",L"mp4"});
+        else if(current.settings.record_lossless)args.insert(args.end(),{L"-c:v",L"ffv1",L"-level",L"3",L"-f",L"matroska"});
         else args.insert(args.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-crf",L"16",L"-pix_fmt",L"yuv420p",L"-f",L"mp4"});
+        fragment_options(args,current.settings.record_lossless!=0,fps);
+        auto marker=current.source.wstring()+L".interrupted";
+        unique_handle recording_lock(CreateFileW(marker.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+        if(!recording_lock){current.error=HRESULT_FROM_WIN32(GetLastError());return;}
+        bool finished=false;
+        scope_exit unlock([&]{recording_lock.reset();if(finished||current.control.cancel||!PathFileExistsW(current.source.c_str()))DeleteFileW(marker.c_str());});
         args.push_back(current.source.wstring());auto result=media::run(args,current.directory/L"recording.log",current.control,[&current](media::Progress progress){current.progress=progress.microseconds;current.frames=progress.frames;});
+        if(hardware&&FAILED(result.error)&&!result.progress.frames&&!current.control.stop&&!current.control.cancel){
+            // No frames committed. Reset audio origin with a fresh capture before retrying.
+            log_line(L"hardware recording initialization failed, retrying in software");
+            if(sound){
+                sound->finish();
+                if(sound->abandoned()){current.error=E_FAIL;return;}
+                sound.reset();current.audio_stop->store(false);
+                sound=std::make_unique<audio::Capture>(audio_directory,current.settings.record_system_audio!=0,current.settings.record_microphone!=0,english,current.audio_stop);
+                current.error=sound->prepare();if(FAILED(current.error)){current.audio_error=sound->error_text();return;}
+            }
+            input.insert(input.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-crf",L"16",L"-pix_fmt",L"yuv420p",L"-f",L"mp4"});
+            fragment_options(input,false,fps);input.push_back(current.source.wstring());
+            result=media::run(input,current.directory/L"recording.log",current.control,[&current](media::Progress progress){current.progress=progress.microseconds;current.frames=progress.frames;});
+        }
         current.error=result.error;if(FAILED(current.error))current.audio_error=media_failure(current.error,current.directory/L"recording.log");current.progress=result.progress.microseconds;current.frames=result.progress.frames;current.control.started={};current.control.heartbeat={};
         if(sound){auto audio_result=sound->finish();if(FAILED(audio_result)){current.error=audio_result;current.audio_error=sound->error_text();return;}}
-        if(FAILED(current.error)||current.control.cancel||!sound)return;
+        if(FAILED(current.error)||current.control.cancel)return;
+        if(!sound){finished=true;return;}
         current.audio_merging=true;current.control.stop=false;
-        auto merged=current.directory/(L"recording-audio-"+std::to_wstring(current.began)+(current.settings.record_lossless?L".mkv":L".mp4"));
+        auto merged=current.directory/(L"recording-audio-"+recording_id()+(current.settings.record_lossless?L".mkv":L".mp4"));
         current.error=audio::mux(current.source,sound->paths(),merged,std::max<int64_t>(1,current.progress.load()),current.settings.record_lossless!=0,current.control);
-        if(SUCCEEDED(current.error)){std::error_code ignored;std::filesystem::remove(current.source,ignored);current.source=merged;current.preview=merged;current.metadata.audio=true;}
+        if(SUCCEEDED(current.error)){std::error_code ignored;std::filesystem::remove(current.source,ignored);current.source=merged;current.preview=merged;current.metadata.audio=true;finished=true;}
     });
     protect_recording_controls(current);update_controls(current);InvalidateRect(current.frame,nullptr,FALSE);
 }
@@ -508,7 +590,7 @@ bool start(RECT region) {
     if(results.size()>=6){::set_status(L"已有六个录屏结果，请先关闭一个结果再录制。",L"Six recording results are open. Close one before recording again.");return false;}
     if(!valid_recording_size(region)) return false;
     auto state=std::make_unique<Session>();state->region=region;state->monitor=MonitorFromRect(&region,MONITOR_DEFAULTTONULL);MONITORINFO monitor{sizeof monitor};if(!state->monitor||!GetMonitorInfoW(state->monitor,&monitor))return false;state->monitor_bounds=monitor.rcMonitor;state->settings=g_app.settings;state->directory=std::filesystem::path(g_app.data)/L"recordings";if(!ensure_directory(state->directory.c_str())) return false;
-    state->phase=0;state->began=GetTickCount64();state->source=state->directory/(L"recording-"+std::to_wstring(state->began)+(state->settings.record_lossless?L".mkv":L".mp4"));state->preview=state->source;
+    state->phase=0;state->began=GetTickCount64();state->source=state->directory/(L"recording-"+recording_id()+(state->settings.record_lossless?L".mkv":L".mp4"));state->preview=state->source;
     state->choice_format=state->settings.record_lossless?2:0;state->source_width=region.right-region.left;state->source_height=region.bottom-region.top;export_choices(*state);register_windows();
     session=std::move(state);auto &current=*session;
     current.frame=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_LAYERED,L"LightBlockDesktopNative.RecordingFrame",tr(L"轻块录屏",L"Light Block Recording"),WS_POPUP|WS_CLIPCHILDREN,region.left-2,region.top-2,region.right-region.left+4,region.bottom-region.top+4,nullptr,nullptr,g_app.instance,&current);
@@ -642,6 +724,25 @@ bool export_test(std::wstring const& directory) {
     std::filesystem::path root(directory);if(!ensure_directory(root.c_str())) { log_line(L"recording regression failed at line %d",__LINE__);return false; }auto source=root/L"source.mp4";media::Control control;
     auto result=media::run({L"-f",L"lavfi",L"-i",L"testsrc2=size=800x450:rate=24",L"-t",L"1",L"-an",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-pix_fmt",L"yuv420p",L"-f",L"mp4",source.wstring()},root/L"source.log",control);if(FAILED(result.error)||result.progress.frames<20) { log_line(L"recording regression failed at line %d",__LINE__);return false; }
     MediaInfo metadata;if(FAILED(probe_media(source,root/L"source-probe.log",control,metadata))||metadata.width!=800||metadata.height!=450||metadata.duration!=1000||metadata.fps!=24||metadata.audio) { log_line(L"recording regression failed at line %d",__LINE__);return false; }
+    for(bool lossless:{false,true}){
+        auto original=root/(lossless?L"recording-torn.mkv":L"recording-torn.mp4");
+        auto log=root/L"fragment.log";
+        std::vector<std::wstring> args{L"-f",L"lavfi",L"-i",L"testsrc2=size=320x180:rate=12",L"-t",L"4",L"-an",L"-c:v",lossless?L"ffv1":L"libx264",L"-f",lossless?L"matroska":L"mp4"};
+        fragment_options(args,lossless,12);args.push_back(original.wstring());
+        if(FAILED(media::run(args,log,control).error))return false;
+        auto length=std::filesystem::file_size(original)*8/10;
+        std::filesystem::resize_file(original,length);
+        auto path=original;auto marker=original.wstring()+L".interrupted";
+        unique_handle lock(CreateFileW(marker.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,0,nullptr));
+        MediaInfo recovered{};
+        if(!lock||SUCCEEDED(open_or_recover(path,log,control,recovered)))return false;
+        lock.reset();
+        if(FAILED(open_or_recover(path,log,control,recovered))||path==original||recovered.duration<1000||
+           std::filesystem::file_size(original)!=length||std::filesystem::exists(marker)){
+            log_line(L"fragment recovery failed: %s",original.c_str());return false;
+        }
+        log_line(L"Recovered synthetic recording %s: %lld ms",original.c_str(),(long long)recovered.duration);
+    }
     wchar_t original_hash[65]{};if(!hash_file(source.c_str(),L"SHA256",original_hash,65)) { log_line(L"recording regression failed at line %d",__LINE__);return false; }
     auto copied=root/L"original-copy.mp4";if(FAILED(copy_original(source,copied,control))){ log_line(L"recording regression failed at line %d",__LINE__);return false; }wchar_t copy_hash[65]{};if(!hash_file(copied.c_str(),L"SHA256",copy_hash,65)||wcscmp(original_hash,copy_hash)||SUCCEEDED(copy_original(source,copied,control))){ log_line(L"recording regression failed at line %d",__LINE__);return false; }control.cancel=true;if(SUCCEEDED(copy_original(source,root/L"cancelled-copy.mp4",control))||std::filesystem::exists(root/L"cancelled-copy.mp4")){ log_line(L"recording regression failed at line %d",__LINE__);return false; }control.cancel=false;
     Timeline range;range.reset(1000,24);range.first=6;range.last=18;

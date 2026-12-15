@@ -5,7 +5,7 @@
 enum { LB_CAPTURE_UI_ABI=4 };
 enum UiCaptureCommand {
     CaptureSelectTool=1,CaptureUndo,CaptureRedo,CapturePin,CaptureSave,CaptureCopy,
-    CaptureClose,CaptureRecord,CaptureLongshot,CaptureReset,CaptureFull,CaptureSmart,
+    CaptureClose,CaptureRecord,CaptureLongshot,CaptureReset,CaptureFull,CaptureSmart,CaptureOcr,
     CaptureColor=100,CaptureWidth,CaptureRadius,CaptureFill,CaptureDash,CaptureFont,
     CaptureFontSize,CaptureBold,CaptureItalic,CaptureNumber,CaptureBlockSize,CaptureUnderline,
     CaptureCrop,CaptureCropApply,CaptureCropCancel

@@ -1,3 +1,4 @@
+#include "plus_api.h"
 #include "frontend.hpp"
 #include "thumbnails.hpp"
 #include "clipboard.hpp"
@@ -29,11 +30,40 @@ void preview(int index,uintptr_t host) { if(index<0) { player_stop_preview();ret
 uintptr_t tool(int action,uintptr_t host) { if(!IsWindow(HWND(host))) return 0;switch(action) { case 707:return uintptr_t(clipboard::embed(HWND(host)));case 708:return uintptr_t(files::embed(HWND(host)));case 709:return uintptr_t(focus::embed(HWND(host))); }return 0; }
 void tool_size(int action,int,int) { switch(action) {case 707:clipboard::layout();break;case 708:files::layout();break;case 709:focus::layout();break;} }
 void play_file(wchar_t const* path,uintptr_t host) { if(path&&IsWindow(HWND(host))) player_preview_embed(path,HWND(host)); }
-void const* extension(int id) {switch(id){case 1:return files::ui_api();case 2:return clipboard::ui_api();case 3:return focus::ui_api();case 4:return launcher_ui_api();case 5:return recording::studio_api();case 6:return online_catalog_api();case 7:return system_appearance_api();default:return nullptr;}}
+void const* extension(int id) {switch(id){case 1:return files::ui_api();case 2:return clipboard::ui_api();case 3:return focus::ui_api();case 4:return launcher_ui_api();case 5:return recording::studio_api();case 6:return online_catalog_api();case 7:return system_appearance_api();case 8:return plus_api();default:return nullptr;}}
 }
-bool initialize(bool visible) {
+static bool load_module() {
+    if(module)return true;
     std::unique_ptr<wchar_t,decltype(&free)> name(read_utf8_file((std::filesystem::path(g_app.directory)/L"ui-current.txt").c_str(),256),free);std::wstring filename=name?name.get():L"LightBlockUi.dll";while(!filename.empty()&&iswspace(filename.back())) filename.pop_back();if(!safe_filename(filename.c_str())||!filename.starts_with(L"LightBlockUi")||!filename.ends_with(L".dll")) return false;
     auto path=std::filesystem::path(g_app.directory)/filename;module=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);if(!module) { log_line(L"C++ Qt frontend unavailable: %lu",GetLastError());return false; }
+    return true;
+}
+int restore_profile(){
+    auto root=std::filesystem::path(g_app.data);
+    if(GetFileAttributesW((root/L"pending-restore.lbbackup").c_str())==INVALID_FILE_ATTRIBUTES&&
+       GetFileAttributesW((root/L"restore-journal.lbbackup").c_str())==INVALID_FILE_ATTRIBUTES)return 1;
+    if(!load_module())return -1;
+    auto restore=reinterpret_cast<int(*)(wchar_t const*)>(GetProcAddress(module,"LightBlockRestoreProfile"));
+    if(!restore)return -1;
+    auto result=restore(g_app.data);if(result>=0)load_config();return result;
+}
+bool recognize(HBITMAP bitmap){
+    if(!module||!exports||!bitmap)return false;
+    auto fn=reinterpret_cast<int(*)(uintptr_t)>(GetProcAddress(module,"LightBlockRecognize"));
+    return fn&&fn(uintptr_t(bitmap));
+}
+bool folder_preview(wchar_t const* path){
+    if(!module||!exports)return false;
+    auto fn=reinterpret_cast<int(*)(wchar_t const*)>(GetProcAddress(module,"LightBlockFolderPreview"));
+    return fn&&fn(path);
+}
+void schedule_backup(){
+    if(!module||!exports)return;
+    auto start=reinterpret_cast<void(*)()>(GetProcAddress(module,"LightBlockScheduleBackups"));
+    if(start)start();
+}
+bool initialize(bool visible) {
+    if(!load_module())return false;
     auto entry=reinterpret_cast<GetUiExports>(GetProcAddress(module,"LightBlockUiExports"));if(!entry) return false;auto value=entry();if(!value||value->version!=LB_UI_ABI||value->size!=sizeof(UiExports)) return false;
     api={LB_UI_ABI,sizeof(UiApi),read_state,read_item,settings_describe,settings_change,app_command,preview,library_import,app_delete_item,tool,tool_size,notes_tick,online_start,play_file,organizer::settings_group,organizer::settings_group_action,extension,select_item,thumbnail,app_session_end,thumbnails::prioritize};
     if(!value->initialize(&api,visible)) return false;exports=value;return true;

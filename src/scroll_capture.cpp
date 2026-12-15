@@ -100,13 +100,14 @@ void start_job(Session& state,Frame frame,int operation=0) {
     if(state.running||state.closing)return;state.running=true;state.done=false;
     state.worker=std::thread([&state,frame=std::move(frame),operation]()mutable{
         try{
-            if(operation==2){state.unmatched=state.stitch.current_frame();state.change=state.stitch.undo()?Stitch::Change::added:Stitch::Change::unchanged;if(state.change==Stitch::Change::added)state.pages=std::max(1,state.pages-1);}
+            if(operation==ScrollLess||operation==ScrollMore)state.change=state.stitch.adjust(operation==ScrollLess?-1:1)?Stitch::Change::added:Stitch::Change::unchanged;
+            else if(operation==2){state.unmatched=state.stitch.current_frame();state.change=state.stitch.undo()?Stitch::Change::added:Stitch::Change::unchanged;if(state.change==Stitch::Change::added)state.pages=std::max(1,state.pages-1);}
             else{
                 state.change=operation==3?state.stitch.page(frame):state.stitch.append(frame);
                 if(state.change==Stitch::Change::unmatched)state.unmatched=std::move(frame);
                 else if(state.change!=Stitch::Change::limit)state.unmatched={};
             }
-            if(state.change==Stitch::Change::added){if(operation!=2)++state.pages;make_thumbnail(state);}
+            if(state.change==Stitch::Change::added){if(operation==0||operation==3)++state.pages;make_thumbnail(state);}
         }catch(...){state.change=Stitch::Change::limit;}
         state.done=true;PostMessageW(state.window,WM_APP+84,0,0);
     });
@@ -167,13 +168,16 @@ LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp){
         else if(wp==final_timer){KillTimer(window,final_timer);if(!state.closing&&state.finishing&&final_sample(state)){finish(state);}else if(!state.closing){panel_show(state,SW_SHOWNOACTIVATE);ShowWindow(state.outline,SW_SHOWNOACTIVATE);}}
         else if(wp==close_timer&&(!state.running||state.done))shutdown();return 0;
     case WM_APP+84:consume(state);return 0;
-    case WM_APP+86:if(!state.closing&&wp>=ScrollFinish&&wp<=ScrollUndo)SendMessageW(window,WM_COMMAND,wp,0);return 0;
+    case WM_APP+86:if(!state.closing&&wp>=ScrollFinish&&wp<=ScrollMore)SendMessageW(window,WM_COMMAND,wp,0);return 0;
     case WM_COMMAND:if(state.closing)return 0;switch(LOWORD(wp)){
         case 1:finish(state);break;case 2:shutdown();break;
         case 3:
             if(state.source_lost||state.finishing||state.page_pending)break;
             label_text(state.label,tr(L"正在采集当前页面并自动拼接…",L"Capturing this page and stitching…"));publish(state);
             if(!state.excluded&&overlaps_panel(state)){state.page_pending=true;update_actions(state);panel_show(state,SW_HIDE);ShowWindow(state.outline,SW_HIDE);SetTimer(window,manual_timer,70,nullptr);}else sample(state,true);
+            break;
+        case ScrollLess:case ScrollMore:
+            if(!state.finishing&&!state.running&&state.stitch.can_undo())start_job(state,{},int(LOWORD(wp)));
             break;
         case 4:if(state.finishing)break;if(state.running)state.deferred_operation=2;else if(state.stitch.can_undo())start_job(state,{},2);break;
     }return 0;

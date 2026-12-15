@@ -9,7 +9,7 @@ namespace ui {
 class MediaStudioPage final:public QWidget {
     UiStudioApi const* backend_{};UiStudioState snapshot_{};QTimer poll_;
     QLineEdit* source_{};QLabel *details_{},*message_{};QWidget *host_{},*form_{};
-    QPushButton *browse_{},*play_{},*export_{},*cancel_{};QProgressBar* progress_{};
+    QPushButton *browse_{},*recover_{},*play_{},*export_{},*cancel_{};QProgressBar* progress_{};
     QComboBox *format_{},*gif_width_{},*palette_{};QSpinBox *crop_[4]{},*fps_{};
     QDoubleSpinBox *first_{},*last_{};QString loaded_;bool playing_{};
     struct Draft {QString source;double first{},last{};int crop[4]{},format{},fps{12},width{},palette{};};
@@ -17,6 +17,20 @@ class MediaStudioPage final:public QWidget {
     QString t(char const* zh,char const* en){return ui::tr(zh,en);}
     void remember(){if(loaded_.isEmpty())return;auto d=std::make_unique<Draft>();d->source=loaded_;d->first=first_->value();d->last=last_->value();for(int n=0;n<4;++n)d->crop[n]=crop_[n]->value();d->format=format_->currentIndex();d->fps=fps_->value();d->width=gif_width_->currentIndex();d->palette=palette_->currentIndex();draft_=std::move(d);}
     void stop_preview(){if(playing_){api.preview(-1,0);playing_=false;host_->hide();play_->setText(t("播放预览","Play preview"));}}
+    void recover(){
+        QDir dir(s(state.data)+"/recordings");QStringList candidates;
+        for(auto name:dir.entryList({"recording-*.mp4.interrupted","recording-*.mkv.interrupted"},QDir::Files|QDir::NoSymLinks,QDir::Time)){
+            name.chop(12);QFileInfo file(dir.filePath(name));
+            if(file.isFile()&&!file.isSymLink()&&file.size()>0)candidates<<name;
+        }
+        if(candidates.isEmpty()){message_->setText(t("没有发现可尝试恢复的中断录屏。","No interrupted recordings found."));return;}
+        QPointer<MediaStudioPage> self(this);bool ok=false;
+        auto name=QInputDialog::getItem(this,t("找回中断录屏","Recover recording"),
+            t("另存可用片段，保留原件。末尾或声音可能缺失。","Save readable fragments separately. The end or audio may be missing."),candidates,0,false,&ok);
+        if(!self||!ok||name.isEmpty())return;
+        stop_preview();if(!backend_||!backend_->open(w(dir.filePath(name))))message_->setText(t("请结束当前任务后重试。","Finish the current job and retry."));
+        refresh();
+    }
     void choose(){QPointer<MediaStudioPage> self(this);auto path=ui::dialogs::open(this,t("选择视频或 GIF 素材","Choose video or GIF"),{},"Video / GIF (*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.gif);;All files (*)");if(!self||path.isEmpty())return;stop_preview();if(!backend_||!backend_->open(w(path)))message_->setText(t("无法打开素材，请结束当前任务后重试。","Cannot open this file. Finish the current job and try again."));refresh();}
     void export_media(){
         if(!backend_)return;QPointer<MediaStudioPage> self(this);QString suffix=format_->currentIndex()==1?".gif":format_->currentIndex()==2?".mkv":".mp4";QString suggestion=QFileInfo(loaded_).absolutePath()+"/"+QFileInfo(loaded_).completeBaseName()+"_LightBlock"+suffix;
@@ -28,7 +42,7 @@ class MediaStudioPage final:public QWidget {
     }
     void refresh(){
         if(!backend_)return;UiStudioState next{};backend_->state(&next);bool busy=next.phase==1||next.phase==3,ready=next.width>0&&(next.phase==2||next.phase==4);
-        browse_->setEnabled(!busy);form_->setEnabled(ready);export_->setEnabled(ready);play_->setEnabled(ready);cancel_->setEnabled(busy);progress_->setRange(next.phase==1?0:0,next.phase==1?0:100);progress_->setValue(next.progress);
+        recover_->setEnabled(backend_&&!busy);browse_->setEnabled(!busy);form_->setEnabled(ready);export_->setEnabled(ready);play_->setEnabled(ready);cancel_->setEnabled(busy);progress_->setRange(next.phase==1?0:0,next.phase==1?0:100);progress_->setValue(next.progress);
         if(next.serial!=snapshot_.serial){source_->setText(s(next.source));message_->setText(s(next.message));if(next.phase==4)message_->setText(s(next.message)+"\n"+s(next.destination));
             if(next.width>0){details_->setText(t("%1 × %2 px · %3 秒 · %4 fps","%1 × %2 px · %3 seconds · %4 fps").arg(next.width).arg(next.height).arg(next.duration_ms/1000.,0,'f',3).arg(next.fps,0,'f',3));if(loaded_!=s(next.source)){
                 loaded_=s(next.source);first_->setMaximum(next.duration_ms/1000.);last_->setMaximum(next.duration_ms/1000.);first_->setSingleStep(1./std::max(1.,next.fps));last_->setSingleStep(1./std::max(1.,next.fps));first_->setValue(0);last_->setValue(next.duration_ms/1000.);int values[]={0,0,next.width,next.height};for(int n=0;n<4;++n){crop_[n]->setMaximum(n%2?next.height:next.width);crop_[n]->setValue(values[n]);}
@@ -40,7 +54,7 @@ public:
     explicit MediaStudioPage(QWidget* parent=nullptr):QWidget(parent){
         backend_=static_cast<UiStudioApi const*>(api.extension(5));if(backend_&&(backend_->version!=LB_STUDIO_UI_ABI||backend_->size!=sizeof(UiStudioApi)))backend_=nullptr;
         auto outer=new QVBoxLayout(this);outer->setContentsMargins(0,0,0,0);outer->setSpacing(14);outer->addWidget(label(t("让每个片段，刚刚好。","Make every clip just right."),"section"));outer->addWidget(label(t("时间截取 · 画面裁剪 · 视频转 GIF · 独立导出，保留原素材","Time trim · Picture crop · Video to GIF · Export a new file and preserve the source"),"muted",true));
-        auto row=new QHBoxLayout;source_=new QLineEdit;source_->setReadOnly(true);source_->setPlaceholderText(t("选择视频或 GIF 文件","Choose a video or GIF"));row->addWidget(source_,1);browse_=button(t("选择素材…","Choose media…"),[this]{choose();});row->addWidget(browse_);outer->addLayout(row);details_=label(t("尚未选择素材","No media selected"),"muted",true);outer->addWidget(details_);
+        auto row=new QHBoxLayout;source_=new QLineEdit;source_->setReadOnly(true);source_->setPlaceholderText(t("选择视频或 GIF 文件","Choose a video or GIF"));row->addWidget(source_,1);browse_=button(t("选择素材…","Choose media…"),[this]{choose();});row->addWidget(browse_);recover_=button(t("找回中断录屏","Recover recording"),[this]{recover();});row->addWidget(recover_);outer->addLayout(row);details_=label(t("尚未选择素材","No media selected"),"muted",true);outer->addWidget(details_);
         host_=new QWidget;host_->setAttribute(Qt::WA_NativeWindow);host_->setStyleSheet("background:#0c1016;");host_->setMinimumHeight(220);host_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);host_->hide();outer->addWidget(host_);play_=button(t("播放预览","Play preview"),[this]{if(playing_){stop_preview();return;}if(loaded_.isEmpty())return;host_->show();api.play_file(w(loaded_),uintptr_t(host_->winId()));playing_=true;play_->setText(t("停止预览","Stop preview"));});outer->addWidget(play_,0,Qt::AlignLeft);
         form_=new QWidget;auto form=new QFormLayout(form_);form->setContentsMargins(0,0,0,0);form->setVerticalSpacing(12);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);format_=new SettingsCombo;format_->addItems({t("高画质 MP4","High quality MP4"),t("动态 GIF（最多 256 色）","Animated GIF (up to 256 colours)"),t("无损 MKV（文件较大）","Lossless MKV (larger files)")});form->addRow(t("导出格式","Export format"),format_);
         first_=new SettingsDoubleSpinBox;last_=new SettingsDoubleSpinBox;for(auto box:{first_,last_}){box->setDecimals(3);box->setRange(0,86400);box->setSuffix(t(" 秒"," s"));box->setMinimumWidth(110);}auto times=new QHBoxLayout;times->addWidget(first_);times->addWidget(label(t("至","to")));times->addWidget(last_);form->addRow(t("时间范围","Time range"),times);
@@ -48,7 +62,7 @@ public:
         fps_=new SettingsSpinBox;fps_->setRange(1,30);fps_->setValue(12);form->addRow(t("GIF 帧率","GIF frame rate"),fps_);gif_width_=new SettingsCombo;gif_width_->addItem(t("保持源分辨率","Keep source resolution"),0);for(int width:{320,640,960})gif_width_->addItem(t("宽 %1 px","%1 px wide").arg(width),width);form->addRow(t("GIF 尺寸","GIF dimensions"),gif_width_);palette_=new SettingsCombo;palette_->addItems({t("快速调色板","Fast palette"),t("精细调色板","Precise palette")});form->addRow(t("GIF 调色板","GIF palette"),palette_);outer->addWidget(form_);
         connect(format_,&QComboBox::currentIndexChanged,this,[this](int index){fps_->setEnabled(index==1);gif_width_->setEnabled(index==1);palette_->setEnabled(index==1);});fps_->setEnabled(false);gif_width_->setEnabled(false);palette_->setEnabled(false);
         progress_=new QProgressBar;progress_->setRange(0,100);progress_->setValue(0);outer->addWidget(progress_);message_=label(t("GIF 使用两次流式处理，不把整段视频帧缓存在内存里。","GIF export uses two streaming passes instead of keeping all frames in memory."),"muted",true);message_->setTextInteractionFlags(Qt::TextSelectableByMouse);outer->addWidget(message_);auto actions=new QHBoxLayout;cancel_=button(t("取消任务","Cancel task"),[this]{if(backend_)backend_->cancel();});actions->addWidget(cancel_);actions->addStretch();export_=button(t("导出新文件…","Export new file…"),[this]{export_media();},nullptr,"primary");actions->addWidget(export_);outer->addLayout(actions);outer->addStretch();
-        browse_->setEnabled(backend_);export_->setEnabled(false);play_->setEnabled(false);cancel_->setEnabled(false);form_->setEnabled(false);if(!backend_)message_->setText(t("媒体组件未能加载，请重新安装软件。","The media component could not load. Reinstall the app."));poll_.setInterval(150);connect(&poll_,&QTimer::timeout,this,[this]{refresh();});poll_.start();refresh();
+        recover_->setEnabled(backend_);browse_->setEnabled(backend_);export_->setEnabled(false);play_->setEnabled(false);cancel_->setEnabled(false);form_->setEnabled(false);if(!backend_)message_->setText(t("媒体组件未能加载，请重新安装软件。","The media component could not load. Reinstall the app."));poll_.setInterval(150);connect(&poll_,&QTimer::timeout,this,[this]{refresh();});poll_.start();refresh();
     }
     ~MediaStudioPage()override{remember();stop_preview();}
     void showEvent(QShowEvent* event)override{refresh();poll_.start();QWidget::showEvent(event);}

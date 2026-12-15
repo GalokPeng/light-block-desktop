@@ -37,9 +37,15 @@ $headers = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -File | Where-Ob
 $headerStamp = ($headers | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
 $runtimeStamp = (Get-Item -LiteralPath (Join-Path $build 'runtime_identity.hpp')).LastWriteTimeUtc
 $objects = @()
+foreach ($source in (Get-ChildItem -LiteralPath (Join-Path $root 'third_party/quirc') -Filter '*.c')) {
+    $object = Join-Path $build ("qr_" + $source.BaseName + ".o")
+    & $clang --target=x86_64-w64-mingw32 -x c -std=c11 -Os -c $source.FullName -o $object
+    if ($LASTEXITCODE) { throw "Failed to build $source" }
+    $objects += $object
+}
 foreach ($source in $sources) {
     $object = Join-Path $build ($source.BaseName + '.o')
-    if ($rebuildPch -or -not (Test-Path -LiteralPath $object) -or (Get-Item -LiteralPath $object).LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or (Get-Item -LiteralPath $object).LastWriteTimeUtc -lt $headerStamp -or ($source.BaseName -eq 'media_process' -and (Get-Item -LiteralPath $object).LastWriteTimeUtc -lt $runtimeStamp)) {
+    if ($rebuildPch -or -not (Test-Path -LiteralPath $object) -or (Get-Item -LiteralPath $object).LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or (Get-Item -LiteralPath $object).LastWriteTimeUtc -lt $headerStamp -or ($source.BaseName -in 'media_process','plus' -and (Get-Item -LiteralPath $object).LastWriteTimeUtc -lt $runtimeStamp)) {
         & $clang @flags -include-pch $pch -c $source.FullName -o $object
         if ($LASTEXITCODE -ne 0) { throw ('C++ compilation failed: ' + $source.Name) }
     }
@@ -72,7 +78,11 @@ Copy-Item -LiteralPath (Join-Path $root 'README.md'),(Join-Path $root 'LICENSE')
 $runtime = Join-Path $dist 'runtime'
 New-Item -ItemType Directory -Force -Path $runtime | Out-Null
 $layout = & (Join-Path $root 'tools/build_taskbar.ps1') -CompilerRoot $CompilerRoot
-Copy-Item -LiteralPath $layout -Destination $runtime -Force
+$layoutDest = Join-Path $runtime ([IO.Path]::GetFileName($layout))
+# Explorer may still hold an identical, content-addressed layout DLL.
+if (!(Test-Path -LiteralPath $layoutDest) -or (Get-FileHash -LiteralPath $layout).Hash -ne (Get-FileHash -LiteralPath $layoutDest).Hash) {
+    Copy-Item -LiteralPath $layout -Destination $runtime -Force
+}
 Set-Content -LiteralPath (Join-Path $runtime 'taskbar-current.txt') -Value ([IO.Path]::GetFileName($layout)) -Encoding ascii
 Copy-Item -LiteralPath (Join-Path $root 'licenses') -Destination $dist -Recurse -Force
 $updater = & (Join-Path $root 'tools/build_update_launcher.ps1') -ClangPath $clang

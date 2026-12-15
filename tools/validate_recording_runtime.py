@@ -8,7 +8,7 @@ import sys
 CAPABILITIES = {
     "filters": {"amix", "apad", "aresample", "asetpts", "overlay", "palettegen", "paletteuse", "crop", "scale"},
     "muxers": {"mp4", "matroska", "gif", "image2", "rawvideo", "h264", "s16le"},
-    "encoders": {"libx264", "ffv1", "aac", "flac", "pcm_s16le", "gif", "png"},
+    "encoders": {"h264_mf", "libx264", "ffv1", "aac", "flac", "pcm_s16le", "gif", "png"},
     "devices": {"gdigrab", "lavfi"},
 }
 

@@ -67,7 +67,7 @@ void refresh_options() {
     if(!s_options.window) return;if(s_options.brush) DeleteObject(s_options.brush);s_options.brush=CreateSolidBrush(option_bg());
     for(UINT n=0;n<ARRAYSIZE(options);++n) {
         auto const& field=options[n];SetWindowTextW(s_options.labels[n],tr(field.zh,field.en));
-        if(field.kind==COMBO) { int selected=int(SendMessageW(s_options.controls[n],CB_GETCURSEL,0,0));if(field.offset==offsetof(Settings,monitor)){int actual=int(SendMessageW(s_options.controls[n],CB_GETITEMDATA,selected,0));populate_display_combo(s_options.controls[n],actual);}else{SendMessageW(s_options.controls[n],CB_RESETCONTENT,0,0);choices(s_options.controls[n],tr(field.choices_zh,field.choices_en));SendMessageW(s_options.controls[n],CB_SETCURSEL,selected,0);} }
+        if(field.kind==COMBO) { int selected=int(SendMessageW(s_options.controls[n],CB_GETCURSEL,0,0));if(field.offset==offsetof(Settings,monitor)||field.offset==offsetof(Settings,organizer_screen)){int actual=int(SendMessageW(s_options.controls[n],CB_GETITEMDATA,selected,0));populate_display_combo(s_options.controls[n],actual,field.offset==offsetof(Settings,organizer_screen));}else{SendMessageW(s_options.controls[n],CB_RESETCONTENT,0,0);choices(s_options.controls[n],tr(field.choices_zh,field.choices_en));SendMessageW(s_options.controls[n],CB_SETCURSEL,selected,0);} }
     }
     SetWindowTextW(s_options.save,tr(L"保存并应用",L"Save and apply"));SetWindowTextW(s_options.start,tr(L"开始截屏",L"Start capture"));
     SetWindowTextW(s_options.startup,tr(L"开机启动",L"Start with Windows"));SetWindowTextW(s_options.night,tr(L"Windows 护眼设置",L"Windows night light"));
@@ -88,7 +88,7 @@ LRESULT CALLBACK options_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
             SendMessageW(control,WM_SETFONT,WPARAM(g_app.font),0);SendMessageW(s_options.labels[n],WM_SETFONT,WPARAM(g_app.font),0);SetWindowSubclass(control,option_control,1,0);
             if(field.kind==CHECK) SendMessageW(control,BM_SETCHECK,value?BST_CHECKED:BST_UNCHECKED,0);
             else if(field.kind==COMBO) {
-                if(field.offset==offsetof(Settings,monitor)){populate_display_combo(control,value);continue;}choices(control,tr(field.choices_zh,field.choices_en));
+                if(field.offset==offsetof(Settings,monitor)||field.offset==offsetof(Settings,organizer_screen)){populate_display_combo(control,value,field.offset==offsetof(Settings,organizer_screen));continue;}choices(control,tr(field.choices_zh,field.choices_en));
                 if(field.offset==offsetof(Settings,record_resolution)) for(int k=0;k<4;++k) if(resolutions[k]==value) { value=k;break; }
                 if(field.offset==offsetof(Settings,record_fps)) for(int k=0;k<6;++k) if(rates[k]==value) { value=k;break; }
                 SendMessageW(control,CB_SETCURSEL,value,0);

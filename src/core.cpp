@@ -47,6 +47,11 @@ void log_line(const wchar_t *format, ...) {
     wchar_t path[LB_PATH], line[2048], out[2200]; SYSTEMTIME now;
     if(!*g_app.data) return;
     path_join(path,LB_PATH,g_app.data,L"native.log");
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if(GetFileAttributesExW(path,GetFileExInfoStandard,&info)&&(info.nFileSizeHigh||info.nFileSizeLow>=4*1024*1024)){
+        wchar_t previous[LB_PATH];
+        if(SUCCEEDED(StringCchPrintfW(previous,LB_PATH,L"%s.1",path)))MoveFileExW(path,previous,MOVEFILE_REPLACE_EXISTING);
+    }
     va_list args; va_start(args,format); StringCchVPrintfW(line,2048,format,args); va_end(args);
     GetLocalTime(&now);
     StringCchPrintfW(out,2200,L"%04d-%02d-%02d %02d:%02d:%02d [%lu] %s\r\n",now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,GetCurrentProcessId(),line);
@@ -93,7 +98,7 @@ struct SettingField { const wchar_t *section,*key;size_t offset;int initial,low,
 #define WIDE(s) WIDE_INNER(s)
 #define FIELD(section,name,def,lo,hi) {L##section,WIDE(#name),offsetof(Settings,name),def,lo,hi}
 static const SettingField fields[]={
- FIELD("organizer",organizer_custom_position,0,0,1),FIELD("organizer",organizer_x,0,-32768,32767),FIELD("organizer",organizer_y,0,-32768,32767),
+ FIELD("organizer",organizer_screen,0,0,INT_MAX),FIELD("organizer",organizer_custom_position,0,0,1),FIELD("organizer",organizer_x,0,-32768,32767),FIELD("organizer",organizer_y,0,-32768,32767),
  FIELD("wallpaper",fit,0,0,3),FIELD("wallpaper",monitor,0,0,16),
  FIELD("wallpaper",fullscreen_pause,1,0,1),FIELD("wallpaper",battery_pause,1,0,1),FIELD("wallpaper",restore_on_start,1,0,1),
  FIELD("organizer",organizer_enabled,0,0,1),FIELD("organizer",organizer_alignment,2,0,2),FIELD("organizer",organizer_view,0,0,2),
@@ -117,6 +122,13 @@ void load_config(void) {
     for(UINT n=0;n<ARRAYSIZE(fields);++n) { const SettingField *f=&fields[n];int value=(int)GetPrivateProfileIntW(f->section,f->key,f->initial,g_app.config);if(value<f->low || value>f->high) value=f->initial;memcpy((BYTE*)&g_app.settings+f->offset,&value,sizeof value); }
     if(!valid_capture_hotkey(UINT(g_app.settings.capture_modifiers),UINT(g_app.settings.capture_key))){g_app.settings.capture_modifiers=MOD_CONTROL|MOD_ALT;g_app.settings.capture_key='A';}
     const wchar_t* views[]={L"view_top",L"view_center",L"view_bottom"};for(int n=0;n<3;++n)g_app.settings.organizer_views[n]=std::clamp(int(GetPrivateProfileIntW(L"organizer",views[n],n==g_app.settings.organizer_alignment?g_app.settings.organizer_view:0,g_app.config)),0,2);g_app.settings.organizer_view=g_app.settings.organizer_views[g_app.settings.organizer_alignment];
+    for(int i=0;i<16;++i){
+        wchar_t key[24],text[64]{};StringCchPrintfW(key,24,L"screen_%d",i);
+        GetPrivateProfileStringW(L"organizer",key,L"",text,64,g_app.config);
+        ShelfPosition pos{};
+        if(swscanf(text,L"%d,%d,%d",&pos.screen,&pos.x,&pos.y)!=3||pos.screen<=0||pos.x<0||pos.x>10000||pos.y<0||pos.y>10000)pos={};
+        g_app.settings.screen_positions[i]=pos;
+    }
     GetPrivateProfileStringW(L"wallpaper",L"active_path",L"",g_app.settings.active_path,LB_PATH,g_app.config);
     GetPrivateProfileStringW(L"capture",L"directory",L"",g_app.settings.capture_directory,LB_PATH,g_app.config);
 }
@@ -135,6 +147,12 @@ BOOL save_config(void) {
     const wchar_t* views[]={L"view_top",L"view_center",L"view_bottom"};for(int n=0;n<3&&ok;++n){StringCchPrintfW(value,12,L"%d",n==g_app.settings.organizer_alignment?g_app.settings.organizer_view:g_app.settings.organizer_views[n]);ok=WritePrivateProfileStringW(L"organizer",views[n],value,temp);}
     ok=ok && WritePrivateProfileStringW(L"wallpaper",L"active_path",g_app.settings.active_path,temp);
     ok=ok && WritePrivateProfileStringW(L"capture",L"directory",g_app.settings.capture_directory,temp);
+    for(int i=0;i<16&&ok;++i){
+        auto pos=g_app.settings.screen_positions[i];if(!pos.screen)continue;
+        wchar_t key[24],text[64];StringCchPrintfW(key,24,L"screen_%d",i);
+        StringCchPrintfW(text,64,L"%d,%d,%d",pos.screen,pos.x,pos.y);
+        ok=WritePrivateProfileStringW(L"organizer",key,text,temp);
+    }
     WritePrivateProfileStringW(NULL,NULL,NULL,temp);
     if(ok) ok=MoveFileExW(temp,g_app.config,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
     if(!ok) DeleteFileW(temp);

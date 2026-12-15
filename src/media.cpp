@@ -1,3 +1,6 @@
+#include "preferences.hpp"
+#include <dwmapi.h>
+#include "preferences.hpp"
 #include "lb.h"
 #include <mfapi.h>
 #include <mfmediaengine.h>
@@ -25,6 +28,38 @@ public:
     }
 };
 
+namespace {
+int performance_mode=1;
+void worker_power(){
+    lb::prefs::reload();
+    performance_mode=lb::prefs::number("power",1,0,2);
+    SetPriorityClass(GetCurrentProcess(),performance_mode==2?NORMAL_PRIORITY_CLASS:BELOW_NORMAL_PRIORITY_CLASS);
+    PROCESS_POWER_THROTTLING_STATE state{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        performance_mode==1?0u:ULONG(PROCESS_POWER_THROTTLING_EXECUTION_SPEED),
+        performance_mode==0?ULONG(PROCESS_POWER_THROTTLING_EXECUTION_SPEED):0u};
+    SetProcessInformation(GetCurrentProcess(),ProcessPowerThrottling,&state,sizeof state);
+}
+bool obscured(HMONITOR monitor){
+    static unsigned count{};
+    if(!lb::prefs::number("coverPause",1,0,1)){count=0;return false;}
+    MONITORINFO mi{sizeof mi};if(!GetMonitorInfoW(monitor,&mi))return false;
+    HRGN rest=CreateRectRgnIndirect(&mi.rcWork),part=CreateRectRgn(0,0,0,0);
+    lb::scope_exit cleanup([&]{if(rest)DeleteObject(rest);if(part)DeleteObject(part);});
+    unsigned limit=0;
+    for(auto window=GetTopWindow(nullptr);window&&limit++<512;window=GetWindow(window,GW_HWNDNEXT)){
+        if(!IsWindowVisible(window)||IsIconic(window)||(GetWindowLongW(window,GWL_EXSTYLE)&(WS_EX_TOOLWINDOW|WS_EX_LAYERED|WS_EX_TRANSPARENT)))continue;
+        wchar_t cls[96]{};GetClassNameW(window,cls,96);
+        if(!wcscmp(cls,L"WorkerW")||!wcscmp(cls,L"Progman")||!wcsncmp(cls,L"Shell_",6))continue;
+        DWORD hidden{};RECT r{};
+        if(FAILED(DwmGetWindowAttribute(window,DWMWA_CLOAKED,&hidden,sizeof hidden))||hidden||
+           FAILED(DwmGetWindowAttribute(window,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof r)))continue;
+        if(SetRectRgn(part,r.left,r.top,r.right,r.bottom)&&CombineRgn(rest,rest,part,RGN_DIFF)==NULLREGION){
+            count=std::min(2u,count+1);return count==2;
+        }
+    }
+    count=0;return false;
+}
+}
 struct Worker {
     HWND window,owner,embed; DWORD token;
     Image image; MediaKind kind;
@@ -190,7 +225,13 @@ static LRESULT CALLBACK worker_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
             auto started=GetTickCount64();
             HRESULT hr=image_next(&w->image);
             w->frame_due=lb::next_frame_due(started,w->image.delay);
-            if(SUCCEEDED(hr)) image_frame(w);else { w->error=hr;PostMessageW(window,WM_CLOSE,0,0); }
+            if(SUCCEEDED(hr)){
+                // Advance the decoder on its original clock, limiting paints only.
+                static ULONGLONG last{};
+                if(w->desktop&&started-last<(performance_mode==0?65u:performance_mode==1?32u:0u))
+                    SetTimer(window,1,lb::frame_wait(GetTickCount64(),w->frame_due,w->image.delay),nullptr);
+                else{last=started;image_frame(w);}
+            }else { w->error=hr;PostMessageW(window,WM_CLOSE,0,0); }
         } else if(wp==2) {
             if(w->parent) { DWORD state=WaitForSingleObject(w->parent,0);if(state!=WAIT_TIMEOUT) { if(state==WAIT_FAILED) w->error=HRESULT_FROM_WIN32(GetLastError());log_line(L"parent watch ended state=%lu hr=0x%08lX",state,DWORD(w->error));PostMessageW(window,WM_CLOSE,0,0);return 0; } }
             if(w->embed&&w->ready) {
@@ -203,7 +244,7 @@ static LRESULT CALLBACK worker_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
             if(w->desktop) {
                 if(!IsWindow(GetParent(window))||!refresh_desktop_geometry(w)) { w->error=HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);PostMessageW(window,WM_CLOSE,0,0);return 0; }
                 SYSTEM_POWER_STATUS power={};BOOL on_battery=g_app.settings.battery_pause && GetSystemPowerStatus(&power) && power.ACLineStatus==0;
-                BOOL paused=w->locked||w->display_off||(g_app.settings.fullscreen_pause && fullscreen_on(w->monitor,window)) || on_battery;
+                BOOL paused=obscured(w->monitor)||w->locked||w->display_off||(g_app.settings.fullscreen_pause && fullscreen_on(w->monitor,window)) || on_battery;
                 if(w->ready&&paused!=w->auto_paused) { w->auto_paused=paused;playback_pause(w); }
             }
             if(!w->ready && GetTickCount64()-w->began>14000) { w->error=HRESULT_FROM_WIN32(ERROR_TIMEOUT);PostMessageW(window,WM_CLOSE,0,0); }
@@ -213,7 +254,7 @@ static LRESULT CALLBACK worker_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
         if(wp==1) { w->paused=!w->paused;playback_pause(w); }
         else if(wp==2 && w->engine) { w->muted=!w->muted;w->engine->SetMuted(w->muted); }
         else if(wp==3 && w->engine) { double duration=w->engine->GetDuration();if(std::isfinite(duration)&&duration>0) w->engine->SetCurrentTime(std::clamp(double(lp)/1000.,0.,duration)); }
-        else if(wp==4) { load_config();video_resize(w);InvalidateRect(window,nullptr,FALSE); }
+        else if(wp==4) { load_config();worker_power();video_resize(w);InvalidateRect(window,nullptr,FALSE); }
         else if(wp==5) { w->paused=lp!=0;playback_pause(w); }
         else if(wp==6) { if(w->engine_ex)video_resize(w);else embed_resize(w);InvalidateRect(window,nullptr,FALSE);return 0; }
         if(w->owner) PostMessageW(w->owner,WM_LB_STATE,w->token,(w->paused?1:0)|(w->muted?2:0));
@@ -256,8 +297,8 @@ static int qt_media_main(Worker* w) {
     request.settings={g_app.settings.fit,g_app.settings.monitor,g_app.settings.fullscreen_pause,g_app.settings.battery_pause};
     request.attach=[](uintptr_t window,int monitor)->int{return desktop_attach(HWND(window),current_monitor(monitor))!=FALSE;};
     request.geometry=[](int monitor,UiMediaRect* rect)->int {if(!rect) return 0;MONITORINFO info{sizeof info};if(!GetMonitorInfoW(current_monitor(monitor),&info)) return 0;*rect={info.rcMonitor.left,info.rcMonitor.top,info.rcMonitor.right-info.rcMonitor.left,info.rcMonitor.bottom-info.rcMonitor.top};return 1;};
-    request.fullscreen=[](uintptr_t window,int monitor)->int{return fullscreen_on(current_monitor(monitor),HWND(window))!=FALSE;};
-    request.settings_changed=[](UiMediaSettings* settings){load_config();if(settings) *settings={g_app.settings.fit,g_app.settings.monitor,g_app.settings.fullscreen_pause,g_app.settings.battery_pause};};
+    request.fullscreen=[](uintptr_t window,int monitor)->int{return obscured(current_monitor(monitor))||(g_app.settings.fullscreen_pause&&fullscreen_on(current_monitor(monitor),HWND(window)));};
+    request.settings_changed=[](UiMediaSettings* settings){load_config();worker_power();if(settings) *settings={g_app.settings.fit,g_app.settings.monitor,g_app.settings.fullscreen_pause,g_app.settings.battery_pause};};
     request.log=[](wchar_t const* line){log_line(L"%s",line);};
     UiMediaResult result{};int code=api->run(&request,&result);w->error=HRESULT(result.error);w->ready=result.ready;w->frames=UINT(result.frames);
     if(w->report) {
@@ -290,6 +331,7 @@ int worker_main(int argc,wchar_t **argv) {
         if(w->display_notify) UnregisterPowerSettingNotification(w->display_notify);
         if(w->wts_library) {using Fn=BOOL(WINAPI*)(HWND);auto fn=reinterpret_cast<Fn>(GetProcAddress(w->wts_library,"WTSUnRegisterSessionNotification"));if(fn) fn(w->window);FreeLibrary(w->wts_library);}
     });
+    if(w->desktop)worker_power();
     w->kind=media_kind(w->path);
     if(qt_media&&w->kind==MEDIA_VIDEO) return qt_media_main(w);
     WNDCLASSW cls={};cls.lpfnWndProc=worker_proc;cls.hInstance=g_app.instance;cls.lpszClassName=LB_PLAYER;cls.hCursor=LoadCursorW(NULL,IDC_ARROW);

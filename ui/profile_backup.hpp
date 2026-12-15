@@ -1,0 +1,213 @@
+#pragma once
+#include "ui.hpp"
+#include "dialogs.hpp"
+#include <QtConcurrent>
+
+namespace ui::backup {
+constexpr int MaxBytes=32*1024*1024;
+constexpr int MaxEncoded=48*1024*1024;
+constexpr int MaxFiles=4096;
+using Files=QMap<QString,QByteArray>;
+inline QString path(QString const& root,QString const& key){return QDir(root).filePath(key);}
+inline bool plain(QString const& file){
+    auto attributes=GetFileAttributesW(w(QDir::toNativeSeparators(file)));
+    if(attributes==INVALID_FILE_ATTRIBUTES){auto e=GetLastError();return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND;}
+    return !(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
+}
+inline bool safe(QString const& root){
+    return plain(root)&&plain(path(root,"notes"))&&plain(path(root,"backups"));
+}
+inline bool allowed(QString const& key){
+    static QRegularExpression note(R"(\Anotes/note-[a-z0-9A-Z_-]{1,128}\.txt(?:\.ini)?\z)");
+    return key=="preferences.json"||key=="settings.ini"||key=="organizer.json"||key=="library.json"||note.match(key).hasMatch();
+}
+inline bool valid(QString const& key,QByteArray const& data){
+    if(!allowed(key))return false;
+    if(key=="settings.ini"){
+        if(data.size()>1024*1024||data.size()%2||!data.startsWith("\xff\xfe"))return false;
+        auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(data.constData()),data.size()/2);
+        return text.contains("[appearance]")&&text.contains("[organizer]")&&!text.contains(QChar(0));
+    }
+    if(key.startsWith("notes/"))return data.size()<=4*1024*1024;
+    auto object=QJsonDocument::fromJson(data).object();
+    if(key=="preferences.json")return data.size()<=1024*1024&&QJsonDocument::fromJson(data).isObject();
+    if(key=="library.json")return data.size()<=4096&&object["hidden_builtins"].isDouble();
+    auto groups=object["groups"].toArray();auto entries=object["entries"].toArray();
+    if(data.size()>4194304||object["schema"].toInt()!=1||!object["entries"].isArray()||groups.isEmpty()||groups.size()>128)return false;
+    QSet<QString> ids;
+    for(auto group:groups){
+        auto id=group.toObject()["id"].toString();
+        if(id.isEmpty()||id.size()>100||ids.contains(id)||group.toObject()["name"].toString().size()>120||
+           group.toObject()["patterns"].toString().size()>240)return false;
+        ids.insert(id);
+    }
+    if(entries.size()>10000)return false;
+    QSet<QString> paths;
+    for(auto entry:entries){
+        auto item=entry.toObject();auto file=item["path"].toString();auto name=file.toLower();
+        if(file.isEmpty()||paths.contains(name)||!ids.contains(item["group"].toString())||
+           item["pin"].toInt()<0||item["pin"].toInt()>10)return false;
+        if(item["system"].toBool()){
+            if(file!="shell:MyComputerFolder"&&file!="shell:RecycleBinFolder"&&file!="ms-settings:")return false;
+        }else if(!QDir::isAbsolutePath(QDir::fromNativeSeparators(file)))return false;
+        paths.insert(name);
+    }
+    return true;
+}
+inline bool save(QString const& file,QByteArray const& data){
+    if(!plain(file))return false;
+    QSaveFile output(file);
+    return output.open(QIODevice::WriteOnly)&&output.write(data)==data.size()&&output.commit();
+}
+inline QByteArray read(QString const& file,int limit){
+    if(!plain(file))return {};
+    QFile f(file);
+    if(!f.open(QIODevice::ReadOnly)||f.size()>limit)return {};
+    auto bytes=f.read(limit+1);
+    if(bytes.size()!=f.size()||f.error()!=QFileDevice::NoError)return {};
+    return bytes.isEmpty()?QByteArray(""):bytes;
+}
+inline bool collect(QString const& root,Files& out){
+    if(!safe(root))return false;
+    QStringList names{"settings.ini","preferences.json","organizer.json","library.json"};
+    for(auto const& name:QDir(path(root,"notes")).entryList({"note-*.txt","note-*.txt.ini"},QDir::Files|QDir::Hidden))
+        names<<"notes/"+name;
+    if(names.size()>MaxFiles)return false;
+    int left=MaxBytes;
+    for(auto const& name:names){
+        auto file=path(root,name);
+        if(!QFileInfo::exists(file))continue;
+        auto data=read(file,left);
+        if(data.isNull()||!valid(name,data))return false;
+        out.insert(name,data);left-=int(data.size());
+    }
+    return out.contains("settings.ini");
+}
+inline QByteArray encode(Files const& files){
+    QJsonObject rows;
+    for(auto i=files.cbegin();i!=files.cend();++i)rows.insert(i.key(),QString::fromLatin1(i.value().toBase64()));
+    auto payload=QJsonDocument(rows).toJson(QJsonDocument::Compact);
+    return "LightBlock/1\n"+QCryptographicHash::hash(payload,QCryptographicHash::Sha256).toHex()+"\n"+payload;
+}
+inline bool decode(QByteArray const& bytes,Files& out){
+    out.clear();
+    if(bytes.size()>MaxEncoded||!bytes.startsWith("LightBlock/1\n")||bytes.size()<80||bytes[77]!='\n')return false;
+    auto payload=bytes.mid(78);
+    if(bytes.mid(13,64)!=QCryptographicHash::hash(payload,QCryptographicHash::Sha256).toHex())return false;
+    auto rows=QJsonDocument::fromJson(payload).object();
+    if(rows.size()>MaxFiles||!rows.contains("settings.ini"))return false;
+    QSet<QString> known;int left=MaxBytes;
+    for(auto it=rows.begin();it!=rows.end();++it){
+        auto key=it.key();auto folded=key.toCaseFolded();
+        if(!allowed(key)||!it.value().isString()||known.contains(folded))return false;
+        known.insert(folded);
+        auto parsed=QByteArray::fromBase64Encoding(it.value().toString().toLatin1(),QByteArray::AbortOnBase64DecodingErrors);
+        if(!parsed||parsed.decoded.size()>left||!valid(key,parsed.decoded))return false;
+        left-=int(parsed.decoded.size());out.insert(key,parsed.decoded);
+    }
+    return true;
+}
+inline bool snapshot(QString const& root,QString const& file){
+    Files files;return collect(root,files)&&save(file,encode(files));
+}
+inline void daily(QString const& root){
+    QDir dir(path(root,"backups"));
+    if(!safe(root)||!dir.mkpath("."))return;
+    auto file=dir.filePath("daily-"+QDate::currentDate().toString("yyyyMMdd")+".lbbackup");
+    if(QFileInfo::exists(file)||!snapshot(root,file))return;
+    auto names=dir.entryList({"daily-????????.lbbackup"},QDir::Files|QDir::NoSymLinks,QDir::Name|QDir::Reversed);
+    static QRegularExpression pattern(R"(\Adaily-\d{8}\.lbbackup\z)");
+    for(auto const& name:names.mid(3))if(pattern.match(name).hasMatch())QFile::remove(dir.filePath(name));
+}
+inline bool apply(QString const& root,Files const& files){
+    if(!safe(root)||!QDir(root).mkpath("notes"))return false;
+    for(auto i=files.cbegin();i!=files.cend();++i)if(!save(path(root,i.key()),i.value()))return false;
+    return true;
+}
+// The journal is durable before the first replacement. Retry an interrupted rollback
+// before opening the library or claiming any Windows desktop resources.
+inline int restore(QString const& root){
+    auto pending=path(root,"pending-restore.lbbackup"),journal=path(root,"restore-journal.lbbackup");
+    auto reject=[&]{return QFile::rename(pending,pending+".failed-"+QUuid::createUuid().toString(QUuid::Id128))?0:-1;};
+    if(!safe(root))return QFileInfo::exists(journal)?-1:reject();
+    Files next,previous;
+    bool rollback=QFileInfo::exists(journal);
+    if(!decode(read(pending,MaxEncoded),next)){
+        if(rollback)return -1;
+        return QFile::rename(pending,pending+".invalid-"+QUuid::createUuid().toString(QUuid::Id128))?0:-1;
+    }
+    if(rollback){
+        if(!decode(read(journal,MaxEncoded),previous))return -1;
+    }else{
+        if(!collect(root,previous)||!QDir(root).mkpath("backups"))return reject();
+        for(auto i=next.cbegin();i!=next.cend();++i){
+            auto target=path(root,i.key());
+            if(!plain(target)||(QFileInfo::exists(target)&&!previous.contains(i.key())))return reject();
+        }
+        auto archive=encode(previous);
+        auto copy=path(root,"backups/before-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+".lbbackup");
+        if(!save(copy,archive)||!save(journal,archive))return reject();
+        if(apply(root,next)){
+            if(!QFile::remove(journal))return -1;
+            return QFile::remove(pending)?1:-1;
+        }
+    }
+    if(!apply(root,previous))return -1;
+    for(auto i=next.cbegin();i!=next.cend();++i){
+        if(previous.contains(i.key()))continue;
+        auto file=path(root,i.key());
+        if(QFileInfo::exists(file)&&(!plain(file)||read(file,MaxBytes)!=i.value()||!QFile::remove(file)))return -1;
+    }
+    if(!QFile::remove(journal))return -1;
+    return reject();
+}
+inline void export_profile(QWidget* owner){
+    auto root=s(state.data);QPointer<QWidget> guard(owner);
+    auto dest=dialogs::save(owner,ui::tr("导出备份","Export backup"),"LightBlock-"+QDate::currentDate().toString("yyyyMMdd")+".lbbackup","Light Block (*.lbbackup)");
+    if(!guard||dest.isEmpty())return;
+    if(!dest.endsWith(".lbbackup",Qt::CaseInsensitive))dest+=".lbbackup";
+    if(!snapshot(root,dest))QMessageBox::warning(owner,ui::tr("备份失败","Backup failed"),
+        ui::tr("无法读取配置或写入备份，请检查目录权限和 32 MB 大小限制。","Check settings, permissions and the 32 MB limit."));
+    else QMessageBox::information(owner,ui::tr("备份已保存","Backup saved"),QDir::toNativeSeparators(dest));
+}
+inline void import_profile(QWidget* owner){
+    QPointer<QWidget> guard(owner);auto root=s(state.data);
+    auto file=dialogs::open(owner,ui::tr("导入备份","Import backup"),path(root,"backups"),"Light Block (*.lbbackup)");
+    if(!guard||file.isEmpty())return;
+    auto bytes=read(file,MaxEncoded);Files files;
+    if(!decode(bytes,files)){
+        QMessageBox::warning(owner,ui::tr("无法恢复","Cannot restore"),ui::tr("备份损坏、超出限制或版本不兼容。","Damaged, oversized or incompatible backup."));return;
+    }
+    auto title=ui::tr("导入备份","Import backup");
+    if(QMessageBox::question(owner,title,ui::tr("请仅导入可信备份。下次启动时先备份当前数据，再替换设置、分组和同名便签。其他便签保留。继续吗？","Use trusted backups only. On restart, save current data, then replace settings, groups and matching notes. Other notes stay. Continue?"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes||!guard)return;
+    if(!safe(root)||QFileInfo::exists(path(root,"restore-journal.lbbackup"))||!save(path(root,"pending-restore.lbbackup"),bytes)){
+        QMessageBox::warning(owner,title,ui::tr("无法写入数据目录。","Could not write the data folder."));return;
+    }
+    QMessageBox::information(owner,title,ui::tr("已验证。请从托盘退出轻块桌面，再重新启动以恢复。","Verified. Quit from the tray and reopen Light Block to restore."));
+}
+inline bool fixture_tests(){
+    QTemporaryDir temp;if(!temp.isValid())return false;
+    auto root=temp.path();QDir dir(root);if(!dir.mkpath("notes"))return false;
+    QString name="notes/note-test.txt";
+    QString text="[appearance]\r\ndark=1\r\n[organizer]\r\norganizer_screen=7\r\n";
+    QByteArray ini("\xff\xfe",2);ini.append(reinterpret_cast<const char*>(text.utf16()),text.size()*2);
+    Files files{{"settings.ini",ini},{name,"old"},{"organizer.json",R"({"schema":1,"groups":[{"id":"docs"}],"entries":[]})"}};
+    if(!apply(root,files)||!save(dir.filePath("clipboard.dat"),"private"))return false;
+    auto file=dir.filePath("pending-restore.lbbackup");Files decoded;
+    if(!snapshot(root,file)||!decode(read(file,MaxEncoded),decoded)||decoded!=files)return false;
+    auto bad=encode(files);bad[bad.size()-2]='!';
+    if(decode(bad,decoded))return false;
+    auto evil=files;evil["notes/../test.txt"]="bad";if(decode(encode(evil),decoded))return false;
+    if(!save(dir.filePath(name),"new")||restore(root)!=1||read(dir.filePath(name),99)!="old")return false;
+    auto newer=files;newer[name]="replaced";newer["notes/note-extra.txt"]="extra";
+    if(!save(file,encode(newer))||!save(dir.filePath("restore-journal.lbbackup"),encode(files))||!apply(root,newer)||
+       restore(root)!=0||read(dir.filePath(name),99)!="old"||dir.exists("notes/note-extra.txt"))return false;
+    auto backups=QDir(dir.filePath("backups"));
+    for(int n=1;n<=4;++n)if(!save(backups.filePath("daily-2020010"+QString::number(n)+".lbbackup"),encode(files)))return false;
+    daily(root);daily(root);
+    return backups.entryList({"daily-*.lbbackup"},QDir::Files).size()==3&&backups.entryList({"before-*.lbbackup"},QDir::Files).size()==1;
+}
+}
+extern "C" __declspec(dllexport) int LightBlockRestoreProfile(wchar_t const* data){
+    try{return ui::backup::restore(ui::s(data));}catch(...){return -1;}
+}

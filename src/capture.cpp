@@ -239,6 +239,12 @@ void capture_command(uintptr_t owner,int command,int value,wchar_t const* text) 
     if(!surface.document)return;
     if(command==CaptureUndo||command==CaptureRedo){commit_text(surface);auto view_before=source_view(surface);if(command==CaptureUndo)surface.document->undo();else surface.document->redo();surface.active=-1;surface.wheel_target=-3;surface.wheel_delta=0;sync_number(surface);if(!is_capture)pin_view_changed(surface,view_before);InvalidateRect(surface.window,nullptr,FALSE);update_toolbar(surface);return;}
     if(command==CapturePin){if(surface.complete)DestroyWindow(surface.window);else if(is_capture)finish(*session,true,false);else close_toolbar(surface);return;}
+    if(command==CaptureOcr){
+        if(surface.complete)return;
+        commit_text(surface);unique_gdi<HBITMAP> result;
+        if(!frontend::recognize(render_result(surface,result)))error_box(surface.window,tr(L"识别未启动",L"Could not start recognition"),E_FAIL);
+        return;
+    }
     if(command==CaptureSave){if(is_capture)finish(*session,false,true);else save_image(surface);return;}
     if(command==CaptureCopy){commit_text(surface);if(copy_surface(surface)&&is_capture)DestroyWindow(surface.window);return;}
     if((command==CaptureRecord||command==CaptureLongshot)&&is_capture){if(!session->transition_queued){session->transition_queued=true;PostMessageW(surface.window,WM_APP+80,WPARAM(command),LPARAM(++session->transition_serial));}return;}

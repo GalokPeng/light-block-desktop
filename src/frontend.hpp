@@ -6,6 +6,10 @@ struct UiRecordingExports;
 struct UiScrollExports;
 namespace lb::frontend {
 bool initialize(bool visible);
+int restore_profile();
+void schedule_backup();
+bool recognize(HBITMAP bitmap);
+bool folder_preview(wchar_t const* path);
 bool active();
 int run();
 void show(int page=-1);

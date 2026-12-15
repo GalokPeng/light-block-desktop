@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <wchar.h>
 enum{LB_SCROLL_UI_ABI=1};
-enum UiScrollCommand{ScrollFinish=1,ScrollCancel,ScrollNext,ScrollUndo,ScrollManual};
+enum UiScrollCommand{ScrollFinish=1,ScrollCancel,ScrollNext,ScrollUndo,ScrollManual,ScrollLess,ScrollMore};
 struct UiScrollState{
     int english,left,top,width,height,pages,frame_height,overlap,preview_height;
     int can_next,can_undo,can_manual,finishing;

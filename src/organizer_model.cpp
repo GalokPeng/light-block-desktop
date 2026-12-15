@@ -1,3 +1,4 @@
+#include "preferences.hpp"
 #include "organizer.hpp"
 #include "json.h"
 #include <filesystem>
@@ -56,7 +57,7 @@ bool Model::load() {
         if(entry.system) { if(entry.path!=L"shell:MyComputerFolder"&&entry.path!=L"shell:RecycleBinFolder"&&entry.path!=L"ms-settings:") return false; }
         else if(!absolute_file(entry.path)) return false;
         if(!known_group(next_groups,entry.group)||!paths.insert(lower(entry.path)).second||next_entries.size()>=10000) return false;
-        entry.due=std::chrono::steady_clock::now()+std::chrono::minutes(1);next_entries.push_back(std::move(entry));
+        entry.due=std::chrono::steady_clock::now()+std::chrono::seconds(lb::prefs::seconds());next_entries.push_back(std::move(entry));
     }
     ++revision;groups=std::move(next_groups);entries=std::move(next_entries);initialize_groups();return true;
 }
@@ -116,7 +117,7 @@ bool Model::apply_scan(std::vector<RootListing> const& roots,bool defer_new,bool
     auto append=[&](std::wstring path,std::wstring name,bool directory,bool system,uint64_t modified) {
         auto existing=previous.find(lower(path));if(existing!=previous.end()) { Entry item=entries[existing->second];metadata_changed|=item.modified!=modified||item.directory!=directory;changed|=item.external||item.path!=path||(!item.custom_name&&item.name!=name);item.path=std::move(path);if(!item.custom_name)item.name=std::move(name);item.external=false;item.modified=modified;item.directory=directory;found.push_back(std::move(item));previous.erase(existing);return; }
         changed=true;
-        Entry item;item.path=std::move(path);item.name=std::move(name);item.group=classify(item.path,directory,system);item.modified=modified;item.system=system;item.directory=directory;item.loose=defer_new&&!system;item.due=std::chrono::steady_clock::now()+std::chrono::minutes(1);found.push_back(std::move(item));
+        Entry item;item.path=std::move(path);item.name=std::move(name);item.group=classify(item.path,directory,system);item.modified=modified;item.system=system;item.directory=directory;item.loose=defer_new&&!system;item.due=std::chrono::steady_clock::now()+std::chrono::seconds(lb::prefs::seconds());found.push_back(std::move(item));
     };
     append(L"shell:MyComputerFolder",tr(L"此电脑",L"This PC"),false,true,0);append(L"shell:RecycleBinFolder",tr(L"回收站",L"Recycle Bin"),false,true,0);append(L"ms-settings:",tr(L"Windows 设置",L"Windows settings"),false,true,0);
     for(auto const& root:roots) {
@@ -173,27 +174,43 @@ bool Model::collect(std::wstring const& path,std::wstring const& group){
         auto before=entry;
         if(!group.empty())entry.group=group;
         entry.loose=false;entry.manual_loose=false;
-        if(save()){undo_entry_=std::move(before);undo_removed_=false;return true;}
+        if(save()){remember({before});return true;}
         entry=std::move(before);return false;
     }
     return false;
 }
+bool Model::collect_many(std::set<std::wstring> const& paths,std::wstring const& group){
+    if(paths.empty()||!known_group(groups,group))return false;
+    auto before=entries;std::vector<Entry> changed;
+    for(auto& e:entries)if(paths.contains(e.path)&&(e.group!=group||e.loose)){
+        changed.push_back(e);e.group=group;e.loose=false;e.manual_loose=false;
+    }
+    if(changed.empty())return true;
+    if(!save()){entries=std::move(before);return false;}
+    remember(std::move(changed));return true;
+}
 bool Model::undo(){
-    if(!undo_entry_)return false;
-    auto const& prior=*undo_entry_;
-    auto found=std::find_if(entries.begin(),entries.end(),[&](auto const& e){return !_wcsicmp(e.path.c_str(),prior.path.c_str());});
-    if(!known_group(groups,prior.group))return false;
-    auto before=entries;
-    if(undo_removed_){
-        if(found!=entries.end()||GetFileAttributesW(prior.path.c_str())==INVALID_FILE_ATTRIBUTES)return false;
-        entries.push_back(prior);found=std::prev(entries.end());found->pin=0;
-    }else if(found==entries.end())return false;
-    found->group=prior.group;found->loose=prior.loose;found->manual_loose=prior.manual_loose;
-    found->position=prior.position;found->positioned=prior.positioned;
-    if(prior.pin&&!found->pin&&std::none_of(entries.begin(),entries.end(),[&](auto const& e){return e.pin==prior.pin;}))found->pin=prior.pin;
-    if(found->loose)found->due=std::chrono::steady_clock::now()+std::chrono::minutes(1);
-    if(save()){undo_entry_.reset();return true;}
-    entries=std::move(before);return false;
+    while(!history_.empty()){
+        auto const& step=history_.back();auto before=entries;bool changed=false;
+        std::unordered_map<std::wstring,size_t> by_path;
+        for(size_t n=0;n<entries.size();++n)by_path[lower(entries[n].path)]=n;
+        for(auto const& prior:step.prior){
+            if(!known_group(groups,prior.group))continue;
+            auto it=by_path.find(lower(prior.path));Entry* found=nullptr;
+            if(step.removed){
+                if(it!=by_path.end()||GetFileAttributesW(prior.path.c_str())==INVALID_FILE_ATTRIBUTES)continue;
+                entries.push_back(prior);found=&entries.back();found->pin=0;
+            }else if(it!=by_path.end())found=&entries[it->second];else continue;
+            found->group=prior.group;found->loose=prior.loose;found->manual_loose=prior.manual_loose;
+            found->position=prior.position;found->positioned=prior.positioned;
+            if(prior.pin&&!found->pin&&std::none_of(entries.begin(),entries.end(),[&](auto const& e){return e.pin==prior.pin;}))found->pin=prior.pin;
+            if(found->loose)found->due=std::chrono::steady_clock::now()+std::chrono::seconds(lb::prefs::seconds());
+            changed=true;
+        }
+        if(changed&&!save()){entries=std::move(before);return false;}
+        history_.pop_back();if(changed)return true;
+    }
+    return false;
 }
 bool Model::rename_entry(std::wstring const& path,std::wstring const& name) {
     if(name.size()>240||name.find_first_of(L"\r\n")!=std::wstring::npos)return false;
@@ -207,7 +224,7 @@ bool Model::restore_entry(std::wstring const& path) {
     // is persistent and must not be undone by the one-minute collection timer.
     auto prior=*found;bool removed=found->external&&!found->system;
     if(removed)entries.erase(found);else {found->pin=0;found->loose=true;found->manual_loose=true;}
-    if(save()){undo_entry_=std::move(prior);undo_removed_=removed;return true;}entries=std::move(before);return false;
+    if(save()){remember({prior},removed);return true;}entries=std::move(before);return false;
 }
 bool Model::position_entry(std::wstring const& path,POINT position) {
     for(auto& entry:entries)if(!_wcsicmp(entry.path.c_str(),path.c_str())){auto before=entry;entry.positioned=true;entry.position=position;if(save())return true;entry=std::move(before);return false;}return false;
@@ -229,7 +246,7 @@ std::vector<size_t> Model::view(int order,std::wstring const& query,std::wstring
     for(size_t n=0;n<entries.size();++n) { auto const& item=entries[n];if(item.loose||(!group.empty()&&item.group!=group)) continue;if(!search.empty() && lower(item.name).find(search)==std::wstring::npos) { auto found=std::find_if(groups.begin(),groups.end(),[&](auto const& g){return g.id==item.group;});if(found==groups.end()||lower(found->name).find(search)==std::wstring::npos) continue; }result.push_back(n); }
     std::stable_sort(result.begin(),result.end(),[&](size_t a,size_t b) { auto const& x=entries[a];auto const& y=entries[b];if(x.pin!=y.pin)return (x.pin?x.pin:11)<(y.pin?y.pin:11);int px=system_priority(x),py=system_priority(y);if(px!=py) return px<py;if(order==1&&x.modified!=y.modified) return x.modified>y.modified;return StrCmpLogicalW(x.name.c_str(),y.name.c_str())<0; });return result;
 }
-size_t Model::collect_due(std::chrono::steady_clock::time_point now) { std::vector<size_t> changed;for(size_t n=0;n<entries.size();++n)if(entries[n].loose&&!entries[n].manual_loose&&entries[n].due<=now){entries[n].loose=false;changed.push_back(n);}if(changed.empty()||save())return changed.size();for(auto n:changed)entries[n].loose=true;return 0; }
+size_t Model::collect_due(std::chrono::steady_clock::time_point now) { std::vector<size_t> changed;for(size_t n=0;n<entries.size();++n)if(entries[n].loose&&!entries[n].manual_loose&&entries[n].due<=now&&!lb::prefs::excluded(entries[n].path)){entries[n].loose=false;changed.push_back(n);}if(changed.empty()||save())return changed.size();for(auto n:changed)entries[n].loose=true;return 0; }
 static bool workflow_tests(std::filesystem::path const& dir){
     std::error_code error;std::filesystem::create_directories(dir,error);if(error)return false;
     Model model(dir);model.initialize_groups();
@@ -244,6 +261,9 @@ static bool workflow_tests(std::filesystem::path const& dir){
     if(model.set_pin(model.entries[10].path,10)||!model.set_pin(model.entries[6].path,1))return false;
     if(model.view(0,L"").front()!=6||model.view(1,L"").front()!=6)return false;
     Model loaded(dir);if(!loaded.load()||loaded.view(1,L"").front()!=6||loaded.classify(L"image.abc",false)!=L"images")return false;
+    std::set<std::wstring> batch{loaded.entries[0].path,loaded.entries[1].path};
+    if(!loaded.collect_many(batch,L"media")||!loaded.collect_many(batch,L"images")||!loaded.undo()||
+       loaded.entries[0].group!=L"media"||!loaded.undo()||loaded.entries[1].group!=L"documents"||loaded.can_undo())return false;
     auto path=loaded.entries[10].path;loaded.entries[10].loose=true;loaded.entries[10].position={20,35};loaded.entries[10].positioned=true;
     if(!loaded.collect(path,L"media")||!loaded.can_undo())return false;
     loaded.entries[1].name=L"Later change";
@@ -261,6 +281,9 @@ bool model_tests(std::wstring const& directory) {
     model.entries={{L"C:\\test10.txt",L"test10",L"documents",10,false,false,false,{}},{L"shell:MyComputerFolder",L"此电脑",L"system",0,true,false,false,{}},{L"C:\\test2.txt",L"test2",L"documents",20,false,false,false,{}}};
     auto sorted=model.view(0,L"");if(sorted.size()!=3||sorted[0]!=1||sorted[1]!=2) return false;auto timed=model.view(1,L"");if(timed[0]!=1||timed[1]!=2) return false;
     auto custom=model.create_group(L"").id;if(!model.collect(model.entries[0].path,custom)||model.groups.back().name!=L"") return false;model.entries[0].loose=true;model.entries[0].due=std::chrono::steady_clock::now()-std::chrono::seconds(1);if(model.collect_due(std::chrono::steady_clock::now())!=1) return false;
+    std::set<std::wstring> batch{model.entries[0].path,model.entries[2].path};
+    if(!model.collect_many(batch,L"images")||model.entries[2].group!=L"images"||!model.collect_many(batch,L"documents"))return false;
+    if(!model.undo()||model.entries[0].group!=L"images"||!model.undo()||model.entries[0].group!=custom||model.entries[2].group!=L"documents")return false;
     if(!model.save()) return false;Model restored(directory);return restored.load()&&restored.entries.size()==3&&restored.groups.back().name.empty()&&restored.entries[0].group==custom;
 }
 bool entry_tests(std::wstring const& directory) {

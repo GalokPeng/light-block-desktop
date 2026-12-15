@@ -2,6 +2,8 @@
 #include "lb.h"
 #include <chrono>
 #include <optional>
+#include <deque>
+#include <set>
 #include <atomic>
 #include <functional>
 #include <filesystem>
@@ -28,8 +30,12 @@ struct RootListing {
 std::vector<RootListing> scan_roots(std::vector<std::wstring> const& roots,std::atomic_bool const* cancelled=nullptr);
 class Model {
     std::filesystem::path directory_;
-    std::optional<Entry> undo_entry_;
-    bool undo_removed_{};
+    struct Step { std::vector<Entry> prior;bool removed{}; };
+    std::deque<Step> history_;
+    void remember(std::vector<Entry> prior,bool removed=false){
+        if(history_.size()==16)history_.pop_front();
+        history_.push_back({std::move(prior),removed});
+    }
 public:
     std::vector<Entry> entries;
     std::vector<Group> groups;
@@ -42,7 +48,8 @@ public:
     bool synchronize(std::vector<std::wstring> const& roots,bool defer_new,bool protect_empty_roots=false);
     bool set_pin(std::wstring const& path,int position);
     bool set_patterns(std::wstring const& group,std::wstring patterns);
-    bool can_undo()const{return undo_entry_.has_value();}
+    bool can_undo()const{return !history_.empty();}
+    bool collect_many(std::set<std::wstring> const& paths,std::wstring const& group);
     bool undo();
     bool collect(std::wstring const& path,std::wstring const& group={});
     bool rename_entry(std::wstring const& path,std::wstring const& name);
@@ -63,6 +70,7 @@ bool visibility_tests(std::filesystem::path const& directory);
 bool shutdown();
 void suspend_for_session_end();
 void resume_after_cancelled_session();
+void timing_changed();
 void tick(UINT timer);
 void desktop_changed();
 void shell_restarted();

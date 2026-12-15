@@ -1,4 +1,5 @@
 #pragma once
+#include "wallpaper_location.hpp"
 #include "ui.hpp"
 #include "wallpaper_grid.hpp"
 #include <QCache>
@@ -113,7 +114,8 @@ class LocalLibraryView final:public QListView {
     void queue_grid(){if(grid_queued_)return;grid_queued_=true;QTimer::singleShot(0,this,[this]{grid_queued_=false;geometry_grid();prioritize_visible();});}
     bool eventFilter(QObject* object,QEvent* event)override{if(object==viewport()&&(event->type()==QEvent::Resize||event->type()==QEvent::Show))queue_grid();return QListView::eventFilter(object,event);}
 public:
-    std::function<void(int)> selected,remove;
+    std::function<void(int)> selected,remove,rename_item;
+    std::function<void(int,bool)> compress;
     explicit LocalLibraryView(QWidget* parent=nullptr):QListView(parent){
         setObjectName("localWallpaperGrid");setAccessibleName(ui::tr("本地壁纸","Local wallpapers"));setFrameShape(QFrame::NoFrame);setStyleSheet("QListView#localWallpaperGrid {background:transparent;border:0;outline:0;} QToolTip {padding:5px;}");setMinimumHeight(160);setViewMode(QListView::IconMode);setResizeMode(QListView::Adjust);setMovement(QListView::Static);setWrapping(true);setUniformItemSizes(true);setSpacing(0);setSelectionMode(QAbstractItemView::SingleSelection);setEditTriggers(QAbstractItemView::NoEditTriggers);setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);setMouseTracking(true);viewport()->setMouseTracking(true);viewport()->setCursor(Qt::PointingHandCursor);
         items_=new LocalLibraryModel(this);setModel(items_);setItemDelegate(new LocalLibraryDelegate(items_,this));
@@ -123,9 +125,36 @@ public:
         });
         viewport()->installEventFilter(this);connect(verticalScrollBar(),&QScrollBar::valueChanged,this,[this]{queue_grid();});connect(verticalScrollBar(),&QScrollBar::rangeChanged,this,[this]{queue_grid();});
         connect(selectionModel(),&QItemSelectionModel::currentChanged,this,[this](QModelIndex const& current,QModelIndex const&){if(replacing_)return;auto item=items_->at(current);if(item&&chosen_!=item->index){chosen_=item->index;if(selected)selected(item->index);}});
-        setContextMenuPolicy(Qt::CustomContextMenu);connect(this,&QWidget::customContextMenuRequested,this,[this](QPoint const& point){auto index=indexAt(point);auto item=items_->at(index);if(!item)return;auto path=item->path;QPointer<LocalLibraryView> self(this);QMenu menu;auto erase=menu.addAction(item->builtin>=0?ui::tr("隐藏内置壁纸","Hide bundled wallpaper"):ui::tr("删除壁纸","Delete wallpaper"));if(menu.exec(viewport()->mapToGlobal(point))==erase&&self&&self->remove){int backend=self->items_->backend_for_path(path);if(backend>=0)self->remove(backend);}});
+        setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(this,&QWidget::customContextMenuRequested,this,[this](QPoint const& point){
+            auto item=items_->at(indexAt(point));
+            if(!item)return;
+            auto path=item->path;
+            QPointer<LocalLibraryView> self(this);
+            QMenu menu;
+            auto rename=menu.addAction(ui::tr("重命名…","Rename…"));
+            auto compressMenu=menu.addMenu(ui::tr("压缩壁纸","Compress wallpaper"));
+            auto copy=compressMenu->addAction(ui::tr("压缩为副本","Save compressed copy"));
+            auto replace=compressMenu->addAction(ui::tr("压缩并替换…","Compress and replace…"));
+            menu.addSeparator();
+            auto reveal=location_action(menu,path);
+            menu.addSeparator();
+            auto erase=menu.addAction(item->builtin>=0?ui::tr("隐藏内置壁纸","Hide bundled wallpaper"):ui::tr("删除壁纸","Delete wallpaper"));
+            auto chosen=menu.exec(viewport()->mapToGlobal(point));
+            if(!self)return;
+            const auto id=self->items_->backend_for_path(path);
+            if(id<0)return;
+            if(chosen==rename&&self->rename_item)self->rename_item(id);
+            else if((chosen==copy||chosen==replace)&&self->compress)self->compress(id,chosen==replace);
+            else if(chosen==reveal)reveal_wallpaper(self,path);
+            else if(chosen==erase&&self->remove){
+                int backend=self->items_->backend_for_path(path);
+                if(backend>=0)self->remove(backend);
+            }
+        });
     }
     void set_items(QList<LocalWallpaper> const& items,int kind,QString const& search,int chosen){replacing_=true;int position=verticalScrollBar()->value();items_->reset(items,kind,search);chosen_=chosen;setCurrentIndex(items_->index_for(chosen));geometry_grid();doItemsLayout();verticalScrollBar()->setValue(std::clamp(position,0,verticalScrollBar()->maximum()));replacing_=false;queue_grid();viewport()->update();}
+    void reveal_index(int index){auto idx=items_->index_for(index);if(idx.isValid())scrollTo(idx,QAbstractItemView::PositionAtCenter);}
     void set_selected(int index){chosen_=index;QSignalBlocker block(selectionModel());auto current=items_->index_for(index);selectionModel()->setCurrentIndex(current,QItemSelectionModel::ClearAndSelect);viewport()->update();}
     void thumbnails_changed(){
         auto pending=items_->waiting();
@@ -146,6 +175,14 @@ public:
         view.set_items(items.mid(0,2),-1,{},0);settle();bool hidden=!view.verticalScrollBar()->isVisible();view.set_items(items,-1,{},0);settle();report["scrollbar_appearance_keeps_three_columns"]=hidden&&view.verticalScrollBar()->isVisible()&&three_columns();view.resize(740,330);report["viewport_resize_keeps_three_columns"]=three_columns();first=frame();
         for(int n=0;n<24;++n){view.scrollTo(view.model()->index(n*411,0),QAbstractItemView::PositionAtTop);qApp->processEvents();frame();}
         report["thumbnail_cache_bounded"]=view.items_->cached_images()<=32;report["scrolled_request_count"]=requested.size();view.set_items(items,-1,"Wallpaper 9999",9999);report["search_preserves_backend_index"]=view.model()->rowCount()==1&&view.model()->index(0,0).data(Qt::UserRole).toInt()==9999;
+        {
+            QMenu menu;
+            auto filtered=view.items_->at(view.model()->index(0,0));
+            auto action=location_action(menu,filtered?filtered->path:QString());
+            auto pending=location_action(menu,"fixture/remote.mp4",false);
+            report["reveal_filtered_file_and_block_undownloaded"]=action->isEnabled()&&!pending->isEnabled()&&
+                action->data().toString()=="fixture/9999.png"&&view.items_->backend_for_path(action->data().toString())==9999;
+        }
         view.set_selected(-1);view.selectionModel()->setCurrentIndex(view.model()->index(0,0),QItemSelectionModel::ClearAndSelect);report["selection_routes_backend_index"]=chosen==9999;view.set_items(items,1,{},1);bool types=true;for(int n=0;n<view.model()->rowCount();++n)if(view.items_->at(view.model()->index(n,0))->kind!=1){types=false;break;}report["type_filter"]=types;report["metadata_size_compact"]=sizeof(LocalWallpaper)<128;
         bool ok=true;for(auto entry=report.begin();entry!=report.end();++entry)if(entry.value().isBool()&&!entry.value().toBool())ok=false;report["passed"]=ok;first.save(directory+"/local-library-virtualized.png");QSaveFile file(directory+"/local-library-checks.json");auto bytes=QJsonDocument(report).toJson();return file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size()&&file.commit()&&ok;
     }

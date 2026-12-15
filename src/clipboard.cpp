@@ -1,3 +1,4 @@
+#include "preferences.hpp"
 #include "clipboard.hpp"
 #include "annotation.hpp"
 #include <chrono>
@@ -156,13 +157,19 @@ void start_worker() {
         com_apartment apartment(COINIT_MULTITHREADED);scope_exit done([&]{state->done=true;});
         try {
             std::optional<Store> store;
+            auto prune_at=GetTickCount64()+900000;
             for(;;) {
-                Job job;{ std::unique_lock lock(state->mutex);state->condition.wait(lock,[&]{return state->stop||!state->jobs.empty();});if(state->stop) return;job=std::move(state->jobs.front());state->jobs.pop_front(); }
+                Job job;{ std::unique_lock lock(state->mutex);if(!state->condition.wait_for(lock,std::chrono::minutes(15),[&]{return state->stop||!state->jobs.empty();})){
+                    lock.unlock();
+                    try{if(!store)store.emplace(directory()/L"history.sqlite3");store->prune();}catch(...){log_line(L"Clipboard expiration check postponed");}
+                    continue;
+                }if(state->stop) return;job=std::move(state->jobs.front());state->jobs.pop_front(); }
                 Reply reply;reply.sequence=job.sequence;reply.query_id=job.query_id;reply.ui=job.ui;reply.action=job.action;reply.selection_id=job.selection_id;
                 try {
                     if(job.action!=Action::edit&&!store) store.emplace(directory()/L"history.sqlite3");
+                    if(store&&GetTickCount64()>=prune_at){store->prune();prune_at=GetTickCount64()+900000;}
                     if(job.action==Action::edit) snapshot(job.sequence,&reply.bitmap);
-                    else if(job.action==Action::capture) { auto item=snapshot(job.sequence);if(item&&!store->add(*item)) throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA)); }
+                    else if(job.action==Action::capture) { auto item=snapshot(job.sequence);if(item&&lb::prefs::clipboard_allowed(GetClipboardOwner())&&!store->add(*item)) throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA)); }
                     else if(job.action==Action::pin) store->toggle_pin(job.id);
                     else if(job.action==Action::remove) store->remove(job.id);else if(job.action==Action::clear) store->clear();
                     else if(job.action==Action::copy||job.action==Action::preview||job.action==Action::inspect) { reply.copied=store->get(job.id);reply.copy=job.action==Action::copy;reply.preview=job.action==Action::preview;if(job.action!=Action::inspect&&reply.copied&&reply.copied->kind) reply.bitmap=decode(reply.copied->image); }
@@ -294,6 +301,10 @@ void request_image_editor() {
     try {request(Action::edit,0,GetClipboardSequenceNumber());}
     catch(...) {set_status(L"无法读取剪贴板图片。",L"Could not read the clipboard image.");}
 }
+void retention_changed(){
+    if(!worker)return;
+    if(service.active)request_ui(Action::list);else request(Action::list);
+}
 bool configure() {
     try {
         if(g_app.settings.clipboard_enabled) { start_worker();if(!view.listening) { view.listening=AddClipboardFormatListener(g_app.window)!=FALSE;if(!view.listening) return false; } }
@@ -303,7 +314,7 @@ bool configure() {
 }
 bool message(UINT message,WPARAM wp,LPARAM lp) {
     (void)wp;(void)lp;
-    if(message==WM_CLIPBOARDUPDATE) { DWORD sequence=GetClipboardSequenceNumber();if(view.listening&&sequence!=view.written&&sequence!=view.captured) { try { request(Action::capture,0,sequence); }catch(...) { set_status(L"剪贴板记录暂不可用",L"Clipboard recording is unavailable."); } }return true; }
+    if(message==WM_CLIPBOARDUPDATE) { DWORD sequence=GetClipboardSequenceNumber();if(view.listening&&sequence!=view.written&&sequence!=view.captured&&lb::prefs::clipboard_allowed(GetClipboardOwner())) { try { request(Action::capture,0,sequence); }catch(...) { set_status(L"剪贴板记录暂不可用",L"Clipboard recording is unavailable."); } }return true; }
     if(message!=completed) return false;
     if(!worker) return true;if(worker->failed) { g_app.settings.clipboard_enabled=0;configure();save_config();service.busy=service.detail_busy=false;status_ui(tr(L"历史数据库无法打开，未开始记录。",L"History database is unavailable. Recording did not start."),true);if(view.status) SetWindowTextW(view.status,service.status.c_str());return true; }
     std::deque<Reply> replies;{ std::lock_guard lock(worker->mutex);replies=std::move(worker->replies); }

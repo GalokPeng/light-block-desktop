@@ -2,6 +2,7 @@
 #include "media_process.hpp"
 
 namespace lb::recording::audio {
+int level(bool system);
 // Owns WASAPI entirely on one worker. Preparing never starts either endpoint.
 // Both inputs use the same QPC origin as the video process launch.
 class Capture {

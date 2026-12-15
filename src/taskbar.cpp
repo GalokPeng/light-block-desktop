@@ -50,6 +50,23 @@ struct ShellEpoch {
     void healthy(ULONGLONG now) {started=now;}
     bool expired(ULONGLONG now,ULONGLONG limit) const {return window&&now-started>limit;}
 };
+// Explorer's watcher republishes coordinates every two seconds, even when
+// unchanged. A stalled dispatcher can therefore leave an old "healthy" frame.
+struct LayoutHeartbeat {
+    LONG sequence{};ULONGLONG changed{};bool seen{};
+    bool fresh(LONG current,ULONGLONG now){
+        if(!seen||current!=sequence){changed=now;sequence=current;seen=true;}
+        return now-changed<=8000;
+    }
+};
+ULONGLONG awake_ms(){
+    ULONGLONG ticks{};return QueryUnbiasedInterruptTime(&ticks)?ticks/10000:GetTickCount64();
+}
+bool usable_layout(LayoutStatus const& s){
+    return s.state==1&&s.host_width>1&&s.host_width<1000000&&s.tray_width>1&&
+        s.tray_width<=s.host_width+2&&s.group_left>=-1&&s.group_right>s.group_left&&
+        s.group_right<=s.host_width+1&&s.group_right-s.group_left+2>=s.tray_width;
+}
 bool status_read(LayoutStatus *source,LayoutStatus &result) {
     for(int n=0;n<3;++n) { LONG before=InterlockedCompareExchange(&source->sequence,0,0);if(before&1) continue;MemoryBarrier();memcpy(&result,source,sizeof result);MemoryBarrier();if(before==InterlockedCompareExchange(&source->sequence,0,0) && result.sequence==before && result.version==4) return true; }return false;
 }
@@ -368,6 +385,12 @@ bool transition_tests() {
     scope_exit restore([&]{client.process.reset();client.control=nullptr;client.stopping=prior;g_app.settings.taskbar_enabled=wanted;});
     client.process.reset(CreateEventW(nullptr,TRUE,FALSE,nullptr));if(!client.process) return false;client.control=&control;client.stopping=true;g_app.settings.taskbar_enabled=1;
     configure();bool retired=client.stopping&&control.enabled==0&&control.sequence==0&&g_app.settings.taskbar_enabled==1;
+    LayoutHeartbeat beat{};
+    if(!beat.fresh(2,0)||!beat.fresh(2,4000)||beat.fresh(2,8100)||!beat.fresh(4,8300))return false;
+    LayoutStatus sample{};sample.state=1;sample.host_width=1920;sample.group_left=540;sample.group_right=1380;sample.tray_width=280;
+    if(!usable_layout(sample))return false;
+    sample.tray_width=0;if(usable_layout(sample))return false;
+    sample.tray_width=200;sample.group_right=2100;if(usable_layout(sample))return false;
     ShellEpoch epoch;epoch.observe(HWND(uintptr_t(1)),10,100);if(epoch.expired(10100,15000)) return false;
     epoch.observe(HWND(uintptr_t(2)),20,100000);if(epoch.expired(100120,15000)||!epoch.expired(116000,15000)) return false;
     epoch.observe(HWND(uintptr_t(3)),20,120000);if(epoch.expired(120120,15000)) return false;
@@ -412,8 +435,10 @@ void tick() {
         bool retiring=std::exchange(client.stopping,false);
         bool recovering=std::exchange(client.recovering,false);
         if(recovering&&(code||recovery_pending()||layout_pending())) {client.recovery_failed=true;g_app.settings.taskbar_enabled=0;save_config();set_status(L"任务栏恢复暂未完成，恢复记录已保留；请稍后重新打开轻块桌面",L"Taskbar recovery is pending. Its recovery record is preserved; reopen Light Block Desktop to retry.");return;}
+        // A successful cleanup must not relaunch a failing helper indefinitely.
+        if(code&&!retiring&&!recovering&&g_app.settings.taskbar_enabled){g_app.settings.taskbar_enabled=0;save_config();}
         if(!recovering&&!client.recovery_failed&&(recovery_pending()||layout_pending())) {if(start_recovery()) {set_status(L"正在检查并恢复系统任务栏…",L"Checking and restoring the Windows taskbar…");return;}}
-        if(code&&!retiring) { g_app.settings.taskbar_enabled=0;save_config();set_status(code==ERROR_BUSY?L"另一个轻块版本正在管理任务栏，请先关闭其任务栏美化":L"任务栏组件未能完成初始化，已停止美化",code==ERROR_BUSY?L"Another Light Block version owns the taskbar. Disable its styling first.":L"Taskbar initialization failed. Styling has been stopped."); }
+        if(code&&!retiring) { set_status(code==ERROR_BUSY?L"另一个轻块版本正在管理任务栏，请先关闭其任务栏美化":L"任务栏组件未能完成初始化，已停止美化",code==ERROR_BUSY?L"Another Light Block version owns the taskbar. Disable its styling first.":L"Taskbar initialization failed. Styling has been stopped."); }
         else if(!g_app.close_requested&&g_app.settings.taskbar_enabled) configure();
     }
 }
@@ -431,18 +456,24 @@ int helper_main(int argc,wchar_t **argv) {
     auto control=static_cast<Control*>(MapViewOfFile(mapping.get(),FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(Control)));if(!control) return ERROR_INVALID_PARAMETER;scope_exit unmap([&]{UnmapViewOfFile(control);});
     FILETIME created{},exit{},kernel{},user{};if(!GetProcessTimes(parent.get(),&created,&exit,&kernel,&user) || control->parent_created!=((ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime)) return ERROR_INVALID_PARAMETER;
     com_apartment apartment(COINIT_APARTMENTTHREADED);if(FAILED(apartment.result())) return ERROR_NOT_SUPPORTED;
-    LayoutSession session;Visibility visibility;ShellEpoch epoch;LayoutStatus last_layout{};
+    LayoutSession session;Visibility visibility;ShellEpoch epoch;LayoutStatus last_layout{};LayoutHeartbeat beat;
     while(WaitForSingleObject(parent.get(),120)==WAIT_TIMEOUT && InterlockedCompareExchange(&control->enabled,0,0)) {
         MSG message;while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) { TranslateMessage(&message);DispatchMessageW(&message); }
         LONG before=InterlockedCompareExchange(&control->sequence,0,0);if(before&1) continue;Control wanted=*control;MemoryBarrier();if(before!=InterlockedCompareExchange(&control->sequence,0,0)) continue;
-        HWND bar=FindWindowW(L"Shell_TrayWnd",nullptr);epoch.observe(bar,window_pid(bar),GetTickCount64());if(!bar) continue;
-        if(!session.same(bar)) { visibility.restore();last_layout={};HRESULT result=session.initialize(bar);if(FAILED(result)) { if(epoch.expired(GetTickCount64(),12000)) { log_line(L"taskbar attach failed 0x%08lX",DWORD(result));return ERROR_NOT_SUPPORTED; }continue; } }
+        HWND bar=FindWindowW(L"Shell_TrayWnd",nullptr);auto now_awake=awake_ms();epoch.observe(bar,window_pid(bar),now_awake);if(!bar){
+            if(visibility.bar)visibility.restore();
+            last_layout={};continue;
+        }
+        if(!session.same(bar)) { visibility.restore();last_layout={};beat={};HRESULT result=session.initialize(bar);if(FAILED(result)) { if(epoch.expired(awake_ms(),12000)) { log_line(L"taskbar attach failed 0x%08lX",DWORD(result));return ERROR_NOT_SUPPORTED; }continue; } }
         session.appearance(wanted);LayoutStatus status{};
-        if(session.status(status)&&status.state==1) {epoch.healthy(GetTickCount64());last_layout=status;}
-        else {if(status.state==3||status.state==4) {log_line(L"taskbar layout stopped, state=%ld error=%ld",status.state,status.error);return ERROR_NOT_SUPPORTED;}if(epoch.expired(GetTickCount64(),15000)) {log_line(L"taskbar layout status timed out");return ERROR_TIMEOUT;}}
+        if(session.status(status)&&usable_layout(status)&&beat.fresh(status.sequence,now_awake)) {epoch.healthy(now_awake);last_layout=status;}
+        else {if(status.state==3||status.state==4) {log_line(L"taskbar layout stopped, state=%ld error=%ld",status.state,status.error);return ERROR_NOT_SUPPORTED;}if(epoch.expired(now_awake,15000)) {log_line(L"taskbar layout status timed out");return ERROR_TIMEOUT;}}
         // Layout reconstruction may briefly stop publishing geometry. Continue
         // visibility checks using the last layout instead of freezing hidden state.
-        if(!wanted.expand_work_area) {visibility.restore();continue;}
+        if(!wanted.expand_work_area||!last_layout.state||epoch.expired(now_awake,1500)) {
+            if(visibility.bar)visibility.restore();
+            last_layout={};continue;
+        }
         status=last_layout;RECT bounds{};if(!GetWindowRect(bar,&bounds)||bounds.right<=bounds.left||bounds.bottom<=bounds.top) continue;
         MONITORINFO monitor{sizeof monitor};RECT screen=bounds;
         if(GetMonitorInfoW(MonitorFromWindow(bar,MONITOR_DEFAULTTOPRIMARY),&monitor)){

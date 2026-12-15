@@ -28,6 +28,7 @@ public:
     bool can_undo() const { return undo_.has_value(); }
     Frame const& current_frame() const { return previous_; }
     bool undo();
+    bool adjust(int rows);
 };
 // The first frame is copied before the selection overlay disappears. No pointer
 // or bitmap ownership crosses the asynchronous worker boundary.

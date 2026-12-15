@@ -20,6 +20,8 @@ $unitResult = Get-Content -LiteralPath $unit -Raw | ConvertFrom-Json
 if ($unitResult.failed -ne 0) { throw 'Native unit checks failed.' }
 & $PythonPath (Join-Path $root 'tools/test_clipboard_io.py')
 if ($LASTEXITCODE -ne 0) { throw 'Isolated clipboard regression failed.' }
+& (Join-Path $root 'tools/test_resume.ps1')
+& (Join-Path $root 'tools/test_recording_encoders.ps1')
 $probes = @()
 foreach ($name in @('night-drive.jpg','startrail.gif','motion.mp4')) {
     $report = Join-Path $qa ($name+'.json')

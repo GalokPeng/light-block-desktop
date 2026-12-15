@@ -15,7 +15,11 @@ inline void paint_decoration(QPainter& p,Decoration const& d){
     QRectF area(QPointF(0,0),QSizeF(d.size));QPainterPath clip;clip.addRoundedRect(area.adjusted(.5,.5,-.5,-.5),14,14);
     p.save();p.setRenderHint(QPainter::Antialiasing);p.setClipPath(clip);
     QLinearGradient shade(0,d.size.height()*.4,0,d.size.height());shade.setColorAt(0,QColor(0,0,0,0));shade.setColorAt(1,QColor(5,12,22,210));p.fillRect(area,shade);
-    if(!d.title.isEmpty()){
+    if(!d.title.isEmpty()&&d.size.height()<210){
+        p.setPen(Qt::white);p.setFont(QFont("Microsoft YaHei UI",12,QFont::Medium));
+        p.drawText(QRectF(16,d.size.height()-36,d.size.width()-32,26),Qt::AlignVCenter,
+            p.fontMetrics().elidedText(d.title,Qt::ElideRight,std::max(1,d.size.width()-32)));
+    }else if(!d.title.isEmpty()){
         p.setPen(Qt::NoPen);p.setBrush(QColor(15,24,33,160));QRectF tag(18,18,d.english?152:116,27);p.drawRoundedRect(tag,13,13);p.setPen(QColor("#f0f7f4"));p.setFont(QFont("Microsoft YaHei UI",9));p.drawText(tag,Qt::AlignCenter,d.type+(d.english?QString("  /  Original"):QString::fromUtf8("  /  原文件")));
         p.setFont(QFont("Microsoft YaHei UI",20,QFont::Medium));p.drawText(QRectF(24,d.size.height()-83,d.size.width()-48,38),Qt::AlignVCenter,p.fontMetrics().elidedText(d.title,Qt::ElideRight,std::max(1,d.size.width()-48)));
         QString subtitle=d.english?QString("A fresh view every time you return."):QString::fromUtf8("让每一次回到桌面，都有一点不同。");

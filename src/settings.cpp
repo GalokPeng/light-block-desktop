@@ -1,3 +1,4 @@
+#include "shelf_screens.hpp"
 #include "lb.h"
 #include "version.hpp"
 #include "taskbar.hpp"
@@ -23,7 +24,7 @@ static const Field options[]={
  F(1,organizer_alignment,"布局位置","Shelf position",COMBO,0,2,"居上|居中|居下","Top|Center|Bottom"),
  F(1,organizer_view,"排列方式","Sort by",COMBO,0,2,"名称|修改时间|分组","Name|Modified time|Groups"),
  F(1,organizer_icon_size,"图标大小 · 小 / 中 / 大","Icon size · Small / Medium / Large",SLIDER,0,2,"",""),
- F(1,organizer_auto_collect,"一分钟后自动收纳新增内容","Collect new items after one minute",CHECK,0,1,"",""),
+ F(1,organizer_auto_collect,"自动收纳新增内容","Collect new items automatically",CHECK,0,1,"",""),
  F(1,organizer_glass,"柔光玻璃质感","Soft glass material",CHECK,0,1,"",""),
  F(1,organizer_opacity,"背景不透明度","Background opacity",SLIDER,30,255,"",""),
  F(1,organizer_color,"收纳背景颜色","Organizer background",COLOR,0,0xffffff,"",""),
@@ -51,7 +52,8 @@ static const Field options[]={
  F(4,record_microphone,"录制麦克风","Record microphone",CHECK,0,1,"",""),
  F(1,icon_opacity,"图标底板不透明度","Icon background opacity",SLIDER,0,100,"",""),
  F(2,taskbar_expand_work_area,"其他窗口铺满","Let windows fill the taskbar area",CHECK,0,1,"",""),
- F(2,taskbar_auto_hide,"自动隐藏","Auto-hide the taskbar",CHECK,0,1,"","")
+ F(2,taskbar_auto_hide,"自动隐藏","Auto-hide the taskbar",CHECK,0,1,"",""),
+ F(1,organizer_screen,"收纳框显示器","Organizer display",COMBO,0,INT_MAX,"","")
 };
 #undef F
 static struct { HWND window,viewport,sections[6],controls[ARRAYSIZE(options)],labels[ARRAYSIZE(options)],startup,night,save,start,status;HBRUSH brush;int page,family,scroll,content;bool expanded[6],startup_checked,startup_initial;UINT hotkey_id;Settings draft,baseline; } s_options;
@@ -62,7 +64,7 @@ static void choices(HWND combo,const wchar_t *values) {
     wchar_t buffer[600];StringCchCopyW(buffer,600,values);wchar_t *context=NULL,*word=wcstok_s(buffer,L"|",&context);
     while(word) { SendMessageW(combo,CB_ADDSTRING,0,(LPARAM)word);word=wcstok_s(NULL,L"|",&context); }
 }
-struct DisplayChoice {int value{},ordinal{},width{},height{},scale{100};bool primary{};std::wstring name;};
+struct DisplayChoice {int value{},ordinal{},width{},height{},scale{100};bool primary{};std::wstring name;int screen{};};
 static std::wstring display_name(wchar_t const* device) {
     UINT32 path_count{},mode_count{};if(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&path_count,&mode_count)==ERROR_SUCCESS&&path_count<=64&&mode_count<=256){
         std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
@@ -86,18 +88,32 @@ static std::vector<DisplayChoice> const& displays(){
     static std::vector<DisplayChoice> cached;static ULONGLONG checked{};auto now=GetTickCount64();if(!cached.empty()&&now-checked<2000)return cached;checked=now;cached.clear();
     auto callback=+[](HMONITOR monitor,HDC,LPRECT,LPARAM context)->BOOL {
         auto& items=*reinterpret_cast<std::vector<DisplayChoice>*>(context);MONITORINFOEXW info{};info.cbSize=sizeof info;if(!GetMonitorInfoW(monitor,&info))return TRUE;
-        DisplayChoice item;item.ordinal=int(items.size())+1;item.value=item.ordinal;item.primary=(info.dwFlags&MONITORINFOF_PRIMARY)!=0;item.width=info.rcMonitor.right-info.rcMonitor.left;item.height=info.rcMonitor.bottom-info.rcMonitor.top;item.name=display_name(info.szDevice);
+        DisplayChoice item;item.screen=lb::screens::identity(monitor);item.ordinal=int(items.size())+1;item.value=item.ordinal;item.primary=(info.dwFlags&MONITORINFOF_PRIMARY)!=0;item.width=info.rcMonitor.right-info.rcMonitor.left;item.height=info.rcMonitor.bottom-info.rcMonitor.top;item.name=display_name(info.szDevice);
         using Scale=HRESULT(WINAPI*)(HMONITOR,int*);static HMODULE module=LoadLibraryExW(L"shcore.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);static auto scale=module?reinterpret_cast<Scale>(GetProcAddress(module,"GetScaleFactorForMonitor")):nullptr;
         int percent=100;if(scale&&SUCCEEDED(scale(monitor,&percent))&&percent>=100&&percent<=500)item.scale=percent;items.push_back(std::move(item));return items.size()<16;
     };EnumDisplayMonitors(nullptr,nullptr,callback,LPARAM(&cached));return cached;
 }
-static void describe_displays(UiSetting& out){
+static void describe_displays(UiSetting& out,bool organizer=false){
     auto const& items=displays();out.choices[0]=0;out.choice_count=0;size_t budget=items.empty()?799:799/items.size()-1;
-    auto append=[&](DisplayChoice const& item){auto text=display_label(item,g_app.english,budget);if(out.choice_count)StringCchCatW(out.choices,800,L"|");StringCchCatW(out.choices,800,text.c_str());out.choice_values[out.choice_count++]=item.primary?0:item.value;if(item.primary&&out.value==item.value)out.value=0;};
+    if(organizer){
+        StringCchCopyW(out.choices,800,tr(L"跟随主显示器",L"Follow primary display"));
+        out.choice_values[out.choice_count++]=0;
+        bool found=!out.value;
+        for(auto const& item:items){
+            if(!item.screen||out.choice_count>=23)continue;
+            auto text=display_label(item,g_app.english,72);
+            if(wcslen(out.choices)+text.size()>730)break;
+            StringCchCatW(out.choices,800,L"|");StringCchCatW(out.choices,800,text.c_str());
+            out.choice_values[out.choice_count++]=item.screen;found|=out.value==item.screen;
+        }
+        if(!found){StringCchCatW(out.choices,800,tr(L"|显示器已断开，暂用主屏",L"|Disconnected, using primary display"));out.choice_values[out.choice_count++]=out.value;}
+        return;
+    }
+    auto append=[&](DisplayChoice const& item){if(out.choice_count>=24)return;auto text=display_label(item,g_app.english,budget);if(out.choice_count)StringCchCatW(out.choices,800,L"|");StringCchCatW(out.choices,800,text.c_str());out.choice_values[out.choice_count++]=item.primary?0:item.value;if(item.primary&&out.value==item.value)out.value=0;};
     for(auto const& item:items)if(item.primary)append(item);for(auto const& item:items)if(!item.primary)append(item);
     if(!out.choice_count){StringCchCopyW(out.choices,800,tr(L"主显示器（暂时无法读取详情）",L"Primary display (details unavailable)"));out.choice_values[0]=0;out.choice_count=1;out.value=0;}
 }
-static void populate_display_combo(HWND combo,int value){UiSetting option{};option.value=value;describe_displays(option);SendMessageW(combo,CB_RESETCONTENT,0,0);choices(combo,option.choices);int selected=0;for(int n=0;n<option.choice_count;++n){SendMessageW(combo,CB_SETITEMDATA,n,option.choice_values[n]);if(option.choice_values[n]==option.value)selected=n;}SendMessageW(combo,CB_SETCURSEL,selected,0);}
+static void populate_display_combo(HWND combo,int value,bool shelf=false){UiSetting option{};option.value=value;describe_displays(option,shelf);SendMessageW(combo,CB_RESETCONTENT,0,0);choices(combo,option.choices);int selected=0;for(int n=0;n<option.choice_count;++n){SendMessageW(combo,CB_SETITEMDATA,n,option.choice_values[n]);if(option.choice_values[n]==option.value)selected=n;}SendMessageW(combo,CB_SETCURSEL,selected,0);}
 bool settings_display_tests(){
     DisplayChoice item{2,2,3840,2160,150,true,L"DELL U2723QE"};auto zh=display_label(item,false),en=display_label(item,true);
     if(zh.find(L"DELL U2723QE")==std::wstring::npos||zh.find(L"3840×2160")==std::wstring::npos||en.find(L"150%")==std::wstring::npos||en.find(L"Primary")==std::wstring::npos)return false;
@@ -216,7 +232,7 @@ static BOOL apply(void) {
         memcpy(&baseline,reinterpret_cast<BYTE*>(&s_options.baseline)+f->offset,sizeof baseline);
         if(f->kind==CHECK) value=SendMessageW(control,BM_GETCHECK,0,0)==BST_CHECKED;
         else if(f->kind==SLIDER) value=int(SendMessageW(control,TBM_GETPOS,0,0));
-        else if(f->kind==COMBO) { value=int(SendMessageW(control,CB_GETCURSEL,0,0));if(f->offset==offsetof(Settings,monitor))value=int(SendMessageW(control,CB_GETITEMDATA,value,0));if(f->offset==offsetof(Settings,record_resolution)) value=resolutions[std::clamp(value,0,3)];if(f->offset==offsetof(Settings,record_fps)) value=rates[std::clamp(value,0,5)]; }
+        else if(f->kind==COMBO) { value=int(SendMessageW(control,CB_GETCURSEL,0,0));if(f->offset==offsetof(Settings,monitor)||f->offset==offsetof(Settings,organizer_screen))value=int(SendMessageW(control,CB_GETITEMDATA,value,0));if(f->offset==offsetof(Settings,record_resolution)) value=resolutions[std::clamp(value,0,3)];if(f->offset==offsetof(Settings,record_fps)) value=rates[std::clamp(value,0,5)]; }
         else if(f->kind==HOTKEY) { WORD key=WORD(SendMessageW(control,HKM_GETHOTKEY,0,0));BYTE flags=HIBYTE(key);int mods=((flags&HOTKEYF_CONTROL)?MOD_CONTROL:0)|((flags&HOTKEYF_ALT)?MOD_ALT:0)|((flags&HOTKEYF_SHIFT)?MOD_SHIFT:0);value=LOBYTE(key)|(mods<<16);baseline|=s_options.baseline.capture_modifiers<<16; }
         if(f->offset==offsetof(Settings,taskbar_auto_hide)&&!g_app.settings.taskbar_expand_work_area) continue;
         if(value==baseline) continue;
@@ -237,7 +253,7 @@ int settings_describe(int id,UiSetting* out) {
     }
     if(field.kind==COMBO) {
         for(auto p=out->choices;*p;++p) if(*p==L'|') ++out->choice_count;if(*out->choices) ++out->choice_count;
-        if(field.offset==offsetof(Settings,monitor)) {describe_displays(*out);return 1;}
+        if(field.offset==offsetof(Settings,monitor)||field.offset==offsetof(Settings,organizer_screen)) {describe_displays(*out,field.offset==offsetof(Settings,organizer_screen));return 1;}
         for(int n=0;n<out->choice_count&&n<24;++n) out->choice_values[n]=field.offset==offsetof(Settings,record_resolution)?resolutions[n]:field.offset==offsetof(Settings,record_fps)?rates[n]:n;
     }
     if(field.kind==HOTKEY) out->value|=g_app.settings.capture_modifiers<<16;return 1;
@@ -251,7 +267,13 @@ int settings_change(int id,int value) {
     else if(field.kind!=HOTKEY&&(value<field.low||value>field.high)) return 0;
     if(field.kind==HOTKEY) { next.capture_key=value&0xffff;next.capture_modifiers=(value>>16)&15;if(!valid_capture_hotkey(UINT(next.capture_modifiers),UINT(next.capture_key))){set_status(L"请使用 Ctrl、Alt 或 Win 组合键；F12 和工具快捷键保留。",L"Use Ctrl, Alt or Win; F12 and tool shortcuts are reserved.");return 0;} }
     else memcpy(reinterpret_cast<BYTE*>(&next)+field.offset,&value,sizeof(int));
-    if(field.offset==offsetof(Settings,organizer_alignment)){next.organizer_custom_position=0;next.organizer_views[before.organizer_alignment]=before.organizer_view;next.organizer_view=next.organizer_views[next.organizer_alignment];}
+    if(field.offset==offsetof(Settings,organizer_screen)){next.organizer_custom_position=0;lb::screens::cached()={};}
+    if(field.offset==offsetof(Settings,organizer_alignment)){
+        for(int n=0;n<16;++n)if(next.screen_positions[n].screen==next.organizer_screen){
+            for(int j=n;j<15;++j)next.screen_positions[j]=next.screen_positions[j+1];
+            next.screen_positions[15]={};break;
+        }
+        next.organizer_custom_position=0;next.organizer_views[before.organizer_alignment]=before.organizer_view;next.organizer_view=next.organizer_views[next.organizer_alignment];}
     if(field.offset==offsetof(Settings,organizer_view))next.organizer_views[next.organizer_alignment]=value;
     if(!memcmp(&before,&next,sizeof next)) return 1;
     bool hotkey=next.capture_enabled!=before.capture_enabled||next.capture_key!=before.capture_key||next.capture_modifiers!=before.capture_modifiers;

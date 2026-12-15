@@ -49,12 +49,15 @@
 #define LB_MAX(a,b) ((a)>(b)?(a):(b))
 
 typedef enum { MEDIA_IMAGE, MEDIA_GIF, MEDIA_VIDEO, MEDIA_UNKNOWN } MediaKind;
+struct ShelfPosition { int screen{},x{},y{}; };
 struct Settings {
     int fit,monitor,fullscreen_pause,battery_pause,restore_on_start;
     int organizer_enabled,organizer_alignment,organizer_view,organizer_auto_collect;
     int organizer_views[3]{};
     int organizer_icon_size,organizer_opacity,organizer_glass,icon_opacity;
     int organizer_custom_position,organizer_x,organizer_y;
+    int organizer_screen{};
+    ShelfPosition screen_positions[16]{};
     int taskbar_enabled,taskbar_radius,taskbar_opacity;
     int taskbar_expand_work_area,taskbar_auto_hide;
     int cursor_theme,cursor_scale,cursor_particles,particle_style;
@@ -65,6 +68,11 @@ struct Settings {
     wchar_t active_path[LB_PATH];
     wchar_t capture_directory[LB_PATH];
 };
+inline Settings restored_desktop(Settings next){
+    next.organizer_enabled=next.taskbar_enabled=next.cursor_theme=next.cursor_particles=0;
+    next.active_path[0]=0;
+    return next;
+}
 struct Image {
     winrt::com_ptr<IWICImagingFactory> factory;
     winrt::com_ptr<IWICBitmapDecoder> decoder;

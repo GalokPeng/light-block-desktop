@@ -25,6 +25,7 @@ def main():
     compiler = toolchain / "bin/clang++.exe"
     objects = [build / (source.stem + ".o") for source in sorted((ROOT / "src").glob("*.cpp"))
                if source.name != "clipboard.cpp"]
+    objects.extend(build / ("qr_" + source.stem + ".o") for source in sorted((ROOT / "third_party/quirc").glob("*.c")))
     libraries = ("user32 gdi32 shell32 comctl32 shlwapi dwmapi ole32 oleaut32 windowscodecs uuid "
                  "mfuuid propsys msimg32 comdlg32 psapi advapi32 winhttp bcrypt runtimeobject gdiplus").split()
     with tempfile.TemporaryDirectory(prefix="clipboard-io-", dir=build) as temp:

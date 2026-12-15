@@ -1,3 +1,5 @@
+#include "preferences.hpp"
+#include "shelf_screens.hpp"
 #include "lb.h"
 #include "online_catalog_ui_api.h"
 #include "migration.hpp"
@@ -100,6 +102,17 @@ int run_organizer_tests(const wchar_t* report){
     passes=failures=0;checks[0]=0;
     auto root=std::filesystem::path(g_app.data);
     check(lb::organizer::model_tests((root/L"model").wstring()),L"pin-order-rules-persistence-undo-preserves-other-files");
+    {Settings current{};current.organizer_enabled=current.taskbar_enabled=current.cursor_theme=current.cursor_particles=1;
+    current.active_path[0]=L'x';current.organizer_opacity=65;current.capture_enabled=1;auto next=restored_desktop(current);
+    check(!next.organizer_enabled&&!next.taskbar_enabled&&!next.cursor_theme&&!next.cursor_particles&&
+        !next.active_path[0]&&next.organizer_opacity==65&&next.capture_enabled&&current.active_path[0]==L'x',L"desktop-restore-retains-personalization");}
+    {auto initial=g_app.settings;
+    g_app.settings.organizer_screen=157913601;g_app.settings.screen_positions[0]={157913601,3300,9900};
+    bool roundtrip=save_config();g_app.settings.screen_positions[0]={};load_config();
+    roundtrip=roundtrip&&g_app.settings.organizer_screen==157913601&&g_app.settings.screen_positions[0].screen==157913601&&
+        g_app.settings.screen_positions[0].x==3300&&g_app.settings.screen_positions[0].y==9900;
+    g_app.settings=initial;check(save_config()&&roundtrip,L"organizer-display-profile-persisted");}
+    check(lb::screens::tests(),L"per-display-relative-placement-negative-origin-scale-clamp");
     check(lb::icon_cache_tests(),L"icon-size-fallback-replaced-by-sharp-icon");
     check(lb::organizer::visibility_tests(root/L"visibility"),L"shutdown-restores-both-original-visibility-states-and-replays-interrupted-receipt");
     check(lb::organizer::transition_tests(),L"session-query-suspends-lease-and-cancellation-preserves-preference");
@@ -123,6 +136,7 @@ int run_organizer_tests(const wchar_t* report){
 static uint32_t hash_image(const Image *i) { uint32_t h=2166136261u;for(size_t n=0;n<i->bytes/4;n+=17) h=(h^i->pixels[n])*16777619u;return h; }
 int run_self_tests(const wchar_t *report) {
     passes=failures=0;checks[0]=0;
+    check(lb::prefs::tests(),L"rotation-day-night-shuffle-privacy-and-collection-patterns");
     check(lb::icon_cache_tests(),L"native-icons-physical-pixel-sizes-cache-stop-release");
     check(lb::organizer::arrival_tests((std::filesystem::path(g_app.data)/L"arrival-fixture").wstring()),L"desktop-arrival-visible-layer-due-time-disable-enable-reflow");
     check(lb::shell_menu::tests(std::filesystem::path(g_app.data)/L"shell-menu-fixture"),L"native-file-menu-properties-delete-rename-and-command-isolation");

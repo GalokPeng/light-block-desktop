@@ -54,6 +54,28 @@ Stitch::Change Stitch::append_impl(Frame frame,std::optional<int> forced) {
     if(append) { if(footer) pixels.resize(pixels.size()-size_t(footer)*width);pixels.insert(pixels.end(),frame.pixels.end()-ptrdiff_t(size_t(append+footer)*width),frame.pixels.end());height+=append; }
     previous_=std::move(frame);position_=next;return prepend||append?Change::added:Change::unchanged;
 }
+// Only adjust the most recent edge. Undo retains the exact original header/footer.
+bool Stitch::adjust(int rows){
+    if(!undo_||!rows||width<=0)return false;
+    auto& edge=*undo_;
+    bool top=edge.prepend>0;
+    int& size=top?edge.prepend:edge.append;
+    int fixed=top?edge.header:edge.footer;
+    if((top&&position_!=0)||(!top&&position_+previous_.height!=height)||
+       size+rows<1||size+rows+fixed>previous_.height||!fits_pixel_budget(width,height+rows))return false;
+    auto newSize=ptrdiff_t(width)*(size+rows+fixed);
+    auto oldSize=ptrdiff_t(width)*(size+fixed);
+    if(rows>0)pixels.reserve(size_t(height+rows)*width);
+    if(top){
+        pixels.erase(pixels.begin(),pixels.begin()+oldSize);
+        pixels.insert(pixels.begin(),previous_.pixels.begin(),previous_.pixels.begin()+newSize);
+    }else{
+        pixels.resize(pixels.size()-oldSize);
+        pixels.insert(pixels.end(),previous_.pixels.end()-newSize,previous_.pixels.end());
+        position_+=rows;
+    }
+    height+=rows;size+=rows;return true;
+}
 bool Stitch::undo() {
     if(!undo_)return false;auto undo=std::move(*undo_);undo_.reset();
     if(undo.prepend){pixels.erase(pixels.begin(),pixels.begin()+ptrdiff_t(size_t(undo.prepend+undo.header)*width));pixels.insert(pixels.begin(),undo.edge.begin(),undo.edge.end());}
@@ -66,6 +88,9 @@ bool tests() {
     for(auto &pixel:canvas.pixels) { random=random*1664525+1013904223;uint32_t value=random>>24;pixel=0xff000000|value*0x010101; }
     auto viewport=[&](int offset) { Frame frame;frame.width=160;frame.height=240;frame.pixels.assign(canvas.pixels.begin()+offset*160,canvas.pixels.begin()+(offset+240)*160);for(int y=0;y<20;++y) for(int x=0;x<160;++x) frame.pixels[size_t(y)*160+size_t(x)]=0xff101010|uint32_t(x)*0x00010101;return frame; };
     auto a=viewport(400),b=viewport(512);if(match(a,b)!=112||match(b,a)!=-112||match(a,a)!=0) return false;
+    Stitch seam;seam.append(a);seam.append(b);
+    if(!seam.adjust(-1)||seam.height!=351||!seam.adjust(1)||seam.height!=352||!seam.undo()||seam.pixels!=a.pixels)return false;
+    seam.append(viewport(310));if(!seam.adjust(-1)||!seam.undo()||seam.pixels!=a.pixels)return false;
     Stitch stitch;if(stitch.append(a)!=Stitch::Change::added||stitch.append(b)!=Stitch::Change::added||stitch.height!=352) return false;
     if(stitch.append(viewport(450))!=Stitch::Change::unchanged||stitch.height!=352) return false;
     if(stitch.append(viewport(320))!=Stitch::Change::added||stitch.height!=432) return false;

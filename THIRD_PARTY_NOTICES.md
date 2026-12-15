@@ -35,3 +35,27 @@ The installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php). Its
 The four bundled static JPEG wallpapers were supplied by the project maintainer as AI-generated project assets and are distributed under the project MIT license. Their original bytes, source basenames and SHA-256 records are in `assets/wallpaper-origins.json`. Existing original motion demos are unchanged. Website previews are separate resized derivatives.
 
 The optional online wallpaper gallery bundles a URL-only catalog, not the remote photographs, GIFs or videos. Some GIFs use NASA scientific imagery; each work’s specific license or public-domain statement is retained in the credits. Wikimedia Commons works retain their individual CC0, public-domain, CC BY or CC BY-SA terms. Jeffrey Beach / Beachfront Productions' original HD videos on Internet Archive use CC BY 3.0. See [individual credits](docs/wallpaper-sources.md) and the [evaluation record](docs/wallpaper-evaluation.md). The app displays attribution, licenses and available popularity evidence, and saves them beside original downloads. The application's MIT license does not relicense these works.
+
+## quirc
+
+[quirc](https://github.com/dlbeer/quirc) provides local QR decoding. The license is reproduced below.
+
+quirc -- QR-code recognition library
+Copyright (C) 2010-2012 Daniel Beer <dlbeer@gmail.com>
+
+ISC License
+===========
+
+Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted, provided that the
+above copyright notice and this permission notice appear in all
+copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.

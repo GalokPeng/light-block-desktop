@@ -106,6 +106,12 @@ public:
         if(play_shortcut)play_shortcut->setEnabled(state.phase==3);
         for(auto shortcut:confirm_shortcuts)shortcut->setEnabled(state.phase==0||cropping);
         timer->setText(state.phase==0?t("准备录屏","Ready to record"):state.phase==10?t("正在合并音轨…","Combining audio…"):state.phase==8?t("正在读取素材…","Reading media…"):state.phase==2||state.phase==9?t("正在准备预览…","Preparing preview…"):state.stopping?t("正在完成录制…","Finishing…"):clock_text(state.elapsed_ms));stop->setText(state.phase==0?t("开始","Start"):state.phase==1?t("结束录屏","Stop"):t("取消","Cancel"));stop->setIcon(capture_ui::icon(state.phase==0?"record":"stop"));stop->setToolTip(state.stop_hotkey?t("结束录屏 · Ctrl+Alt+R","Stop recording · Ctrl+Alt+R"):QString());stop->setEnabled(state.phase!=1||!state.stopping);indicator->setStyleSheet(state.phase==1?"color:#ff6975;font-size:13px;":"color:#8ccdb4;font-size:13px;");
+        auto levelText=[&](QString name,int peak,bool enabled){
+            if(state.phase==1&&enabled)name+=QString("  %1%").arg(peak,3);
+            return name;
+        };
+        system_audio->setText(levelText(t("系统声音","System audio"),state.system_level,state.system_audio));
+        microphone->setText(levelText(t("麦克风","Microphone"),state.mic_level,state.microphone));
         prepare_cancel->setVisible(state.phase==0);audio_bar->setVisible(state.phase==0||state.phase==1||state.phase==10);{QSignalBlocker a(system_audio),b(microphone);system_audio->setChecked(state.system_audio!=0);microphone->setChecked(state.microphone!=0);}system_audio->setEnabled(state.phase==0);microphone->setEnabled(state.phase==0);
         preview_sound->setVisible(state.has_audio!=0);preview_sound->setEnabled(!busy);preview_sound->setText(state.preview_muted?t("试听","Listen"):t("静音","Mute"));preview_sound->setToolTip(state.preview_muted?t("播放预览声音，导出保留音轨","Play preview audio. Exports keep the audio track."):t("静音预览，导出仍保留音轨","Mute preview. Exports still keep the audio track."));
         if(!timeline->dragging) { timeline->state=state;timeline->update(); }timeline->setEnabled(!busy);trim_reset->setEnabled(!busy);

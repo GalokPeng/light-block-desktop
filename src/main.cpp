@@ -1,3 +1,5 @@
+#include "preferences.hpp"
+#include "plus_api.h"
 #include "lb.h"
 #include "taskbar.hpp"
 #include "organizer.hpp"
@@ -161,7 +163,9 @@ static void load_library(void) {
     wchar_t assets[LB_PATH],path[LB_PATH];path_join(assets,LB_PATH,g_app.directory,L"assets");
     for(UINT n=0;n<ARRAYSIZE(files);++n) { path_join(path,LB_PATH,assets,files[n]);if(!(hidden_builtins&(1u<<n))&&GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES) add_item(path,files[n],NULL,int(n)); }
     wchar_t directory[LB_PATH],pattern[LB_PATH];path_join(directory,LB_PATH,g_app.data,L"media");path_join(pattern,LB_PATH,directory,L"*");WIN32_FIND_DATAW data;HANDLE find=FindFirstFileW(pattern,&data);
-    if(find!=INVALID_HANDLE_VALUE) { do { if((data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) || media_kind(data.cFileName)==MEDIA_UNKNOWN) continue;path_join(path,LB_PATH,directory,data.cFileName);add_item(path,data.cFileName,NULL); }while(FindNextFileW(find,&data));FindClose(find); }
+    if(find!=INVALID_HANDLE_VALUE) { do { if((data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) || media_kind(data.cFileName)==MEDIA_UNKNOWN) continue;path_join(path,LB_PATH,directory,data.cFileName);auto name=data.cFileName;
+        auto first=wcschr(name,L'-');if(first&&first!=name&&std::all_of(name,first,[](wchar_t c){return c>=L'0'&&c<=L'9';}))name=first+1;
+        add_item(path,name,NULL); }while(FindNextFileW(find,&data));FindClose(find); }
     Json migrated;path_join(index,LB_PATH,g_app.data,L"migrated-library.json");if(json_file(&migrated,index,16*1024*1024)){int entries=json_property(&migrated,0,"entries");if(entries>=0&&migrated.tokens[entries].type==JSON_ARRAY){std::map<std::wstring,std::wstring> titles;for(int at=entries+1;at<migrated.tokens[entries].next;at=migrated.tokens[at].next){wchar_t path_value[LB_PATH],title[160];if(json_string(&migrated,json_property(&migrated,at,"path"),path_value,LB_PATH)&&json_string(&migrated,json_property(&migrated,at,"title"),title,160))titles[path_value]=title;}for(auto& item:g_app.items)if(auto it=titles.find(item.path);it!=titles.end())StringCchCopyW(item.title,160,it->second.c_str());}}
 }
 static bool save_library(void) {
@@ -187,9 +191,16 @@ static void remove_tick(void) {
 static void library_menu(POINT point) {
     if(g_app.page!=0) return;POINT client=point;ScreenToClient(g_app.window,&client);int hit=hit_test(client);int index=hit>=20000&&hit<20000+int(g_app.count)?hit-20000:-1;
     HMENU menu=CreatePopupMenu();lb::scope_exit destroy([&]{DestroyMenu(menu);});
+    std::wstring selected=index>=0?g_app.items[index].path:L"";
+    if(index>=0) AppendMenuW(menu,MF_STRING,3,tr(L"打开壁纸所在位置",L"Show wallpaper in Explorer"));
     if(index>=0) AppendMenuW(menu,MF_STRING,1,tr(L"删除壁纸",L"Delete wallpaper"));if(hidden_builtins) AppendMenuW(menu,MF_STRING,2,tr(L"恢复内置壁纸",L"Restore bundled wallpapers"));
     if(GetMenuItemCount(menu)<=0) return;int action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,g_app.window,nullptr);
-    if(action==1&&index>=0) { app_delete_item(index); }else if(action==2) { UINT previous=hidden_builtins;hidden_builtins=0;if(!save_library()) { hidden_builtins=previous;return; }for(UINT n=0;n<g_app.count;++n) if(g_app.items[n].thumb) DeleteObject(g_app.items[n].thumb);g_app.items.clear();g_app.count=0;load_library();InvalidateRect(g_app.window,nullptr,FALSE); }
+    if(action==3&&!selected.empty()){
+        auto id=ILCreateFromPathW(selected.c_str());
+        auto result=id?SHOpenFolderAndSelectItems(id,0,nullptr,0):E_FAIL;
+        if(id)ILFree(id);
+        if(FAILED(result))set_status(L"无法打开壁纸所在位置",L"Could not open the wallpaper folder.");
+    }else if(action==1&&index>=0&&index<int(g_app.count)&&selected==g_app.items[index].path) { app_delete_item(index); }else if(action==2) { UINT previous=hidden_builtins;hidden_builtins=0;if(!save_library()) { hidden_builtins=previous;return; }for(UINT n=0;n<g_app.count;++n) if(g_app.items[n].thumb) DeleteObject(g_app.items[n].thumb);g_app.items.clear();g_app.count=0;load_library();InvalidateRect(g_app.window,nullptr,FALSE); }
 }
 static DWORD CALLBACK copy_progress(LARGE_INTEGER total,LARGE_INTEGER transferred,LARGE_INTEGER stream_size,LARGE_INTEGER stream_done,DWORD stream,DWORD reason,HANDLE src,HANDLE dst,LPVOID data) {
     (void)stream_size;(void)stream_done;(void)stream;(void)reason;(void)src;(void)dst;
@@ -422,8 +433,8 @@ static void command(int id) {
     case 105:settings_show(0);break;
     case 500: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path,removing)) player_request(g_app.items[g_app.selected].path,FALSE);break; }
     case 501: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path,removing)) player_request(g_app.items[g_app.selected].path,TRUE);break; }
-    case 502:player_stop(TRUE);g_app.settings.active_path[0]=0;save_config();break;
-    case 505:player_restore_wallpaper();break;
+    case 502:lb::prefs::stop_rotation();player_stop(TRUE);g_app.settings.active_path[0]=0;save_config();break;
+    case 505:lb::prefs::stop_rotation();player_restore_wallpaper();break;
     case 507:if(desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);break;
     case 506:settings_wallpaper_sound(!g_app.settings.wallpaper_sound);if(desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);break;
     case 503:if(player_active().ready) { player_active().paused=!player_active().paused;g_app.paused=player_active().paused;player_control(1); }break;
@@ -449,6 +460,25 @@ static void command(int id) {
     case 711:lb::capture::edit_clipboard(g_app.window);break;
     case 712:lb::recording::toggle(g_app.window);break;
     case 713:schedule_capture(true);break;
+    case 714:{
+        if(!lb::frontend::prepare_exit(false)||!notes_flush())break;
+        if(MessageBoxW(g_app.window,tr(L"将关闭桌面收纳、任务栏美化、指针与粒子，停止动态壁纸并尝试恢复原壁纸。分组、便签和文件都会保留。继续吗？",L"Turn off organizer, taskbar styling, cursors and particles, stop playback and try to restore the original wallpaper? Groups, notes and files will be kept."),tr(L"一键恢复桌面",L"Restore desktop"),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)break;
+        auto before=g_app.settings;g_app.settings=restored_desktop(before);
+        if(!save_config()){g_app.settings=before;set_status(L"未能保存，恢复已取消",L"Could not save settings. Restore cancelled.");break;}
+        lb::organizer::configure();lb::taskbar::configure();lb::pointer::configure();lb::particles::configure();
+        lb::prefs::stop_rotation();player_restore_wallpaper();settings_refresh();set_status(L"正在恢复桌面，请稍候",L"Restoring desktop…");break;
+    }
+    case 715:save_config();break;
+    case 717:case 718:case 719:{
+        int prior=lb::prefs::seconds();auto exclude=lb::prefs::text("exclude");
+        auto clips=lb::prefs::number("clipCount",80,10,500);int days=lb::prefs::number("clipDays",0,0,365);
+        lb::prefs::reload();
+        if(prior!=lb::prefs::seconds()||exclude!=lb::prefs::text("exclude"))lb::organizer::timing_changed();
+        if(days!=lb::prefs::number("clipDays",0,0,365)||clips!=lb::prefs::number("clipCount",80,10,500))lb::clipboard::retention_changed();
+        if(g_app.wallpaper.window)PostMessageW(g_app.wallpaper.window,WM_LB_CONTROL,4,0);
+        if(!fixture_mode&&id!=717)lb::prefs::rotate(true,id==719);
+        break;
+    }
     case 900:request_exit();return;
     case 901:show_main();return;
     } }
@@ -460,13 +490,33 @@ void app_delete_item(int index) {
     if(item.builtin<0){auto parent=std::filesystem::path(item.path).parent_path(),allowed=std::filesystem::path(g_app.data)/L"media";if(_wcsicmp(parent.c_str(),allowed.c_str()))return;}
     StringCchCopyW(removing,LB_PATH,item.path);remove_started=GetTickCount64();player_forget(item.path);SetTimer(g_app.window,19,100,nullptr);remove_tick();
 }
+// Promote a fully encoded and decoded file on the same volume. Do not pass
+// explicit copies through normal import deduplication. Never overwrite a source.
+int finish_conversion(wchar_t const* source,wchar_t const* temp,wchar_t const* dest,int replace)try{
+    namespace fs=std::filesystem;
+    if(!source||!temp||!dest||*removing||g_app.close_requested||g_app.count>=LB_MAX_ITEMS||g_app.import_thread)return 0;
+    auto root=fs::path(g_app.data);auto media=root/L"media",staging=root/L"conversions";
+    auto pending=fs::path(temp),output=fs::path(dest);
+    if(pending.parent_path()!=staging||output.parent_path()!=media||pending.extension()!=output.extension()||(output.extension()!=L".mp4"&&output.extension()!=L".jpg"&&output.extension()!=L".png")||
+        !pending.filename().wstring().starts_with(L"lb-")||output.wstring().size()>=LB_PATH||!ensure_directory(media.c_str()))return 0;
+    for(auto const& dir:{media,staging,pending})if(GetFileAttributesW(dir.c_str())&FILE_ATTRIBUTE_REPARSE_POINT)return 0;
+    UINT old=0;while(old<g_app.count&&_wcsicmp(g_app.items[old].path,source))++old;
+    if(old==g_app.count||!_wcsicmp(dest,source)||!MoveFileExW(temp,dest,MOVEFILE_WRITE_THROUGH))return 0;
+    auto name=output.stem().wstring();
+    auto sep=name.find(L'-');if(sep!=name.npos)name.erase(0,sep+1);
+    add_item(dest,name.c_str(),nullptr);
+    g_app.selected=g_app.count-1;g_app.filter=media_kind(dest);
+    if(replace)app_delete_item(int(old));
+    set_status(L"压缩完成，已在本地图库选中",L"Compressed wallpaper selected in your library.");
+    return 1;
+}catch(...){return 0;}
 static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     if(online_message(message,wp,lp)) return 0;
     if(lb::clipboard::message(message,wp,lp)) return 0;
     if(lb::files::message(message,wp,lp)) return 0;
     if(message!=WM_LB_READY&&lb::focus::message(message,wp,lp)) return 0;
     if(lb::organizer::message(message,wp,lp)) return 0;
-    if(taskbar_created && message==taskbar_created) { if(g_app.close_requested) return 0;tray_add();lb::organizer::shell_restarted();return 0; }
+    if(taskbar_created && message==taskbar_created) { if(g_app.close_requested||fixture_mode) return 0;tray_add();lb::organizer::shell_restarted();return 0; }
     switch(message) {
     case WM_CREATE:g_app.window=window;SetPropW(window,L"LB.Profile",(HANDLE)(uintptr_t)(DWORD)(uintptr_t)((CREATESTRUCTW*)lp)->lpCreateParams);if(!fixture_mode)tray_add();DragAcceptFiles(window,TRUE);if(!fixture_mode&&!configure_hotkey((UINT)g_app.settings.capture_modifiers,(UINT)g_app.settings.capture_key)) log_line(L"capture hotkey unavailable: %lu",GetLastError());if(!fixture_mode&&!configure_tool_hotkeys(g_app.settings.hotkeys_enabled!=0,false))log_line(L"Tool shortcuts unavailable: %lu",GetLastError());return 0;
     case WM_ERASEBKGND:return 1;
@@ -484,7 +534,7 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
     case WM_COMMAND:command(LOWORD(wp));return 0;
     case WM_HOTKEY:if(wp==1||wp==2)command(701);else if(wp==11&&tool_hotkey_registered(11))command(712);else if(wp==12&&tool_hotkey_registered(12))command(702);else if(wp==13&&tool_hotkey_registered(13))command(707);return 0;
     case WM_KEYDOWN:if(g_app.page==0) { if(wp==VK_SPACE) command(503);else if(wp==VK_RETURN) command(500); }return 0;
-    case WM_TIMER:if(wp==1) player_tick();else if(wp==9) capture_start_tick();else if(wp==12&&g_app.close_requested) request_exit();else if(wp==13) stress_tick();else if(wp==14) notes_tick();else if(wp==16) lb::taskbar::tick();else if(wp==17) lb::organizer::tick(UINT(wp));else if(wp==18) lb::recording::tick();else if(wp==19) remove_tick();else if(wp==20) lb::pointer::tick();else if(wp==23) lb::performance::tick();return 0;
+    case WM_TIMER:if(wp==34){lb::prefs::rotate();return 0;}if(wp==1) player_tick();else if(wp==9) capture_start_tick();else if(wp==12&&g_app.close_requested) request_exit();else if(wp==13) stress_tick();else if(wp==14) notes_tick();else if(wp==16) lb::taskbar::tick();else if(wp==17) lb::organizer::tick(UINT(wp));else if(wp==18) lb::recording::tick();else if(wp==19) remove_tick();else if(wp==20) lb::pointer::tick();else if(wp==23) lb::performance::tick();return 0;
     case WM_APP+98:lb::thumbnails::receive();return 0;
     case WM_LB_HELLO:case WM_LB_READY:case WM_LB_ERROR:case WM_LB_POSITION:case WM_LB_DURATION:case WM_LB_STATE:
         player_message(message,wp,lp);if(message==WM_LB_STATE&&desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);if(message==WM_LB_READY) lb::focus::message(message,wp,lp);SetPropW(window,L"LB.PlayerPID",(HANDLE)(uintptr_t)g_app.player.pid);SetPropW(window,L"LB.Ready",(HANDLE)(uintptr_t)g_app.player.ready);return 0;
@@ -508,7 +558,7 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
     case WM_DROPFILES: { wchar_t path[LB_PATH];if(DragQueryFileW((HDROP)wp,0,path,LB_PATH)) import_file(path);DragFinish((HDROP)wp);return 0; }
     case WM_LB_TRAY: {
         UINT event=LOWORD(lp);if(event==NIN_SELECT || event==NIN_KEYSELECT || event==WM_LBUTTONUP) show_main();
-        else if(event==WM_CONTEXTMENU || event==WM_RBUTTONUP) { HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,901,tr(L"打开设置",L"Open settings"));AppendMenuW(menu,MF_STRING,700,tr(L"新建便签",L"New note"));AppendMenuW(menu,MF_STRING,712,lb::recording::active()?tr(L"结束录屏",L"Stop recording"):tr(L"开始录屏",L"Start recording"));AppendMenuW(menu,MF_STRING,502,tr(L"停止壁纸",L"Stop wallpaper"));AppendMenuW(menu,MF_STRING,505,tr(L"恢复系统壁纸",L"Restore original wallpaper"));AppendMenuW(menu,MF_SEPARATOR,0,NULL);AppendMenuW(menu,MF_STRING,900,tr(L"退出轻块桌面",L"Quit Light Block Desktop"));POINT p;GetCursorPos(&p);SetForegroundWindow(window);int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,NULL);DestroyMenu(menu);if(id) command(id);PostMessageW(window,WM_NULL,0,0); }return 0;
+        else if(event==WM_CONTEXTMENU || event==WM_RBUTTONUP) { HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,901,tr(L"打开设置",L"Open settings"));AppendMenuW(menu,MF_STRING,700,tr(L"新建便签",L"New note"));AppendMenuW(menu,MF_STRING,712,lb::recording::active()?tr(L"结束录屏",L"Stop recording"):tr(L"开始录屏",L"Start recording"));AppendMenuW(menu,MF_STRING,502,tr(L"停止壁纸",L"Stop wallpaper"));AppendMenuW(menu,MF_STRING,505,tr(L"恢复系统壁纸",L"Restore original wallpaper"));AppendMenuW(menu,MF_SEPARATOR,0,NULL);AppendMenuW(menu,MF_STRING,714,tr(L"一键恢复桌面…",L"Restore desktop…"));AppendMenuW(menu,MF_STRING,900,tr(L"退出轻块桌面",L"Quit Light Block Desktop"));POINT p;GetCursorPos(&p);SetForegroundWindow(window);int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,NULL);DestroyMenu(menu);if(id) command(id);PostMessageW(window,WM_NULL,0,0); }return 0;
     }
     case WM_QUERYENDSESSION:return app_session_end(-1);
     case WM_ENDSESSION:return app_session_end(wp?1:0);
@@ -542,6 +592,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR line,int show) {
     path_join(g_app.config,LB_PATH,g_app.data,L"settings.ini");if(fixture&&GetFileAttributesW(g_app.config)!=INVALID_FILE_ATTRIBUTES){LocalFree(argv);return 2;}load_config();
     if(lifecycle_fixture||organizer_preview||ui_snapshots||update_fixture||performance_report){g_app.settings.organizer_enabled=g_app.settings.taskbar_enabled=g_app.settings.cursor_theme=g_app.settings.cursor_particles=g_app.settings.clipboard_enabled=g_app.settings.restore_on_start=g_app.settings.notes_background=g_app.settings.capture_enabled=0;}
     if(organizer_preview)g_app.settings.organizer_enabled=1;
+    lb::prefs::reload();
     if(static_helper){int result=lb::static_wallpaper::helper_main(argc,argv);LocalFree(argv);return result;}
     if(worker) { int result=worker_main(argc,argv);LocalFree(argv);return result; }
     if(taskbar_helper) { int result=lb::taskbar::helper_main(argc,argv);LocalFree(argv);return result; }
@@ -552,6 +603,15 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR line,int show) {
     DWORD hash=2166136261u;for(const wchar_t *p=g_app.data;*p;++p) hash=(hash^(DWORD)towlower(*p))*16777619u;if(!hash) hash=1;
     wchar_t mutex[100];StringCchPrintfW(mutex,100,L"Local\\LightBlockDesktopNative-%08lx",hash);g_app.mutex=CreateMutexW(NULL,FALSE,mutex);BOOL exists=GetLastError()==ERROR_ALREADY_EXISTS;
     if(quit || exists) { Existing e={hash,NULL};EnumWindows(find_existing,(LPARAM)&e);if(e.window&&(quit||desktop_action||!background)) PostMessageW(e.window,WM_COMMAND,quit?900:desktop_action?desktop_action:901,0);if(g_app.mutex) CloseHandle(g_app.mutex);CoUninitialize();LocalFree(argv);return quit&&!e.window?1:0; }
+    if(!fixture){
+        auto result=lb::frontend::restore_profile();
+        if(result<1){
+            MessageBoxW(nullptr,result<0?
+                tr(L"备份未能安全恢复。请检查数据目录的可用空间和写入权限，再重新启动。",L"Restore incomplete. Check free space and permissions in the data folder, then restart."):
+                tr(L"备份无效或写入失败，已保留原配置。",L"The backup was invalid or could not be applied. Original settings kept."),tr(LB_PRODUCT_NAME,LB_PRODUCT_ENGLISH),MB_OK|MB_ICONWARNING);
+            if(result<0){CloseHandle(g_app.mutex);CoUninitialize();LocalFree(argv);return 1;}
+        }
+    }
     // The controller requests restoration before ordinary helpers and Explorer
     // receive the default application-priority shutdown notification.
     SetProcessShutdownParameters(0x380,0);
@@ -572,6 +632,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR line,int show) {
     if(!stress) lb::clipboard::configure();
     if(!stress) { lb::particles::configure();lb::focus::restore(); }
     log_line(L"app start C++23 native version=%s items=%u",LB_VERSION,g_app.count);
+    if(!fixture&&qt_frontend){lb::prefs::reload();lb::frontend::schedule_backup();SetTimer(window,34,5000,nullptr);}
     if(!fixture)desktop_menu_active=lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);
     if(desktop_action)PostMessageW(window,WM_COMMAND,WPARAM(desktop_action),0);
     bool snapshot_ok=true;if(update_fixture){snapshot_ok=lb::frontend::update_tests(update_fixture);if(!qt_frontend)PostMessageW(window,WM_COMMAND,900,0);}if(ui_snapshots) { snapshot_ok=lb::frontend::snapshots(ui_snapshots);if(!qt_frontend) PostMessageW(g_app.window,WM_COMMAND,900,0); }if(qt_frontend) lb::frontend::run();else { MSG msg;while(GetMessageW(&msg,NULL,0,0)>0) { if(!settings_dialog_message(&msg)) { TranslateMessage(&msg);DispatchMessageW(&msg); } } }
