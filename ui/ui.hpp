@@ -21,6 +21,7 @@ void note_close(wchar_t const* file);
 int notes_shutdown(int preserve);
 QWidget* notes_page(QWidget* parent=nullptr);
 void notes_refresh_page();
+bool finish_linked_note(QString const& file);
 bool notes_flush();
 bool notes_flush_all();
 bool notes_ui_tests(QString const& directory);

@@ -5,7 +5,7 @@
 #include <optional>
 
 namespace lb::capture {
-enum class Tool { select,rectangle,ellipse,line,arrow,pen,highlight,text,number,mosaic,mosaic_brush,eraser,sequence,image_crop };
+enum class Tool { select,rectangle,ellipse,line,arrow,pen,highlight,text,number,mosaic,mosaic_brush,eraser,sequence,image_crop,redaction };
 struct Style {
     COLORREF color{RGB(247,91,86)};
     int width{3},radius{},font_size{24},number{1},block_size{14};
@@ -42,7 +42,8 @@ public:
     History take_history(){finish_edit();return {std::move(history_),std::move(future_)};}
     void restore_history(History history) {pending_before_.reset();history_=std::move(history.past);future_=std::move(history.future);trim_history();}
     size_t history_bytes() const;
-    void changed() { dirty_=true; }
+    uint64_t ocr_ticket{};
+    void changed() { ocr_ticket=0;dirty_=true; }
     HBITMAP render(int skip=-1);
     int hit(POINT point,double margin=6.,bool include_mosaic=true,int skip=-1) const;
     bool begin_erase(POINT point,int diameter);

@@ -1,3 +1,4 @@
+#include <fstream>
 #include "preferences.hpp"
 #include "recording.hpp"
 #include "media_process.hpp"
@@ -19,6 +20,7 @@ struct Edits { RECT crop{};std::filesystem::path overlay; };
 struct MediaInfo { int width{},height{};int64_t duration{};double fps{24};bool audio{}; };
 struct EditSnapshot {RECT crop{};std::vector<capture::Annotation> items;};
 struct Session {
+    bool draft{},draft_saved{},draft_saving{},draft_failed{};
     HWND frame{},controls{},host{},timeline{},format{},resolution{},fps{},quality{},save{},copy{},close{},label{},editor{},overlay_window{};
     RECT region{},monitor_bounds{};HMONITOR monitor{};bool display_changed{},controls_excluded{};Timeline range;Settings settings{};
     std::filesystem::path directory,source,preview,destination;
@@ -28,6 +30,12 @@ struct Session {
     HRESULT error{S_OK};ULONGLONG began{};int phase{},export_format{},export_resolution{},export_fps{},export_quality{};
     bool stopping{},copy_after{},close_requested{},qt_controls{},ui_dragging{},seek_queued{},choice_gif_fast{true},export_gif_fast{true};
     int choice_format{},choice_resolution{},choice_fps{},choice_quality{1};
+    media::Control encoder_probe;std::atomic<int> encoder_ready{-1};std::thread probe_thread;
+    std::atomic<ULONGLONG> started_at{};
+    std::atomic<int> disk_seconds{-1};
+    std::atomic_bool low_space{};
+    ~Session(){encoder_probe.cancel=true;if(probe_thread.joinable())probe_thread.join();}
+    bool pinned{},trim_seek{};ULONGLONG last_scrub{};
     ULONGLONG seek_until{};std::wstring message;
     int source_width{},source_height{};bool imported{},preview_fallback{},stop_hotkey{};MediaInfo metadata;
     Edits edits;std::vector<capture::Annotation> annotations;unique_gdi<HBITMAP> snapshot,overlay_bitmap,overlay_preview;bool crop_mode{},crop_drag{},resume_after{};POINT crop_anchor{};RECT crop_selection{},overlay_crop{};SIZE overlay_size{};capture::Tool annotation_tool{capture::Tool::pen};
@@ -35,6 +43,7 @@ struct Session {
     unique_gdi<HBITMAP> poster;bool waiting_player{},restore_position{};
     UiRecordingState last_ui{};bool ui_valid{},restore_frame_after_edit{};
 };
+#include "recording_draft.inc"
 std::unique_ptr<Session> session;
 std::vector<std::unique_ptr<Session>> results;
 Session* find_session(Session* value){if(session.get()==value)return value;for(auto& result:results)if(result.get()==value)return value;return nullptr;}
@@ -75,6 +84,41 @@ std::wstring media_failure(HRESULT error,std::filesystem::path const& log={}){
     if(message.empty()){wchar_t* text=nullptr;FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER|FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,nullptr,HRESULT_FACILITY(error)==FACILITY_WIN32?HRESULT_CODE(error):DWORD(error),0,reinterpret_cast<wchar_t*>(&text),0,nullptr);if(text){message=text;LocalFree(text);}}
     if(message.empty())message=L"Media processing failed.";return message;
 }
+constexpr uint64_t MiB=1024*1024;
+int remaining_seconds(uint64_t free,uint64_t bytes,uint64_t rate,bool audio){
+    // Keep space for the container trailer, other apps and an independent mux output.
+    uint64_t reserve=192*MiB+(audio?bytes+32*MiB:0);
+    if(free<=reserve)return 0;
+    return int(std::min<uint64_t>(86400,(free-reserve)/std::max<uint64_t>(1,rate*(audio?2:1))));
+}
+uint64_t available_space(std::filesystem::path const& dir){
+    ULARGE_INTEGER available{};
+    return GetDiskFreeSpaceExW(dir.c_str(),&available,nullptr,nullptr)?available.QuadPart:0;
+}
+int64_t unix_us(){
+    FILETIME ft{};GetSystemTimePreciseAsFileTime(&ft);
+    return int64_t(((uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime)/10)-11644473600000000LL;
+}
+// FFmpeg prints the first input PTS in seconds. Ignore missing/relative timestamps
+// and clock jumps instead of applying an arbitrary offset to the audio track.
+int64_t input_offset(std::string_view log,int64_t origin,int64_t now){
+    auto at=log.find("start: ");if(at==log.npos)return -1;
+    auto digits=log.substr(at+7,17);
+    if(digits.size()!=17||digits[10]!='.')return -1;
+    int64_t value{};
+    for(auto ch:digits){if(ch=='.')continue;if(ch<'0'||ch>'9')return -1;value=value*10+(ch-'0');}
+    auto delta=value-origin;return delta>=0&&delta<=5000000&&value<=now+50000?delta:-1;
+}
+int64_t first_offset(std::filesystem::path const& log,int64_t origin){
+    unique_handle h(CreateFileW(log.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr));
+    char data[8192];DWORD used{};
+    if(!h||!ReadFile(h.get(),data,sizeof data,&used,nullptr))return -1;
+    return input_offset(std::string_view(data,used),origin,unix_us());
+}
+int64_t recording_elapsed(Session const& state,ULONGLONG now) {
+    const auto start=state.started_at.load();
+    return start&&now>=start?int64_t(now-start):-1;
+}
 UiRecordingState ui_state(Session const& state) {
     UiRecordingState out{};out.phase=state.phase;out.english=g_app.english;out.paused=!owns_player(state)||preview_player(state).paused;out.stopping=state.stopping;out.stop_hotkey=state.stop_hotkey;
     out.editing_crop=state.phase==6&&state.crop_mode;
@@ -83,7 +127,8 @@ UiRecordingState ui_state(Session const& state) {
     out.can_undo=!state.past.empty();out.can_redo=!state.future.empty();
     out.width=state.source_width;out.height=state.source_height;
     out.format=state.choice_format;out.resolution=state.choice_resolution;out.fps=state.choice_fps;out.quality=state.choice_quality;out.gif_fast=state.choice_gif_fast;
-    out.elapsed_ms=state.progress.load()/1000;out.duration_ms=state.range.duration;out.source_fps=state.range.fps;
+    out.disk_seconds=state.disk_seconds.load();out.low_space=state.low_space.load();
+    out.pinned=state.pinned;out.elapsed_ms=state.phase==1?recording_elapsed(state,GetTickCount64()):state.progress.load()/1000;out.duration_ms=state.range.duration;out.source_fps=state.range.fps;
     out.frames=state.range.frames;out.first=state.range.first;out.last=state.range.last;out.position=state.range.position;
     auto duration=state.range.milliseconds(state.range.last)-state.range.milliseconds(state.range.first);
     out.progress_percent=int(std::clamp<int64_t>(state.progress.load()/10/std::max<int64_t>(1,duration),0,99));
@@ -99,7 +144,7 @@ void ui_command(void* context,UiRecordingCommand const* command) {
     if(command->action==13) {
         if(state.phase!=3||!state.range.frames) return;
         state.range.first=std::clamp<int64_t>(command->first,0,state.range.frames-1);state.range.last=std::clamp<int64_t>(command->last,state.range.first+1,state.range.frames);
-        state.range.position=std::clamp<int64_t>(command->position,state.range.first,state.range.last-1);state.ui_dragging=command->dragging!=0;state.seek_until=GetTickCount64()+300;
+        state.range.position=std::clamp<int64_t>(command->position,state.range.first,state.range.last-1);state.ui_dragging=command->dragging!=0;state.trim_seek=command->value!=2;state.seek_until=GetTickCount64()+1500;
         if(state.seek_queued) return;state.seek_queued=true;
     }
     // Return from Qt input delivery before closing/replacing any toolbar window.
@@ -220,6 +265,27 @@ struct Studio {
 };
 std::unique_ptr<Studio> studio;
 size_t export_jobs(){size_t count=studio&&studio->view.phase==3?1:0;if(session&&(session->phase==4||session->phase==12))++count;for(auto& result:results)if(result->phase==4||result->phase==12)++count;return count;}
+// Called on the controller thread. Do not read worker-owned paths during mux/recovery.
+int in_use(wchar_t const* path){
+    if(!path)return 1;
+    auto match=[&](std::filesystem::path const& file){return !_wcsicmp(file.c_str(),path);};
+    auto busy=[&](Session const& value){
+        return value.thread.joinable()||match(value.source)||match(value.preview)||match(value.destination);
+    };
+    if(session&&busy(*session))return 1;
+    if(studio&&(studio->worker.joinable()||match(studio->source)||match(studio->destination)))return 1;
+    for(auto const& item:results)if(busy(*item))return 1;
+    return 0;
+}
+void mark_exported(std::filesystem::path const& source,std::filesystem::path const& dest)try{
+    auto dir=std::filesystem::path(g_app.data)/L"recordings";
+    if(source.parent_path()!=dir||dest.parent_path()==dir||!source.filename().wstring().starts_with(L"recording-")||
+        !std::filesystem::is_regular_file(dest)||!std::filesystem::file_size(dest))return;
+    // No external path or private title in workspace metadata.
+    auto marker=source.wstring()+L".exported";
+    unique_handle h(CreateFileW(marker.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+    if(h){DWORD written{};WriteFile(h.get(),"LB1",3,&written,nullptr);}
+}catch(...){}
 void studio_poll(){
     if(!studio||!studio->worker.joinable()||!studio->done)return;
     auto &job=*studio;job.worker.join();job.view.progress=job.progress.load();
@@ -233,7 +299,7 @@ void studio_poll(){
         StringCchCopyW(job.view.source,4096,job.source.c_str());
         if(recovered)StringCchCopyW(job.view.message,512,tr(L"已另存可读取的片段，原件保留。末尾和未合并的声音可能缺失。",L"Readable fragments saved separately. Original kept. The end or unmixed audio may be missing."));
         else StringCchCopyW(job.view.message,512,tr(L"素材已就绪；导出时保留原文件。",L"Media ready. Exports preserve the source."));
-    }else {job.view.phase=4;job.view.progress=100;StringCchCopyW(job.view.destination,4096,job.destination.c_str());StringCchCopyW(job.view.message,512,tr(L"导出完成，原素材保持不变。",L"Export complete. Source preserved."));}
+    }else {mark_exported(job.source,job.destination);job.view.phase=4;job.view.progress=100;StringCchCopyW(job.view.destination,4096,job.destination.c_str());StringCchCopyW(job.view.message,512,tr(L"导出完成，原素材保持不变。",L"Export complete. Source preserved."));}
     ++job.view.serial;
 }
 void studio_state(UiStudioState* out){if(!out)return;studio_poll();*out=studio?studio->view:UiStudioState{};if(studio&&(out->phase==1||out->phase==3))out->progress=studio->progress.load();}
@@ -285,7 +351,7 @@ void position_overlay(Session &state) {
     if(state.editor&&state.crop_mode)SetWindowPos(state.editor,HWND_TOP,2,2,content.right-2,content.bottom-2,SWP_NOACTIVATE);
     if(state.host&&state.phase!=6){RECT current{};GetWindowRect(state.host,&current);MapWindowPoints(nullptr,state.frame,reinterpret_cast<POINT*>(&current),2);if(!EqualRect(&current,&layout.host))MoveWindow(state.host,layout.host.left,layout.host.top,layout.host.right-layout.host.left,layout.host.bottom-layout.host.top,TRUE);}
     if(!state.overlay_window||!state.overlay_bitmap||state.phase==6)return;SIZE size{layout.viewport.right-layout.viewport.left,layout.viewport.bottom-layout.viewport.top};if(!state.overlay_preview||!EqualRect(&state.overlay_crop,&layout.crop)||state.overlay_size.cx!=size.cx||state.overlay_size.cy!=size.cy){state.overlay_preview=scaled_overlay(state.overlay_bitmap.get(),layout.crop,size);state.overlay_crop=layout.crop;state.overlay_size=size;}if(!state.overlay_preview)return;
-    HDC dc=CreateCompatibleDC(nullptr);if(!dc)return;auto old=SelectObject(dc,state.overlay_preview.get());POINT origin{screen.left+layout.viewport.left,screen.top+layout.viewport.top},source{};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};UpdateLayeredWindow(state.overlay_window,nullptr,&origin,&size,dc,&source,0,&blend,ULW_ALPHA);SelectObject(dc,old);DeleteDC(dc);SetWindowPos(state.overlay_window,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    HDC dc=CreateCompatibleDC(nullptr);if(!dc)return;auto old=SelectObject(dc,state.overlay_preview.get());POINT origin{screen.left+layout.viewport.left,screen.top+layout.viewport.top},source{};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};UpdateLayeredWindow(state.overlay_window,nullptr,&origin,&size,dc,&source,0,&blend,ULW_ALPHA);SelectObject(dc,old);DeleteDC(dc);SetWindowPos(state.overlay_window,state.pinned?HWND_TOPMOST:HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 void end_edit(Session &state) {
     state.phase=3;state.snapshot.reset();state.editor=nullptr;if(state.host)ShowWindow(state.host,SW_SHOWNOACTIVATE);if(std::exchange(state.restore_frame_after_edit,false)&&!state.close_requested)ShowWindow(state.frame,SW_SHOWNOACTIVATE);ShowWindow(state.controls,SW_SHOWNOACTIVATE);position_controls(state);set_status(state,tr(L"预览显示当前标注与裁剪；点击播放继续。源文件保留。",L"Preview shows the annotations and crop. Press Play to continue. Source preserved."));
@@ -351,7 +417,7 @@ void position_controls(Session &state) {
     if(state.qt_controls&&state.controls) { RECT rect{};GetWindowRect(state.frame,&rect);frontend::recording_ui()->position(uintptr_t(state.controls),rect.left,rect.top,rect.right,rect.bottom,state.phase!=6||state.crop_mode);position_overlay(state);protect_recording_controls(state);return; }
     if(!state.controls) return;RECT rect{};GetWindowRect(state.frame,&rect);MONITORINFO monitor{sizeof monitor};GetMonitorInfoW(MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST),&monitor);int width=std::min(px(800),int(monitor.rcWork.right-monitor.rcWork.left)-16),height=state.phase==1?px(62):px(168);
     int x=std::clamp(int(rect.left),int(monitor.rcWork.left)+8,int(monitor.rcWork.right)-width-8),y=rect.bottom+8;if(y+height>monitor.rcWork.bottom) y=std::max(int(monitor.rcWork.top)+8,int(rect.top)-height-8);
-    SetWindowPos(state.controls,HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    SetWindowPos(state.controls,state.phase==3&&!state.pinned?HWND_NOTOPMOST:HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
     position_overlay(state);protect_recording_controls(state);
 }
 HWND button(HWND parent,wchar_t const* text,int id,int x,int y,int width) {
@@ -393,7 +459,33 @@ void park_preview(Session& state){
 void request_play(Session& state){
     std::error_code error;if(!std::filesystem::is_regular_file(state.preview,error)){state.waiting_player=false;set_status(state,tr(L"源文件已移动、删除或不可读取；其他录屏结果保持不变。",L"The source moved, was deleted or is unavailable. Other recording results are unchanged."));return;}
     if(result_player_request(state.preview.c_str(),state.host,state.frame)){state.waiting_player=false;state.restore_position=true;ShowWindow(state.host,SW_SHOWNOACTIVATE);set_status(state,L"");return;}
-    if(player_result_slots()<2){state.waiting_player=false;set_status(state,tr(L"播放进程未能启动，请检查素材后重试。",L"Could not start playback. Check the media and try again."));return;}state.waiting_player=true;bool already_parking=std::any_of(results.begin(),results.end(),[](auto const& value){return value->phase==12;});if(!already_parking&&!player_result_releasing())for(auto& other:results)if(other.get()!=&state&&other->phase==3&&owns_player(*other)){park_preview(*other);break;}set_status(state,tr(L"正在准备播放；其他结果和编辑内容会保留。",L"Preparing playback. Other results and edits are retained."));SetTimer(g_app.window,18,100,nullptr);
+    if(player_result_slots()<2){state.waiting_player=false;set_status(state,tr(L"播放进程未能启动，请检查素材后重试。",L"Could not start playback. Check the media and try again."));return;}state.waiting_player=true;bool already_parking=std::any_of(results.begin(),results.end(),[](auto const& value){return value->phase==12;});if(!already_parking&&!player_result_releasing()){
+        Session* victim=nullptr;
+        for(auto& other:results)if(other.get()!=&state&&!other->close_requested&&other->phase==3&&owns_player(*other)){
+            victim=other.get();if(!victim->pinned)break;
+        }
+        if(victim)park_preview(*victim);
+    }set_status(state,tr(L"正在准备播放；其他结果和编辑内容会保留。",L"Preparing playback. Other results and edits are retained."));SetTimer(g_app.window,18,100,nullptr);
+}
+void set_pin(Session& state,bool pinned){
+    constexpr UINT flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE;
+    HWND target=pinned?HWND_TOPMOST:HWND_NOTOPMOST;
+    if(!state.frame||!IsWindow(state.frame))return;
+    auto is_top=[&]{return (GetWindowLongPtrW(state.frame,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;};
+    if(is_top()!=pinned){
+        BOOL moved=SetWindowPos(state.frame,target,0,0,0,0,flags);
+        if(!moved||is_top()!=pinned){
+            log_line(L"recording pin check requested=%d moved=%d error=%lu style=%lx",pinned,moved,GetLastError(),GetWindowLongW(state.frame,GWL_EXSTYLE));
+            SetWindowPos(state.frame,target,0,0,0,0,flags|SWP_FRAMECHANGED);
+        }
+    }
+    state.pinned=is_top();
+    if(state.pinned!=pinned){
+        set_status(state,tr(L"窗口置顶状态未能更改，请重试。",L"Could not change the window pin. Try again."));return;
+    }
+    for(auto window:{state.overlay_window,state.controls}){
+        if(window&&IsWindow(window))SetWindowPos(window,target,0,0,0,0,flags);
+    }
 }
 void show_preview(Session &state) {
     retain_result(state);state.phase=3;SetWindowLongPtrW(state.frame,GWL_EXSTYLE,GetWindowLongPtrW(state.frame,GWL_EXSTYLE)&~WS_EX_LAYERED);
@@ -402,7 +494,12 @@ void show_preview(Session &state) {
     if(!state.waiting_player&&owns_player(state))state.message.clear();if(state.display_changed)set_status(state,tr(L"显示器布局变化，录制已停止；已录内容保留。",L"Recording stopped after a display layout change. Recorded content is preserved."));
     if(state.qt_controls) update_controls(state);
     else { destroy_controls(state);if(!create_ui_controls(state)) state.controls=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"LightBlockDesktopNative.RecordingControls",tr(L"录屏预览与导出",L"Recording preview and export"),WS_POPUP|WS_BORDER,0,0,px(800),px(168),state.frame,nullptr,g_app.instance,&state); }
-    position_controls(state);InvalidateRect(state.frame,nullptr,TRUE);
+    set_pin(state,state.pinned);position_controls(state);InvalidateRect(state.frame,nullptr,TRUE);
+    if(!state.imported)state.draft=true;
+    if(state.draft&&state.imported&&!state.draft_saved){
+        state.draft_saved=true;state.trim_seek=true;
+        if(!state.annotations.empty())refresh_annotations(state);else position_overlay(state);
+    }
 }
 void begin_export(Session &state,bool copy) {
     if(state.phase!=3||state.range.last<=state.range.first) return;
@@ -439,11 +536,26 @@ void recording_command(Session &state,int action) {
     case 8:begin_export(state,true);break;
     case 10:begin_edit(state,false);break;
     case 30:case 31:case 32:if(state.phase==3){state.annotation_tool=action==30?capture::Tool::pen:action==31?capture::Tool::highlight:capture::Tool::eraser;begin_edit(state,false);}break;
+    case 36:if(state.phase==3)set_pin(state,!state.pinned);break;
     case 35:if(state.phase==3)SetForegroundWindow(state.frame);break;
     case 33:history_step(state,false);break;case 34:history_step(state,true);break;
     case 11:begin_edit(state,true);break;
     case 12:if(state.phase==3) { remember_edit(state);state.annotations.clear();state.edits={};state.overlay_bitmap.reset();state.overlay_preview.reset();if(state.overlay_window) DestroyWindow(std::exchange(state.overlay_window,nullptr));set_status(state,tr(L"已重置标注与画面裁剪，时间裁剪保留。",L"Annotations and crop reset. Time trim is preserved.")); }break;
-    case 13:state.seek_queued=false;if(state.phase==3){trim_status(state);if(owns_player(state)&&preview_player(state).window) { if(!preview_player(state).paused) PostMessageW(preview_player(state).window,WM_LB_CONTROL,5,TRUE);PostMessageW(preview_player(state).window,WM_LB_CONTROL,3,LPARAM(state.range.milliseconds(state.range.position))); }else if(!state.ui_dragging){state.waiting_player=false;park_preview(state);} }break;
+    case 13:{
+        state.seek_queued=false;if(state.phase!=3)break;
+        auto now=GetTickCount64();
+        if(state.ui_dragging&&now-state.last_scrub<65)break;
+        state.last_scrub=now;
+        if(state.trim_seek&&!state.ui_dragging)trim_status(state);
+        if(owns_player(state)){
+            auto& player=preview_player(state);
+            if(!player.ready||!player.window){state.restore_position=true;break;}
+            state.restore_position=false;
+            if(state.trim_seek&&!player.paused)PostMessageW(player.window,WM_LB_CONTROL,5,TRUE);
+            PostMessageW(player.window,WM_LB_CONTROL,3,LPARAM(state.range.milliseconds(state.range.position)));
+        }else if(!state.ui_dragging&&!state.waiting_player)park_preview(state);
+        break;
+    }
     case 14:if(state.phase==3) { state.range.first=0;state.range.last=state.range.frames;trim_status(state); }break;
     case 15:case 16:case 17:if(state.phase==6&&state.crop_mode&&IsWindow(state.editor))SendMessageW(state.editor,action==15?WM_RBUTTONUP:WM_KEYDOWN,action==17?VK_RETURN:VK_ESCAPE,0);break;
     case 9:if(state.phase==4) { state.control.cancel=true;set_status(state,tr(L"正在取消导出…",L"Cancelling export…")); }else PostMessageW(state.frame,WM_CLOSE,0,0);break;
@@ -463,17 +575,21 @@ LRESULT CALLBACK controls_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         state->fps=choice(window,4,240,105,{tr(L"原始帧率",L"Original FPS"),L"12 fps",L"15 fps",L"24 fps",L"30 fps",L"60 fps"},fps);
         state->quality=choice(window,5,353,116,{tr(L"清晰",L"Best"),tr(L"均衡",L"Balanced"),tr(L"快速",L"Fast")},1);
         button(window,L"▶ / Ⅱ",6,478,84,66);state->save=button(window,tr(L"保存",L"Save"),7,552,84,68);state->copy=button(window,tr(L"复制",L"Copy"),8,628,84,68);state->close=button(window,tr(L"关闭",L"Close"),9,704,84,68);
-        button(window,tr(L"标注",L"Draw"),10,578,124,62);button(window,tr(L"画面裁剪",L"Crop"),11,648,124,72);button(window,tr(L"重置",L"Reset"),12,728,124,52);MoveWindow(state->label,px(14),px(126),px(554),px(25),TRUE);
+        button(window,tr(L"标注",L"Draw"),10,578,124,62);button(window,tr(L"画面裁剪",L"Crop"),11,648,124,72);button(window,tr(L"重置",L"Reset"),12,728,124,52);button(window,tr(L"置顶",L"Pin"),36,485,124,84);MoveWindow(state->label,px(14),px(126),px(460),px(25),TRUE);
         set_status(*state,tr(L"拖动两端裁剪；← / → 逐帧；Shift 十帧。",L"Drag the two trim handles. Arrows: one frame; Shift: ten."));return 0;
     }
     case WM_COMMAND:
         if(LOWORD(wp)==1) { state->control.stop=true;state->stopping=true;set_status(*state,tr(L"正在完成录屏文件…",L"Finalizing recording…"));EnableWindow(HWND(lp),FALSE); }
-        else if(LOWORD(wp)==6&&preview_player(*state).window) PostMessageW(preview_player(*state).window,WM_LB_CONTROL,1,0);
+        else if(LOWORD(wp)==36){recording_command(*state,36);SetWindowTextW(HWND(lp),state->pinned?tr(L"取消置顶",L"Unpin"):tr(L"置顶",L"Pin"));}
+        else if(LOWORD(wp)==6)recording_command(*state,6);
         else if(LOWORD(wp)==7) begin_export(*state,false);else if(LOWORD(wp)==8) begin_export(*state,true);
         else if(LOWORD(wp)==10) begin_edit(*state,false);else if(LOWORD(wp)==11) begin_edit(*state,true);
         else if(LOWORD(wp)==12&&state->phase==3) { state->annotations.clear();state->edits={};state->overlay_bitmap.reset();state->overlay_preview.reset();if(state->overlay_window) DestroyWindow(std::exchange(state->overlay_window,nullptr));set_status(*state,tr(L"已重置标注与画面裁剪，时间裁剪保留。",L"Annotations and crop reset. Time trim is preserved.")); }
         else if(LOWORD(wp)==9) { if(state->phase==4) { state->control.cancel=true;set_status(*state,tr(L"正在取消导出…",L"Cancelling export…")); }else PostMessageW(state->frame,WM_CLOSE,0,0); }return 0;
-    case WM_APP+83:if(state->phase==3&&preview_player(*state).window) PostMessageW(preview_player(*state).window,WM_LB_CONTROL,3,LPARAM(state->range.milliseconds(state->range.position)));return 0;
+    case WM_APP+83:if(state->phase==3){
+        state->trim_seek=state->range.active!=Timeline::Handle::play;state->ui_dragging=GetCapture()==state->timeline;state->seek_until=GetTickCount64()+1500;
+        recording_command(*state,13);
+    }return 0;
     case WM_ERASEBKGND: { RECT bounds{};GetClientRect(window,&bounds);unique_gdi<HBRUSH> brush(CreateSolidBrush(RGB(28,34,44)));FillRect(HDC(wp),&bounds,brush.get());return 1; }
     case WM_CTLCOLORSTATIC:SetTextColor(HDC(wp),RGB(231,239,247));SetBkColor(HDC(wp),RGB(28,34,44));return LRESULT(GetStockObject(DC_BRUSH));
     case WM_CLOSE:PostMessageW(state->frame,WM_CLOSE,0,0);return 0;
@@ -482,7 +598,14 @@ LRESULT CALLBACK controls_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
 LRESULT CALLBACK frame_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     auto state=reinterpret_cast<Session*>(GetWindowLongPtrW(window,GWLP_USERDATA));if(message==WM_NCCREATE) { state=static_cast<Session*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);SetWindowLongPtrW(window,GWLP_USERDATA,LPARAM(state)); }if(!state) return DefWindowProcW(window,message,wp,lp);
     switch(message) {
-    case WM_LB_HELLO:case WM_LB_READY:case WM_LB_ERROR:case WM_LB_POSITION:case WM_LB_DURATION:case WM_LB_STATE:player_message(message,wp,lp);return 0;
+    case WM_LB_HELLO:case WM_LB_READY:case WM_LB_ERROR:case WM_LB_POSITION:case WM_LB_DURATION:case WM_LB_STATE:
+        player_message(message,wp,lp);
+        if(message==WM_LB_POSITION&&state->seek_until&&!state->ui_dragging&&owns_player(*state)){
+            auto& player=preview_player(*state);
+            auto offset=int64_t(lp)-state->range.milliseconds(state->range.position);
+            if(player.token==wp&&offset>=-45&&offset<=(player.paused?45:220))state->seek_until=0;
+        }
+        return 0;
     case WM_NCHITTEST:if(state->phase<=1||state->phase==10) return HTTRANSPARENT;return HTCAPTION;
     case WM_PAINT: { PAINTSTRUCT ps;HDC dc=BeginPaint(window,&ps);RECT bounds{};GetClientRect(window,&bounds);unique_gdi<HBRUSH> brush(CreateSolidBrush(state->phase<=1||state->phase==10?RGB(1,2,3):RGB(15,20,28)));FillRect(dc,&bounds,brush.get());if(state->poster&&!owns_player(*state)){BITMAP bitmap{};GetObjectW(state->poster.get(),sizeof bitmap,&bitmap);auto layout=preview_layout(state->source_width,state->source_height,RECT{2,2,bounds.right-2,bounds.bottom-2},state->edits.crop);HDC source=CreateCompatibleDC(dc);auto old=SelectObject(source,state->poster.get());auto clip=layout.crop;StretchBlt(dc,layout.viewport.left,layout.viewport.top,layout.viewport.right-layout.viewport.left,layout.viewport.bottom-layout.viewport.top,source,MulDiv(clip.left,bitmap.bmWidth,state->source_width),MulDiv(clip.top,bitmap.bmHeight,state->source_height),MulDiv(clip.right-clip.left,bitmap.bmWidth,state->source_width),MulDiv(clip.bottom-clip.top,bitmap.bmHeight,state->source_height),SRCCOPY);SelectObject(source,old);DeleteDC(source);}unique_gdi<HPEN> pen(CreatePen(PS_SOLID,2,state->phase==1?RGB(255,95,103):RGB(123,224,205)));auto p=SelectObject(dc,pen.get()),b=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));Rectangle(dc,0,0,bounds.right,bounds.bottom);SelectObject(dc,p);SelectObject(dc,b);EndPaint(window,&ps);return 0; }
     case WM_DISPLAYCHANGE:check_recording_display(*state);return 0;
@@ -505,36 +628,54 @@ void register_windows() {
 void export_choices(Session &state) {
     int resolutions[]={0,1080,720,480},rates[]={0,12,15,24,30,60};for(int n=0;n<4;++n) if(resolutions[n]==state.settings.record_resolution) state.choice_resolution=n;for(int n=0;n<6;++n) if(rates[n]==state.settings.record_fps) state.choice_fps=n;
 }
+// Test the encoder on synthetic frames while the user chooses audio. Never
+// wait for driver initialization on Start, or capture user data in this probe.
+void prepare_encoder(Session& current){
+    if(current.settings.record_lossless||!prefs::number("hardware",1,0,1))return;
+    int fps=std::clamp(current.settings.record_fps?current.settings.record_fps:24,12,60);
+    try{
+        current.probe_thread=std::thread([&current,region=current.region,directory=current.directory,id=current.began,fps]{
+            auto& probe=current.encoder_probe;probe.timeout_ms=5500;
+            bool hardware=false;
+            try{
+                auto resolution=std::to_wstring((region.right-region.left+1)&~1L)+L"x"+std::to_wstring((region.bottom-region.top+1)&~1L);
+                int64_t bitrate=std::clamp<int64_t>(int64_t(region.right-region.left)*(region.bottom-region.top)*fps/4,3000000,60000000);
+                auto probe_path=directory/(L"encoder-probe-"+std::to_wstring(id)+L".mp4");
+                scope_exit discard([&]{DeleteFileW(probe_path.c_str());});
+                // A successful MFT initialization alone doesn't guarantee a decodable MP4.
+                std::vector<std::wstring> sample{L"-f",L"lavfi",L"-i",L"color=size="+resolution+L":rate="+std::to_wstring(fps),
+                    L"-frames:v",L"3",L"-an",L"-pix_fmt",L"nv12",L"-c:v",L"h264_mf",L"-hw_encoding",L"1",
+                    L"-b:v",std::to_wstring(bitrate),L"-f",L"mp4"};
+                fragment_options(sample,false,fps);sample.push_back(probe_path.wstring());
+                auto trial=media::run(sample,directory/L"encoder-probe.log",probe);
+                if(SUCCEEDED(trial.error)&&trial.progress.frames==3&&!probe.cancel){
+                    probe.timeout_ms=2500;
+                    auto decoded=media::run({L"-xerror",L"-i",probe_path.wstring(),L"-an",L"-f",L"null",L"-"},
+                        directory/L"encoder-readback.log",probe);
+                    hardware=SUCCEEDED(decoded.error)&&decoded.progress.frames==3;
+                    trial.error=hardware?S_OK:FAILED(decoded.error)?decoded.error:HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                }
+                log_line(L"recording encoder=%s probe=0x%08lx",hardware?L"h264_mf":L"libx264",DWORD(trial.error));
+            }catch(...){hardware=false;}
+            current.encoder_ready=hardware&&!probe.cancel?1:0;
+        });
+    }catch(...){current.encoder_ready=0;}
+}
 void begin_recording(Session& current){
-    if(current.phase!=0)return;if(!monitor_unchanged(current.monitor,current.monitor_bounds)){set_status(current,tr(L"显示器布局已变化，请关闭并重新框选录制区域。",L"The display layout changed. Close this selection and select a recording region again."));update_controls(current);return;}current.phase=1;current.began=GetTickCount64();*current.audio_stop=false;current.audio_merging=false;
+    if(current.phase!=0)return;if(!monitor_unchanged(current.monitor,current.monitor_bounds)){set_status(current,tr(L"显示器布局已变化，请关闭并重新框选录制区域。",L"The display layout changed. Close this selection and select a recording region again."));update_controls(current);return;}current.phase=1;current.began=GetTickCount64();current.encoder_probe.cancel=true;*current.audio_stop=false;current.audio_merging=false;
     configure_tool_hotkeys(g_app.settings.hotkeys_enabled!=0,true);current.stop_hotkey=tool_hotkey_registered(11);
     int fps=std::clamp(current.settings.record_fps?current.settings.record_fps:24,12,60);
     update_controls(current);protect_recording_controls(current);
     launch_job(current,[&current,fps,english=bool(g_app.english)]{
-        auto resolution=std::to_wstring((current.region.right-current.region.left+1)&~1L)+L"x"+std::to_wstring((current.region.bottom-current.region.top+1)&~1L);
         int64_t bitrate=std::clamp<int64_t>(int64_t(current.region.right-current.region.left)*(current.region.bottom-current.region.top)*fps/4,3000000,60000000);
-        bool hardware=false;
-        if(!current.settings.record_lossless&&prefs::number("hardware",1,0,1)){
-            media::Control probe;probe.timeout_ms=5500;probe.heartbeat=[&]{if(current.control.cancel||current.control.stop)probe.cancel=true;};
-            auto probe_path=current.directory/(L"encoder-probe-"+std::to_wstring(current.began)+L".mp4");
-            scope_exit discard([&]{DeleteFileW(probe_path.c_str());});
-            // A successful MFT initialization alone doesn't guarantee a decodable MP4.
-            std::vector<std::wstring> sample{L"-f",L"lavfi",L"-i",L"color=size="+resolution+L":rate="+std::to_wstring(fps),
-                L"-frames:v",L"3",L"-an",L"-pix_fmt",L"nv12",L"-c:v",L"h264_mf",L"-hw_encoding",L"1",
-                L"-b:v",std::to_wstring(bitrate),L"-f",L"mp4"};
-            fragment_options(sample,false,fps);sample.push_back(probe_path.wstring());
-            auto trial=media::run(sample,current.directory/L"encoder-probe.log",probe);
-            if(SUCCEEDED(trial.error)&&trial.progress.frames==3&&!probe.cancel){
-                probe.timeout_ms=2500;
-                auto decoded=media::run({L"-xerror",L"-i",probe_path.wstring(),L"-an",L"-f",L"null",L"-"},
-                    current.directory/L"encoder-readback.log",probe);
-                hardware=SUCCEEDED(decoded.error)&&decoded.progress.frames==3;
-                trial.error=hardware?S_OK:FAILED(decoded.error)?decoded.error:HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-            }
-            log_line(L"recording encoder=%s probe=0x%08lx",hardware?L"h264_mf":L"libx264",DWORD(trial.error));
-            if(current.control.cancel||current.control.stop){current.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);return;}
-        }
+        bool hardware=current.encoder_ready.load()==1;
+        if(current.control.cancel||current.control.stop){current.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);return;}
         bool with_audio=current.settings.record_system_audio||current.settings.record_microphone;
+        uint64_t estimate=current.settings.record_lossless?std::max<uint64_t>(12*MiB,uint64_t(bitrate)*2):uint64_t(bitrate)/8;
+        if(available_space(current.directory)<std::max<uint64_t>(320*MiB,192*MiB+estimate*4)){
+            current.error=HRESULT_FROM_WIN32(ERROR_DISK_FULL);
+            current.audio_error=english?L"Not enough space on the recording drive. Free space before recording.":L"录屏工作盘剩余空间不足，请清理空间后再开始录制。";return;
+        }
         auto audio_directory=current.directory/(L"audio-"+std::to_wstring(current.began));
         std::unique_ptr<audio::Capture> sound;
         scope_exit clear_started([&]{current.control.started={};current.control.heartbeat={};});
@@ -543,10 +684,46 @@ void begin_recording(Session& current){
             std::filesystem::create_directories(audio_directory);sound=std::make_unique<audio::Capture>(audio_directory,current.settings.record_system_audio!=0,current.settings.record_microphone!=0,english,current.audio_stop);
             current.error=sound->prepare();if(FAILED(current.error)){sound->finish();current.audio_error=sound->error_text();return;}
             if(*current.audio_stop||current.control.cancel){current.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);return;}
-            current.control.started=[&]{sound->begin();};
-            current.control.heartbeat=[&]{if(FAILED(sound->status()))current.control.stop=true;if(current.control.cancel)*current.audio_stop=true;};
         }
-        std::vector<std::wstring> args{L"-thread_queue_size",L"8",L"-f",L"gdigrab",L"-draw_mouse",L"1",L"-framerate",std::to_wstring(fps),L"-offset_x",std::to_wstring(current.region.left),L"-offset_y",std::to_wstring(current.region.top),L"-video_size",std::to_wstring(current.region.right-current.region.left)+L"x"+std::to_wstring(current.region.bottom-current.region.top),L"-i",L"desktop",L"-an",L"-threads",std::to_wstring(std::clamp(std::thread::hardware_concurrency()/2,2u,6u)),L"-filter_threads",L"2"};
+        ULONGLONG launch{},lastCheck{};
+        int64_t origin{},offset=-1;
+        auto log=current.directory/L"recording.log";
+        auto calibrate=[&]{
+            if(current.started_at||!launch)return;
+            auto delay=first_offset(log,origin);
+            if(delay>=0){offset=delay;current.started_at=launch+ULONGLONG(delay/1000);}
+        };
+        current.control.heartbeat=[&]{
+            if(sound&&FAILED(sound->status()))current.control.stop=true;
+            if(current.control.cancel)*current.audio_stop=true;
+            auto now=GetTickCount64();
+            if(now-launch<5000)calibrate();
+            if(now-lastCheck<1000)return;
+            lastCheck=now;
+            std::error_code error;auto size=std::filesystem::file_size(current.source,error);
+            if(error)size=0;
+            auto ms=std::max<ULONGLONG>(1,now-launch);
+            auto rate=ms>=3000&&size>0?std::max<uint64_t>(65536,size*1000/ms):estimate;
+            if(sound)rate+=uint64_t(current.settings.record_system_audio+current.settings.record_microphone)*384000;
+            auto left=remaining_seconds(available_space(current.directory),size,rate,with_audio);
+            current.disk_seconds=left;
+            if(left<=3){current.low_space=true;current.control.stop=true;*current.audio_stop=true;}
+        };
+        current.control.started=[&]{
+            launch=GetTickCount64();origin=unix_us();lastCheck=0;offset=-1;
+            if(sound)sound->begin();
+        };
+        auto on_progress=[&](media::Progress progress){
+            current.progress=progress.microseconds;current.frames=progress.frames;
+            if(progress.frames>0&&!current.started_at){
+                calibrate();
+                if(!current.started_at){
+                    auto duration=ULONGLONG(progress.frames-1)*1000/unsigned(fps);
+                    auto now=GetTickCount64();current.started_at=now-std::min(now-launch,duration);
+                }
+            }
+        };
+        std::vector<std::wstring> args{L"-loglevel",L"info",L"-stats_period",L"0.1",L"-use_wallclock_as_timestamps",L"1",L"-thread_queue_size",L"8",L"-f",L"gdigrab",L"-draw_mouse",L"1",L"-framerate",std::to_wstring(fps),L"-offset_x",std::to_wstring(current.region.left),L"-offset_y",std::to_wstring(current.region.top),L"-video_size",std::to_wstring(current.region.right-current.region.left)+L"x"+std::to_wstring(current.region.bottom-current.region.top),L"-i",L"desktop",L"-an",L"-threads",std::to_wstring(std::clamp(std::thread::hardware_concurrency()/2,2u,6u)),L"-filter_threads",L"2"};
         auto input=args;
         if(hardware)args.insert(args.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"h264_mf",L"-hw_encoding",L"1",L"-b:v",std::to_wstring(bitrate),L"-pix_fmt",L"nv12",L"-f",L"mp4"});
         else if(current.settings.record_lossless)args.insert(args.end(),{L"-c:v",L"ffv1",L"-level",L"3",L"-f",L"matroska"});
@@ -557,9 +734,10 @@ void begin_recording(Session& current){
         if(!recording_lock){current.error=HRESULT_FROM_WIN32(GetLastError());return;}
         bool finished=false;
         scope_exit unlock([&]{recording_lock.reset();if(finished||current.control.cancel||!PathFileExistsW(current.source.c_str()))DeleteFileW(marker.c_str());});
-        args.push_back(current.source.wstring());auto result=media::run(args,current.directory/L"recording.log",current.control,[&current](media::Progress progress){current.progress=progress.microseconds;current.frames=progress.frames;});
+        args.push_back(current.source.wstring());auto result=media::run(args,current.directory/L"recording.log",current.control,on_progress);
         if(hardware&&FAILED(result.error)&&!result.progress.frames&&!current.control.stop&&!current.control.cancel){
             // No frames committed. Reset audio origin with a fresh capture before retrying.
+            current.started_at=0;
             log_line(L"hardware recording initialization failed, retrying in software");
             if(sound){
                 sound->finish();
@@ -570,15 +748,18 @@ void begin_recording(Session& current){
             }
             input.insert(input.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-crf",L"16",L"-pix_fmt",L"yuv420p",L"-f",L"mp4"});
             fragment_options(input,false,fps);input.push_back(current.source.wstring());
-            result=media::run(input,current.directory/L"recording.log",current.control,[&current](media::Progress progress){current.progress=progress.microseconds;current.frames=progress.frames;});
+            result=media::run(input,current.directory/L"recording.log",current.control,on_progress);
         }
+        if(offset<0&&launch)offset=first_offset(log,origin);
+        log_line(L"recording sync: click-to-launch=%llu ms, first-input-offset=%lld us, frames=%lld, low-space=%d",
+            launch?launch-current.began:0,static_cast<long long>(offset),static_cast<long long>(result.progress.frames),int(current.low_space.load()));
         current.error=result.error;if(FAILED(current.error))current.audio_error=media_failure(current.error,current.directory/L"recording.log");current.progress=result.progress.microseconds;current.frames=result.progress.frames;current.control.started={};current.control.heartbeat={};
         if(sound){auto audio_result=sound->finish();if(FAILED(audio_result)){current.error=audio_result;current.audio_error=sound->error_text();return;}}
         if(FAILED(current.error)||current.control.cancel)return;
         if(!sound){finished=true;return;}
         current.audio_merging=true;current.control.stop=false;
         auto merged=current.directory/(L"recording-audio-"+recording_id()+(current.settings.record_lossless?L".mkv":L".mp4"));
-        current.error=audio::mux(current.source,sound->paths(),merged,std::max<int64_t>(1,current.progress.load()),current.settings.record_lossless!=0,current.control);
+        current.error=audio::mux(current.source,sound->paths(),merged,std::max<int64_t>(1,current.progress.load()),current.settings.record_lossless!=0,current.control,std::max<int64_t>(0,offset));
         if(SUCCEEDED(current.error)){std::error_code ignored;std::filesystem::remove(current.source,ignored);current.source=merged;current.preview=merged;current.metadata.audio=true;finished=true;}
     });
     protect_recording_controls(current);update_controls(current);InvalidateRect(current.frame,nullptr,FALSE);
@@ -597,7 +778,7 @@ bool start(RECT region) {
     if(!current.frame) { session.reset();return false; }SetLayeredWindowAttributes(current.frame,RGB(1,2,3),255,LWA_COLORKEY);SetWindowDisplayAffinity(current.frame,0x11);ShowWindow(current.frame,SW_SHOWNOACTIVATE);
     if(!create_ui_controls(current)) current.controls=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"LightBlockDesktopNative.RecordingControls",tr(L"录屏控制",L"Recording controls"),WS_POPUP|WS_BORDER,0,0,px(800),px(62),current.frame,nullptr,g_app.instance,&current);current.controls_excluded=SetWindowDisplayAffinity(current.controls,0x11)!=FALSE;position_controls(current);
     // Selection never opens a microphone or captures system audio. Explicit Start does.
-    if(!current.qt_controls)begin_recording(current);return true;
+    if(current.qt_controls)prepare_encoder(current);else begin_recording(current);return true;
 }
 void toggle(HWND) {
     if(!session) { PostMessageW(g_app.window,WM_COMMAND,713,0);return; }
@@ -606,33 +787,87 @@ void toggle(HWND) {
     if(session->frame) { ShowWindow(session->frame,SW_SHOWNOACTIVATE);SetForegroundWindow(session->frame); }
     if(session->controls) { ShowWindow(session->controls,SW_SHOWNOACTIVATE);SetForegroundWindow(session->controls); }
 }
-void open_file(HWND owner) {
+void open_media(HWND owner,wchar_t const* resume) {
     if(g_app.close_requested||g_app.player.quitting)return;
     if(session) { if(session->controls) SetForegroundWindow(session->controls);return; }
     if(results.size()>=6){::set_status(L"已有六个媒体结果，请先关闭一个。",L"Six media results are open. Close one first.");return;}
     if(!IsWindowVisible(owner)) { auto foreground=GetForegroundWindow();DWORD pid=0;GetWindowThreadProcessId(foreground,&pid);owner=pid==GetCurrentProcessId()?foreground:nullptr; }
     auto generation=shutdown_generation;HWND main_window=g_app.window;
-    wchar_t path[LB_PATH]{};OPENFILENAMEW dialog{sizeof dialog};dialog.hwndOwner=owner;dialog.lpstrTitle=tr(L"打开视频或 GIF",L"Open video or GIF");dialog.lpstrFilter=L"Video / GIF\0*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.gif\0All files\0*.*\0\0";dialog.lpstrFile=path;dialog.nMaxFile=LB_PATH;dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_HIDEREADONLY;if(!import_open_dialog(&dialog)) return;
+    wchar_t path[LB_PATH]{};OPENFILENAMEW dialog{sizeof dialog};dialog.hwndOwner=owner;dialog.lpstrTitle=tr(L"打开视频或 GIF",L"Open video or GIF");dialog.lpstrFilter=L"Video / GIF\0*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.gif\0All files\0*.*\0\0";dialog.lpstrFile=path;dialog.nMaxFile=LB_PATH;dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_HIDEREADONLY;if(resume){if(FAILED(StringCchCopyW(path,LB_PATH,resume)))return;}else if(!import_open_dialog(&dialog)) return;
     // A native picker pumps messages: a hotkey can start recording or a quit
     // request can retire this entry while it is open. Never replace its session.
     if(session||results.size()>=6||shutdown_generation!=generation||g_app.close_requested||g_app.player.quitting||g_app.window!=main_window||(main_window&&!IsWindow(main_window)))return;
-    auto state=std::make_unique<Session>();state->imported=true;state->phase=8;state->began=GetTickCount64();state->settings=g_app.settings;state->source=path;state->preview=path;state->directory=std::filesystem::path(g_app.data)/L"recordings";if(!ensure_directory(state->directory.c_str())) { error_box(owner,tr(L"无法创建独立媒体缓存目录",L"Cannot create the independent media cache"),HRESULT_FROM_WIN32(GetLastError()));return; }
+    auto state=std::make_unique<Session>();state->imported=true;state->draft=resume!=nullptr;state->phase=8;state->began=GetTickCount64();state->settings=g_app.settings;state->source=path;state->preview=path;state->directory=std::filesystem::path(g_app.data)/L"recordings";if(!ensure_directory(state->directory.c_str())) { error_box(owner,tr(L"无法创建独立媒体缓存目录",L"Cannot create the independent media cache"),HRESULT_FROM_WIN32(GetLastError()));return; }
     auto extension=state->source.extension().wstring();state->choice_format=_wcsicmp(extension.c_str(),L".mkv")==0?2:_wcsicmp(extension.c_str(),L".gif")==0?1:0;export_choices(*state);state->message=tr(L"正在读取媒体信息…",L"Reading media information…");register_windows();
     POINT cursor{};GetCursorPos(&cursor);MONITORINFO monitor{sizeof monitor};GetMonitorInfoW(MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST),&monitor);int width=std::min(px(480),int(monitor.rcWork.right-monitor.rcWork.left)-32),height=std::min(px(270),int(monitor.rcWork.bottom-monitor.rcWork.top)-120);int left=(monitor.rcWork.left+monitor.rcWork.right-width)/2,top=(monitor.rcWork.top+monitor.rcWork.bottom-height)/2;state->region={left,top,left+width,top+height};session=std::move(state);auto &current=*session;
     current.frame=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"LightBlockDesktopNative.RecordingFrame",tr(L"轻块桌面 · 媒体预览",L"Light Block · Media preview"),WS_POPUP|WS_CLIPCHILDREN,left-2,top-2,width+4,height+4,nullptr,nullptr,g_app.instance,&current);if(!current.frame) { session.reset();return; }ShowWindow(current.frame,SW_SHOWNOACTIVATE);
     if(!create_ui_controls(current)) current.controls=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"LightBlockDesktopNative.RecordingControls",tr(L"媒体预览",L"Media preview"),WS_POPUP|WS_BORDER,0,0,px(800),px(168),current.frame,nullptr,g_app.instance,&current);position_controls(current);
-    launch_job(current,[&current]{current.error=probe_media(current.source,current.directory/(L"probe-"+std::to_wstring(current.began)+L".log"),current.control,current.metadata);if(FAILED(current.error))current.audio_error=media_failure(current.error,current.directory/(L"probe-"+std::to_wstring(current.began)+L".log"));});
+    launch_job(current,[&current]{current.error=probe_media(current.source,current.directory/(L"probe-"+std::to_wstring(current.began)+L".log"),current.control,current.metadata);
+        if(current.draft&&SUCCEEDED(current.error)){
+            current.source_width=current.metadata.width;current.source_height=current.metadata.height;
+            current.range.reset(current.metadata.duration,current.metadata.fps);
+            if(!drafts::transfer(current,true)){current.error=E_FAIL;current.audio_error=tr(L"草稿损坏或原录屏已更改，未覆盖草稿。",L"Draft damaged or source changed. Draft preserved.");return;}
+        }
+        if(FAILED(current.error))current.audio_error=media_failure(current.error,current.directory/(L"probe-"+std::to_wstring(current.began)+L".log"));});
 }
 void tick_one(Session& state) {
-    auto identity=&state;scope_exit refresh([identity]{if(auto owner=find_session(identity))update_controls(*owner);});
-    if(state.close_requested) { if(state.thread.joinable()&&!state.done) return;if(state.thread.joinable()) state.thread.join();close_windows(state);remove_session(&state);return; }
-    if(state.phase==1&&!state.done) { check_recording_display(state);if(state.audio_merging){state.phase=10;set_status(state,tr(L"正在合并音轨，画面无需重新编码…",L"Combining audio without re-encoding video…"));position_controls(state);return;}if(GetTickCount64()-state.began>2*60*60*1000){*state.audio_stop=true;state.control.stop=true;}wchar_t label[180];if(!state.stopping) { auto input=state.settings.record_system_audio?(state.settings.record_microphone?tr(L"系统 + 麦克风",L"System + microphone"):tr(L"系统声音",L"System audio")):(state.settings.record_microphone?tr(L"麦克风",L"Microphone"):tr(L"静音",L"No audio"));StringCchPrintfW(label,180,tr(L"● 录制中 %.1f 秒 · %s",L"● Recording %.1f s · %s"),state.progress.load()/1000000.,input);set_status(state,label); }return; }
-    if(state.phase==3) { if(state.waiting_player){request_play(state);if(state.waiting_player)return;}if(state.restore_position&&owns_player(state)&&preview_player(state).ready){state.restore_position=false;PostMessageW(preview_player(state).window,WM_LB_CONTROL,3,LPARAM(state.range.milliseconds(state.range.position)));state.seek_until=GetTickCount64()+300;}if(state.imported&&owns_player(state)&&preview_player(state).failed&&!state.preview_fallback) { begin_preview_fallback(state);return; }if(owns_player(state)&&preview_player(state).ready) { if(trim_loop_due(state.range,preview_player(state).position,preview_player(state).paused!=0,state.ui_dragging,GetTickCount64(),state.seek_until)){state.range.position=state.range.first;state.seek_until=GetTickCount64()+300;PostMessageW(preview_player(state).window,WM_LB_CONTROL,3,LPARAM(state.range.milliseconds(state.range.first)));return;}if(preview_player(state).duration>0&&llabs(preview_player(state).duration-state.range.duration)>100) { auto first=state.range.first,last=state.range.last;bool full=last==state.range.frames;state.range.reset(preview_player(state).duration,state.range.fps);state.range.first=std::min(first,std::max<int64_t>(0,state.range.frames-1));state.range.last=full?state.range.frames:std::clamp(last,state.range.first+1,state.range.frames); }int64_t frame=std::clamp<int64_t>(std::llround(preview_player(state).position*state.range.fps/1000),state.range.first,std::max(state.range.first,state.range.last-1));if(frame!=state.range.position&&!state.ui_dragging&&GetTickCount64()>=state.seek_until&&(!state.timeline||GetCapture()!=state.timeline)) { state.range.position=frame;if(state.timeline) InvalidateRect(state.timeline,nullptr,FALSE); } }return; }
+    auto identity=&state;scope_exit refresh([identity]{if(auto owner=find_session(identity);owner&&!owner->close_requested)update_controls(*owner);});
+    if(state.close_requested)state.encoder_probe.cancel=true;
+    if(state.probe_thread.joinable()){
+        if(state.encoder_ready.load()>=0)state.probe_thread.join();
+        else if(state.close_requested)return;
+    }
+    if(state.close_requested) {
+        if(state.thread.joinable()&&!state.done)return;
+        if(state.thread.joinable())state.thread.join();
+        if(state.draft&&(!state.imported||state.draft_saved)&&!state.draft_saving){
+            state.draft_saving=true;
+            if(state.controls)ShowWindow(state.controls,SW_HIDE);
+            if(state.frame)ShowWindow(state.frame,SW_HIDE);
+            launch_job(state,[&state]{state.draft_failed=!drafts::transfer(state,false);});return;
+        }
+        if(state.draft_failed){log_line(L"Recording draft save failed");::set_status(L"草稿保存失败，原录屏已保留",L"Draft save failed. Original recording retained.");}
+        close_windows(state);remove_session(&state);return;
+    }
+    if(state.phase==1&&!state.done) { check_recording_display(state);if(state.audio_merging){state.phase=10;set_status(state,tr(L"正在合并音轨，画面无需重新编码…",L"Combining audio without re-encoding video…"));position_controls(state);return;}if(GetTickCount64()-state.began>2*60*60*1000){*state.audio_stop=true;state.control.stop=true;}wchar_t label[180];if(!state.stopping) { auto input=state.settings.record_system_audio?(state.settings.record_microphone?tr(L"系统 + 麦克风",L"System + microphone"):tr(L"系统声音",L"System audio")):(state.settings.record_microphone?tr(L"麦克风",L"Microphone"):tr(L"静音",L"No audio"));auto elapsed=recording_elapsed(state,GetTickCount64());if(elapsed<0){set_status(state,tr(L"正在启动录屏…",L"Starting recording…"));return;}StringCchPrintfW(label,180,tr(L"● 录制中 %.1f 秒 · %s",L"● Recording %.1f s · %s"),elapsed/1000.,input);set_status(state,label); }return; }
+    if(state.phase==3) {
+        if(state.waiting_player){request_play(state);if(state.waiting_player)return;}
+        if(!owns_player(state))return;
+        auto& player=preview_player(state);
+        if(state.imported&&player.failed&&!state.preview_fallback){begin_preview_fallback(state);return;}
+        if(!player.ready)return;
+        auto& range=state.range;
+        if(player.duration>0&&llabs(player.duration-range.duration)>100){
+            auto first=range.first,last=range.last,position=range.position;bool full=last==range.frames;
+            range.reset(player.duration,range.fps);
+            range.first=std::min(first,std::max<int64_t>(0,range.frames-1));
+            range.last=full?range.frames:std::clamp(last,range.first+1,range.frames);
+            range.position=std::clamp(position,range.first,range.last-1);
+        }
+        auto now=GetTickCount64();
+        if(state.restore_position){
+            state.restore_position=false;
+            if(state.trim_seek)PostMessageW(player.window,WM_LB_CONTROL,5,TRUE);
+            PostMessageW(player.window,WM_LB_CONTROL,3,LPARAM(range.milliseconds(range.position)));
+            state.seek_until=now+1500;return;
+        }
+        // Keep the requested position until the active decoder reports it.
+        // A bounded timeout also handles a backend without seek notifications.
+        if(state.ui_dragging||now<state.seek_until||(state.timeline&&GetCapture()==state.timeline))return;
+        if(trim_loop_due(range,player.position,player.paused!=0,false,now,state.seek_until)){
+            range.position=range.first;state.seek_until=now+1500;
+            PostMessageW(player.window,WM_LB_CONTROL,3,LPARAM(range.milliseconds(range.first)));return;
+        }
+        auto frame=std::clamp<int64_t>(std::llround(player.position*range.fps/1000),range.first,std::max(range.first,range.last-1));
+        if(frame!=range.position){range.position=frame;if(state.timeline)InvalidateRect(state.timeline,nullptr,FALSE);}
+        return;
+    }
     if(!state.done) return;if(state.thread.joinable()) state.thread.join();
     if(state.phase==12){player_result_stop(state.host);ShowWindow(state.host,SW_HIDE);state.phase=3;set_status(state,SUCCEEDED(state.error)?tr(L"预览已暂停，点击播放继续；编辑与导出仍可用。",L"Preview paused. Press Play to resume; editing and export remain available."):tr(L"预览已暂停，当前帧未能载入；点击播放可重试。",L"Preview paused, but its frame could not load. Press Play to retry."));InvalidateRect(state.frame,nullptr,FALSE);return;}
     if(FAILED(state.error)) { if(state.error!=HRESULT_FROM_WIN32(ERROR_CANCELLED)) error_box(state.controls,state.audio_error.empty()?tr(L"录制或导出失败；源文件保留在独立数据目录",L"Recording/export failed. Source files remain in this app's independent data folder."):state.audio_error.c_str(),state.error);if(state.phase==4||state.phase==5||state.phase==7) { if(state.phase!=4) { state.edits.overlay.clear();end_edit(state); }state.phase=3;EnableWindow(state.save,TRUE);EnableWindow(state.copy,TRUE);set_status(state,state.audio_error.empty()?tr(L"操作未完成；源文件保持不变。",L"Operation failed. Source preserved."):state.audio_error.c_str()); }else { close_windows(state);remove_session(&state); }return; }
     if(state.phase==1||state.phase==10) {
         release_stop_hotkey(state);
+        if(state.low_space)::set_status(L"录屏盘空间不足，已提前停止并保留录屏。",L"Low disk space. Recording stopped early and kept.");
         auto duration=std::max<int64_t>(1,state.progress.load()/1000);double fps=state.settings.record_fps?state.settings.record_fps:24;state.range.reset(duration,fps);
         if(state.settings.record_lossless) {
             state.phase=2;state.preview=state.directory/(L"preview-"+std::to_wstring(state.began)+L".mp4");set_status(state,tr(L"正在生成兼容预览，保留无损源文件…",L"Preparing playback; lossless source is preserved…"));EnableWindow(GetDlgItem(state.controls,1),FALSE);position_controls(state);
@@ -640,12 +875,13 @@ void tick_one(Session& state) {
         }else show_preview(state);
     }else if(state.phase==2||state.phase==9) show_preview(state);
     else if(state.phase==8) {
-        state.source_width=state.metadata.width;state.source_height=state.metadata.height;state.range.reset(state.metadata.duration,state.metadata.fps);MONITORINFO monitor{sizeof monitor};GetMonitorInfoW(MonitorFromWindow(state.frame,MONITOR_DEFAULTTONEAREST),&monitor);int max_width=std::max(64,int(monitor.rcWork.right-monitor.rcWork.left)-px(48)),max_height=std::max(64,int(monitor.rcWork.bottom-monitor.rcWork.top)-px(220));double scale=std::min({1.,double(max_width)/state.source_width,double(max_height)/state.source_height});int width=std::max(8,int(state.source_width*scale)),height=std::max(8,int(state.source_height*scale));int left=(monitor.rcWork.left+monitor.rcWork.right-width)/2,top=monitor.rcWork.top+std::max(px(12),(max_height-height)/2);state.region={left,top,left+width,top+height};SetWindowPos(state.frame,HWND_TOPMOST,left-2,top-2,width+4,height+4,SWP_NOACTIVATE);if(_wcsicmp(state.source.extension().c_str(),L".gif")==0) begin_preview_fallback(state);else show_preview(state);
+        state.source_width=state.metadata.width;state.source_height=state.metadata.height;if(!state.draft)state.range.reset(state.metadata.duration,state.metadata.fps);MONITORINFO monitor{sizeof monitor};GetMonitorInfoW(MonitorFromWindow(state.frame,MONITOR_DEFAULTTONEAREST),&monitor);int max_width=std::max(64,int(monitor.rcWork.right-monitor.rcWork.left)-px(48)),max_height=std::max(64,int(monitor.rcWork.bottom-monitor.rcWork.top)-px(220));double scale=std::min({1.,double(max_width)/state.source_width,double(max_height)/state.source_height});int width=std::max(8,int(state.source_width*scale)),height=std::max(8,int(state.source_height*scale));int left=(monitor.rcWork.left+monitor.rcWork.right-width)/2,top=monitor.rcWork.top+std::max(px(12),(max_height-height)/2);state.region={left,top,left+width,top+height};SetWindowPos(state.frame,HWND_TOPMOST,left-2,top-2,width+4,height+4,SWP_NOACTIVATE);if(_wcsicmp(state.source.extension().c_str(),L".gif")==0) begin_preview_fallback(state);else show_preview(state);
     }
     else if(state.phase==5) show_editor(state);
     else if(state.phase==7) { state.overlay_window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,L"STATIC",L"",WS_POPUP,0,0,1,1,state.frame,nullptr,g_app.instance,nullptr);end_edit(state);EnableWindow(state.save,TRUE);EnableWindow(state.copy,TRUE); }
     else if(state.phase==4) {
         state.phase=3;EnableWindow(state.save,TRUE);EnableWindow(state.copy,TRUE);
+        if(!state.copy_after)mark_exported(state.source,state.destination);
         if(state.copy_after){set_status(state,copy_file(state.destination,state.controls)?tr(L"已复制导出文件；源文件与裁剪选区已保留。",L"Exported file copied. Source and trim range preserved."):tr(L"文件已导出，但剪贴板暂不可用，请重试。",L"File exported, but the clipboard is unavailable. Try again."));}
         else {auto previous=std::wstring(g_app.settings.capture_directory);StringCchCopyW(g_app.settings.capture_directory,LB_PATH,state.destination.parent_path().c_str());bool saved=save_config()!=FALSE;if(!saved)StringCchCopyW(g_app.settings.capture_directory,LB_PATH,previous.c_str());set_status(state,((saved?tr(L"已保存到 ",L"Saved to "):tr(L"文件已保存，但默认目录未能记住：",L"File saved, but the default directory could not be remembered: "))+state.destination.wstring()).c_str());}
     }
@@ -653,7 +889,15 @@ void tick_one(Session& state) {
 void tick(){
     static bool ticking=false;if(ticking)return;ticking=true;scope_exit leave([]{ticking=false;});std::vector<Session*> pending;if(session)pending.push_back(session.get());for(auto& result:results)pending.push_back(result.get());for(auto candidate:pending)if(auto owner=find_session(candidate))tick_one(*owner);if(!session&&results.empty())KillTimer(g_app.window,18);
 }
-UiStudioApi const* studio_api(){static UiStudioApi api{LB_STUDIO_UI_ABI,sizeof(UiStudioApi),studio_state,studio_open,studio_export,studio_cancel};return &api;}
+void open_file(HWND owner){open_media(owner,nullptr);}
+int resume_draft(wchar_t const* path)try{
+    if(!path||session||in_use(path))return 0;
+    auto source=std::filesystem::path(path);
+    if(source.parent_path()!=std::filesystem::path(g_app.data)/L"recordings"||!source.filename().wstring().starts_with(L"recording-")||
+        (source.extension()!=L".mp4"&&source.extension()!=L".mkv"))return 0;
+    open_media(g_app.window,path);return session&&session->draft;
+}catch(...){return 0;}
+UiStudioApi const* studio_api(){static UiStudioApi api{LB_STUDIO_UI_ABI,sizeof(UiStudioApi),studio_state,studio_open,studio_export,studio_cancel,in_use,resume_draft};return &api;}
 bool shutdown() {
     ++shutdown_generation;
     bool studio_ready=studio_shutdown();auto cancel=[](Session& state){state.close_requested=true;*state.audio_stop=true;state.control.cancel=true;};if(session)cancel(*session);for(auto& result:results)cancel(*result);tick();return !session&&results.empty()&&studio_ready;
@@ -697,6 +941,11 @@ bool parity_tests(){
     for(int size:{2,7,8})if(!valid_recording_size({0,0,size,size}))return false;if(valid_recording_size({0,0,1,10})||valid_recording_size({0,0,10,1})||valid_recording_size({0,0,16384,16384}))return false;
     auto monitor_query=+[](HMONITOR monitor,LPMONITORINFO info)->BOOL{if(monitor!=HMONITOR(1))return FALSE;info->rcMonitor={-1920,0,0,1080};return TRUE;};
     if(!monitor_unchanged(HMONITOR(1),{-1920,0,0,1080},monitor_query)||monitor_unchanged(HMONITOR(2),{-1920,0,0,1080},monitor_query)||monitor_unchanged(HMONITOR(1),{-1920,0,0,1200},monitor_query))return false;
+    if(remaining_seconds(190*MiB,0,MiB,false)!=0||remaining_seconds(300*MiB,60*MiB,2*MiB,true)!=4||
+       input_offset("Duration: N/A, start: 1797409635.866667,",1797409635800000LL,1797409636000000LL)!=66667||
+       input_offset("start: 0.000000",1,2)!=-1)return false;
+    Session clock;clock.phase=1;if(recording_elapsed(clock,200)!=-1)return false;
+    clock.started_at=1000;if(recording_elapsed(clock,1130)!=130||recording_elapsed(clock,1840)!=840)return false;
     Session changed;changed.phase=1;changed.monitor=HMONITOR(1);changed.monitor_bounds={-1920,0,0,1080};check_recording_display(changed);if(!changed.display_changed||!changed.stopping||!changed.control.stop||!*changed.audio_stop||changed.close_requested)return false;
     if(!controls_overlap({0,0,1920,1080},{10,1020,500,1080},false)||controls_overlap({0,0,1920,1080},{10,1020,500,1080},true)||controls_overlap({0,0,1920,1000},{10,1020,500,1080},false))return false;
     Timeline range;range.reset(10000,24);range.first=24;range.last=48;
@@ -717,12 +966,35 @@ bool multi_result_tests(){
     for(int n=0;n<2;++n){session=std::make_unique<Session>();session->began=ULONGLONG(700+n);session->phase=3;session->range.reset(1000,24);session->source=n?L"second.mp4":L"first.mp4";auto pointer=session.get();retain_result(*pointer);if(session||find_session(pointer)!=pointer||find_session_id(ULONGLONG(700+n))!=pointer)return false;}
     session=std::make_unique<Session>();session->phase=0;session->began=702;session->source=L"third.mp4";auto first=results[0].get(),second=results[1].get();UiRecordingCommand choose{20,1,0,0,0,0};ui_command(first,&choose);if(first->choice_format!=1||second->choice_format||session->choice_format)return false;
     static unsigned player_requests{};player_requests=0;auto original_request=result_player_request;scope_exit restore_request([&]{result_player_request=original_request;});result_player_request=+[](wchar_t const*,HWND,HWND)->BOOL{++player_requests;return FALSE;};Session missing;missing.phase=3;missing.waiting_player=true;missing.preview=L"missing-result-preview.mp4";request_play(missing);if(player_requests||missing.waiting_player||first->phase!=3||second->phase!=3||missing.message.empty())return false;
+    // Exercise the same initial z-order as the capture frame. Keep the fixture
+    // off screen and fully transparent throughout the transition.
+    first->frame=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_LAYERED,L"STATIC",L"pin test",WS_POPUP,-30000,-30000,150,90,nullptr,nullptr,g_app.instance,nullptr);
+    if(!first->frame)return false;
+    if(!SetLayeredWindowAttributes(first->frame,0,0,LWA_ALPHA))return false;
+    ShowWindow(first->frame,SW_SHOWNOACTIVATE);set_pin(*first,false);
+    if(first->pinned)return false;
+    UiRecordingCommand jump{13,2,0,0,24,17};ui_command(first,&jump);
+    if(first->trim_seek||first->range.position!=17||!first->seek_queued||!first->seek_until){log_line(L"recording seek failed");return false;}
+    recording_command(*first,36);bool pinned=first->pinned&&(GetWindowLongPtrW(first->frame,GWL_EXSTYLE)&WS_EX_TOPMOST);
+    recording_command(*first,36);bool unpinned=!first->pinned&&!(GetWindowLongPtrW(first->frame,GWL_EXSTYLE)&WS_EX_TOPMOST);
+    DestroyWindow(std::exchange(first->frame,nullptr));
+    if(!pinned||!unpinned||first->range.position!=17||second->pinned){log_line(L"recording pin check pinned=%d unpinned=%d state=%d pos=%lld",pinned,unpinned,first->pinned,first->range.position);return false;}
     first->phase=second->phase=4;if(export_jobs()!=2)return false;first->phase=3;if(export_jobs()!=1)return false;remove_session(first);if(find_session(first)||find_session(second)!=second||results.size()!=1||!session)return false;
     second->close_requested=true;tick();if(!results.empty()||!session||session->phase!=0)return false;return true;
 }
 bool export_test(std::wstring const& directory) {
     std::filesystem::path root(directory);if(!ensure_directory(root.c_str())) { log_line(L"recording regression failed at line %d",__LINE__);return false; }auto source=root/L"source.mp4";media::Control control;
     auto result=media::run({L"-f",L"lavfi",L"-i",L"testsrc2=size=800x450:rate=24",L"-t",L"1",L"-an",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-pix_fmt",L"yuv420p",L"-f",L"mp4",source.wstring()},root/L"source.log",control);if(FAILED(result.error)||result.progress.frames<20) { log_line(L"recording regression failed at line %d",__LINE__);return false; }
+    // The preflight must only touch synthetic media, including immediate cancel.
+    for(bool cancel:{false,true}){
+        Session probe;probe.region={0,0,320,180};probe.began=GetTickCount64();probe.directory=root;
+        probe.settings.record_lossless=0;probe.settings.record_fps=24;prepare_encoder(probe);
+        if(cancel)probe.encoder_probe.cancel=true;
+        if(probe.probe_thread.joinable()){
+            probe.probe_thread.join();
+            if(probe.encoder_ready.load()<0||probe.started_at.load()!=0||std::filesystem::exists(root/(L"encoder-probe-"+std::to_wstring(probe.began)+L".mp4")))return false;
+        }
+    }
     MediaInfo metadata;if(FAILED(probe_media(source,root/L"source-probe.log",control,metadata))||metadata.width!=800||metadata.height!=450||metadata.duration!=1000||metadata.fps!=24||metadata.audio) { log_line(L"recording regression failed at line %d",__LINE__);return false; }
     for(bool lossless:{false,true}){
         auto original=root/(lossless?L"recording-torn.mkv":L"recording-torn.mp4");
@@ -772,8 +1044,31 @@ bool export_test(std::wstring const& directory) {
     // A tiny local PCM fixture avoids depending on an optional FFmpeg sine filter.
     std::vector<BYTE> wave(16044);memcpy(wave.data(),"RIFF",4);memcpy(wave.data()+8,"WAVEfmt ",8);memcpy(wave.data()+36,"data",4);auto put=[&](size_t offset,uint32_t value,int bytes){for(int n=0;n<bytes;++n) wave[offset+size_t(n)]=BYTE(value>>(n*8));};put(4,16036,4);put(16,16,4);put(20,1,2);put(22,1,2);put(24,8000,4);put(28,16000,4);put(32,2,2);put(34,16,2);put(40,16000,4);for(int n=0;n<8000;++n) put(44+size_t(n)*2,uint16_t(int16_t(std::sin(n*6.283185307179586*440./8000.)*8000)),2);
     { unique_handle file(CreateFileW((root/L"tone.wav").c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));DWORD written=0;if(!file||!WriteFile(file.get(),wave.data(),DWORD(wave.size()),&written,nullptr)||written!=wave.size()) { log_line(L"recording regression failed at line %d",__LINE__);return false; } }
+    // Exercise the same sample-accurate offset filter used for system and microphone tracks.
+    auto sync_file=root/L"aligned-audio.mp4";
+    if(FAILED(audio::mux(source,{root/L"tone.wav",root/L"tone.wav"},sync_file,900000,false,control,100000)))return false;
+    MediaInfo sync_info;
+    if(FAILED(probe_media(sync_file,root/L"sync-probe.log",control,sync_info))||!sync_info.audio||sync_info.duration<850||sync_info.duration>1050)return false;
     auto audio_source=root/L"with-audio.mp4";result=media::run({L"-i",source.wstring(),L"-i",(root/L"tone.wav").wstring(),L"-map",L"0:v:0",L"-map",L"1:a:0",L"-c:v",L"copy",L"-c:a",L"aac",L"-shortest",L"-f",L"mp4",audio_source.wstring()},root/L"audio-source.log",control);if(FAILED(result.error)) { log_line(L"recording regression failed at line %d",__LINE__);return false; }
     for(int format:{0,2}) { auto file=root/(format==2?L"audio-export.mkv":L"audio-export.mp4");if(FAILED(encode(audio_source,file,range,format,0,0,1,control,{}, {},true,true))) { log_line(L"recording regression failed at line %d",__LINE__);return false; }MediaInfo audio_info;if(FAILED(probe_media(file,root/(format==2?L"audio-mkv-probe.log":L"audio-mp4-probe.log"),control,audio_info))||!audio_info.audio||audio_info.width!=800||audio_info.height!=450) { log_line(L"recording regression failed at line %d",__LINE__);return false; } }
+    {
+        Session saved;saved.source=source;saved.source_width=800;saved.source_height=450;saved.range.reset(1000,24);
+        saved.range.first=4;saved.range.last=19;saved.range.position=10;saved.edits.crop={10,12,600,300};
+        capture::Annotation a;a.tool=capture::Tool::text;a.style.bold=true;a.text=L"继续编辑";a.points={{30,50}};saved.annotations={a};
+        // Exercise the same asynchronous close path as an actual preview.
+        if(session||!results.empty())return false;
+        session=std::make_unique<Session>();auto& preview=*session;preview.draft=true;preview.close_requested=true;preview.phase=3;
+        preview.source=source;preview.source_width=800;preview.source_height=450;preview.range=saved.range;preview.edits=saved.edits;preview.annotations=saved.annotations;
+        tick_one(preview);if(!session||!session->thread.joinable())return false;
+        session->thread.join();tick_one(*session);if(session)return false;
+        KillTimer(g_app.window,18);
+        Session copy;copy.source=source;copy.source_width=800;copy.source_height=450;copy.range.reset(1000,24);
+        if(!drafts::transfer(copy,true)||copy.range.first!=4||copy.range.last!=19||copy.range.position!=10||
+           copy.annotations!=saved.annotations||!EqualRect(&copy.edits.crop,&saved.edits.crop))return false;
+        copy.source_width=500;if(drafts::transfer(copy,true))return false;
+        auto file=source;file+=L".lbdraft";std::filesystem::resize_file(file,12);copy.source_width=800;
+        if(drafts::transfer(copy,true))return false;DeleteFileW(file.c_str());
+    }
     auto wait_studio=[&](int timeout){auto began=GetTickCount64();UiStudioState state{};do{studio_state(&state);if(state.phase!=1&&state.phase!=3)return state;Sleep(5);}while(GetTickCount64()-began<ULONGLONG(timeout));return state;};
     scope_exit stop_studio([]{studio_cancel();while(!studio_shutdown())Sleep(5);});
     if(!studio_open(source.c_str())){ log_line(L"recording regression failed at line %d",__LINE__);return false; }auto opened=wait_studio(16000);if(opened.phase!=2||opened.width!=800||opened.height!=450||opened.duration_ms!=1000){ log_line(L"recording regression failed at line %d",__LINE__);return false; }

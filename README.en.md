@@ -4,7 +4,7 @@
 <p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>Download latest release</strong></a> · <a href="#feature-preview">Feature preview</a> · <a href="https://light-block-desktop.vercel.app/en/">Website</a> · <a href="README.md">简体中文</a> · <a href="CHANGES.md">Changelog</a></p>
 
 
-**v2.2.0 stable.** Combine images, GIFs and videos in a rotation or choose different wallpapers for day and night. Right-click to rename or compress a wallpaper. New copies are selected automatically.
+**v2.3.0 stable.** Resume editing from recording drafts, redact selected text locally and rotate wallpaper collections. Preview organizer rules before applying them and start a focus timer from a note.
 
 ## Download and install
 

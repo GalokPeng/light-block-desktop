@@ -17,9 +17,12 @@ inline bool plain(QString const& file){
 inline bool safe(QString const& root){
     return plain(root)&&plain(path(root,"notes"))&&plain(path(root,"backups"));
 }
+inline bool personal(QString const& key){
+    return key=="albums.json"||key=="appearance.json"||key=="rename-presets.json";
+}
 inline bool allowed(QString const& key){
     static QRegularExpression note(R"(\Anotes/note-[a-z0-9A-Z_-]{1,128}\.txt(?:\.ini)?\z)");
-    return key=="preferences.json"||key=="settings.ini"||key=="organizer.json"||key=="library.json"||note.match(key).hasMatch();
+    return personal(key)||key=="capture-styles.txt"||key=="preferences.json"||key=="settings.ini"||key=="organizer.json"||key=="library.json"||note.match(key).hasMatch();
 }
 inline bool valid(QString const& key,QByteArray const& data){
     if(!allowed(key))return false;
@@ -29,7 +32,22 @@ inline bool valid(QString const& key,QByteArray const& data){
         return text.contains("[appearance]")&&text.contains("[organizer]")&&!text.contains(QChar(0));
     }
     if(key.startsWith("notes/"))return data.size()<=4*1024*1024;
+    if(key=="capture-styles.txt")return data.size()<=8192&&data.startsWith("1\n")&&!data.contains('\0');
     auto object=QJsonDocument::fromJson(data).object();
+    if(personal(key)){
+        if(data.size()>8*1024*1024||!QJsonDocument::fromJson(data).isObject())return false;
+        for(auto it=object.constBegin();it!=object.constEnd();++it){
+            if(it.key().size()>41||it.key().isEmpty())return false;
+            auto v=it.value();if(key=="albums.json"){
+                if(!v.isString())return false;
+                static QRegularExpression id(R"(^@[0-9a-f]{16}$)");
+                for(auto item:v.toString().split('\n',Qt::SkipEmptyParts))if(!id.match(item).hasMatch())return false;
+            }else if(key=="appearance.json"){
+                auto preset=v.toObject();if(preset["format"].toInt()!=1||!preset["dark"].isBool()||preset["values"].toArray().size()!=21)return false;
+            }else if(!v.isString()||v.toString().size()>256)return false;
+        }
+        return true;
+    }
     if(key=="preferences.json")return data.size()<=1024*1024&&QJsonDocument::fromJson(data).isObject();
     if(key=="library.json")return data.size()<=4096&&object["hidden_builtins"].isDouble();
     auto groups=object["groups"].toArray();auto entries=object["entries"].toArray();
@@ -69,7 +87,7 @@ inline QByteArray read(QString const& file,int limit){
 }
 inline bool collect(QString const& root,Files& out){
     if(!safe(root))return false;
-    QStringList names{"settings.ini","preferences.json","organizer.json","library.json"};
+    QStringList names{"settings.ini","preferences.json","organizer.json","library.json","albums.json","appearance.json","rename-presets.json","capture-styles.txt"};
     for(auto const& name:QDir(path(root,"notes")).entryList({"note-*.txt","note-*.txt.ini"},QDir::Files|QDir::Hidden))
         names<<"notes/"+name;
     if(names.size()>MaxFiles)return false;
@@ -110,11 +128,37 @@ inline bool decode(QByteArray const& bytes,Files& out){
 inline bool snapshot(QString const& root,QString const& file){
     Files files;return collect(root,files)&&save(file,encode(files));
 }
+inline std::atomic_int backupState{};
+inline std::atomic<qint64> lastBackup{};
+inline QString statusText(){
+    auto stamp=lastBackup.load();
+    auto last=stamp?ui::tr("最近备份 · ","Last backup · ")+QDateTime::fromMSecsSinceEpoch(stamp).toString("yyyy-MM-dd HH:mm"):QString{};
+    switch(backupState.load()){
+    case 1:return last;
+    case -1:return ui::tr("自动备份失败 · 目录不可写或不安全。","Backup failed · Cannot access the folder.")+" "+last;
+    case -2:return ui::tr("自动备份失败 · 配置损坏、不可读或超过上限。","Backup failed · Invalid, inaccessible or oversized profile.")+" "+last;
+    case -3:return ui::tr("自动备份失败 · 请检查剩余空间和写入权限。","Backup failed · Check disk space and permissions.")+" "+last;
+    default:return ui::tr("正在检查自动备份…","Checking daily backup…");
+    }
+}
 inline void daily(QString const& root){
     QDir dir(path(root,"backups"));
-    if(!safe(root)||!dir.mkpath("."))return;
+    if(!safe(root)||!dir.mkpath(".")){backupState=-1;return;}
     auto file=dir.filePath("daily-"+QDate::currentDate().toString("yyyyMMdd")+".lbbackup");
-    if(QFileInfo::exists(file)||!snapshot(root,file))return;
+    auto prior=dir.entryInfoList({"daily-????????.lbbackup"},QDir::Files|QDir::NoSymLinks,QDir::Time);
+    for(auto const& info:prior){
+        Files validFiles;
+        if(decode(read(info.filePath(),MaxEncoded),validFiles)){
+            lastBackup=info.lastModified().toMSecsSinceEpoch();break;
+        }
+    }
+    if(QFileInfo::exists(file)){
+        Files today;if(!decode(read(file,MaxEncoded),today)){backupState=-2;return;}
+    }else{
+        Files files;if(!collect(root,files)){backupState=-2;return;}
+        if(!save(file,encode(files))){backupState=-3;return;}
+    }
+    lastBackup=QFileInfo(file).lastModified().toMSecsSinceEpoch();backupState=1;
     auto names=dir.entryList({"daily-????????.lbbackup"},QDir::Files|QDir::NoSymLinks,QDir::Name|QDir::Reversed);
     static QRegularExpression pattern(R"(\Adaily-\d{8}\.lbbackup\z)");
     for(auto const& name:names.mid(3))if(pattern.match(name).hasMatch())QFile::remove(dir.filePath(name));
@@ -179,7 +223,16 @@ inline void import_profile(QWidget* owner){
         QMessageBox::warning(owner,ui::tr("无法恢复","Cannot restore"),ui::tr("备份损坏、超出限制或版本不兼容。","Damaged, oversized or incompatible backup."));return;
     }
     auto title=ui::tr("导入备份","Import backup");
-    if(QMessageBox::question(owner,title,ui::tr("请仅导入可信备份。下次启动时先备份当前数据，再替换设置、分组和同名便签。其他便签保留。继续吗？","Use trusted backups only. On restart, save current data, then replace settings, groups and matching notes. Other notes stay. Continue?"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes||!guard)return;
+    int created=0,changed=0,unchanged=0,notes=0;
+    for(auto it=files.cbegin();it!=files.cend();++it){
+        auto target=path(root,it.key());
+        if(it.key().endsWith(".txt"))++notes;
+        if(!QFileInfo::exists(target))++created;
+        else if(read(target,MaxBytes)!=it.value())++changed;
+        else ++unchanged;
+    }
+    auto summary=ui::tr("恢复预览 · %1 条便签\n文件新增 %2 · 替换 %3 · 不变 %4\n不含壁纸原件和剪贴板历史。\n\n","Restore preview · %1 notes\nFiles added %2 · replaced %3 · unchanged %4\nOriginal media and clipboard history are excluded.\n\n").arg(notes).arg(created).arg(changed).arg(unchanged);
+    if(QMessageBox::question(owner,title,summary+ui::tr("请仅导入可信备份。下次启动时先备份当前数据，再替换设置、分组和同名便签。其他便签保留。继续吗？","Use trusted backups only. On restart, save current data, then replace settings, groups and matching notes. Other notes stay. Continue?"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes||!guard)return;
     if(!safe(root)||QFileInfo::exists(path(root,"restore-journal.lbbackup"))||!save(path(root,"pending-restore.lbbackup"),bytes)){
         QMessageBox::warning(owner,title,ui::tr("无法写入数据目录。","Could not write the data folder."));return;
     }

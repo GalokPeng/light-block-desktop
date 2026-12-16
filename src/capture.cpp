@@ -1,4 +1,9 @@
+#include <sstream>
+#include <fstream>
+#include <iomanip>
+#include "plus_api.h"
 #include "annotation.hpp"
+#include <shlwapi.h>
 #include "clipboard.hpp"
 #include "recording.hpp"
 #include "scroll_capture.hpp"
@@ -19,11 +24,39 @@ auto image_save_dialog=&GetSaveFileNameW;
 auto image_overwrite_dialog=&MessageBoxW;
 auto image_save_config=&save_config;
 auto open_image_clipboard=&OpenClipboard;
+using Styles=std::array<Style,7>;
+void load_styles(Styles& styles){
+    if(!*g_app.data)return;
+    std::ifstream input(std::filesystem::path(g_app.data)/L"capture-styles.txt",std::ios::binary|std::ios::ate);
+    if(!input||input.tellg()>8192||input.tellg()<=0)return;
+    std::string bytes(size_t(input.tellg()),'\0');input.seekg(0);if(!input.read(bytes.data(),std::streamsize(bytes.size())))return;
+    std::wstring text(bytes.size(),0);auto n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),int(bytes.size()),text.data(),int(text.size()));
+    if(!n)return;text.resize(n);std::wistringstream in(text);int version{};if(!(in>>version)||version!=1)return;
+    auto temp=styles;
+    for(auto& st:temp){
+        if(!(in>>st.color>>st.width>>st.radius>>st.font_size>>st.block_size>>st.filled>>st.dashed>>
+            st.bold>>st.italic>>st.underline>>std::quoted(st.font)))return;
+        if(st.font.empty()||st.font.size()>63||st.width<1||st.width>160||st.radius<0||st.radius>80||
+           st.font_size<8||st.font_size>160||st.block_size<6||st.block_size>64||st.color>0xffffff)return;
+    }
+    styles=std::move(temp);
+}
+bool save_styles(Styles styles,unsigned mask){
+    if(!*g_app.data||!mask)return false;
+    auto merged=styles;load_styles(merged);
+    std::wostringstream out;out<<L"1\n";
+    for(size_t i=0;i<styles.size();++i){
+        auto& st=(mask&(1u<<i))?styles[i]:merged[i];
+        out<<st.color<<L' '<<st.width<<L' '<<st.radius<<L' '<<st.font_size<<L' '<<st.block_size<<L' '<<st.filled
+           <<L' '<<st.dashed<<L' '<<st.bold<<L' '<<st.italic<<L' '<<st.underline<<L' '<<std::quoted(st.font)<<L'\n';
+    }
+    return write_utf8_atomic((std::filesystem::path(g_app.data)/L"capture-styles.txt").c_str(),out.str().c_str())!=FALSE;
+}
 struct Surface {
     PinGlow glow;
     uint64_t identity{++next_surface_identity};
     HWND window{},toolbar{},edit{},tooltips{};
-    unique_gdi<HFONT> edit_font;unique_gdi<HBRUSH> edit_brush;
+    unique_gdi<HFONT> edit_font;
     std::unique_ptr<Document> document;
     Tool tool{Tool::select};Style style;
     int active{-1},edit_index{-1};POINT previous{},move_anchor{};bool move_started{};
@@ -35,8 +68,9 @@ struct Surface {
     int resize_drag{};POINT resize_anchor{};RECT resize_before{};
     std::function<void(std::vector<Annotation>)> complete;
     std::function<void(Document::History)> retain_history;
-    std::array<Style,7> group_styles;
-    Surface(){for(auto& value:group_styles){value.color=RGB(255,104,104);value.width=4;value.font=L"Microsoft YaHei UI";}group_styles[3].font_size=20;group_styles[4].font_size=22;group_styles[5].width=24;group_styles[6].width=32;style=group_styles[0];}
+    Styles group_styles;unsigned changed_styles{};
+    POINT correction{},guide{-1,-1};std::vector<RECT> targets;
+    Surface(){for(auto& value:group_styles){value.color=RGB(255,104,104);value.width=4;value.font=L"Microsoft YaHei UI";}group_styles[3].font_size=20;group_styles[4].font_size=22;group_styles[5].width=24;group_styles[6].width=32;load_styles(group_styles);style=group_styles[0];}
 };
 struct Capture : Surface {
     unique_gdi<HBITMAP> snapshot,buffer;
@@ -81,6 +115,7 @@ int px(int value) { return MulDiv(value,int(g_app.dpi),96); }
 RECT normalized(POINT a,POINT b) { return {std::min(a.x,b.x),std::min(a.y,b.y),std::max(a.x,b.x),std::max(a.y,b.y)}; }
 bool valid(RECT const& rect) { return rect.right-rect.left>2&&rect.bottom-rect.top>2; }
 void close_toolbar(Surface &surface) {
+    if(surface.changed_styles&&save_styles(surface.group_styles,surface.changed_styles))surface.changed_styles=0;
     surface.brush_visible=false;InvalidateRect(surface.window,nullptr,FALSE);
     commit_text(surface);if(surface.toolbar) { auto window=std::exchange(surface.toolbar,nullptr);if(surface.qt_toolbar) { if(auto ui=frontend::capture_ui())ui->destroy(uintptr_t(window)); }else DestroyWindow(window); }surface.qt_toolbar=false;surface.editing=false;
 }
@@ -149,8 +184,19 @@ LRESULT CALLBACK text_proc(HWND window,UINT message,WPARAM wp,LPARAM lp,UINT_PTR
     if(message==WM_KEYDOWN&&(wp==VK_ESCAPE||(wp==VK_RETURN&&GetKeyState(VK_CONTROL)<0))) { commit_text(surface);SetFocus(surface.window);return 0; }
     if(message==WM_KILLFOCUS) PostMessageW(surface.window,WM_APP+71,0,0);
     if(message==WM_NCDESTROY) RemoveWindowSubclass(window,text_proc,id);
+    // EDIT handles IME, selection, clipboard and accessibility. The document is
+    // the only renderer of glyphs, both while typing and after committing.
+    if(message==WM_ERASEBKGND)return 1;
+    if(message==WM_PRINTCLIENT)return 0;
+    if(message==WM_PAINT){PAINTSTRUCT ps{};BeginPaint(window,&ps);EndPaint(window,&ps);return 0;}
     auto result=DefSubclassProc(window,message,wp,lp);
-    if(message==WM_SETTEXT||message==WM_CHAR||message==WM_PASTE||message==WM_CUT||message==WM_CLEAR||message==WM_UNDO)layout_text(surface);
+    if(!IsWindow(window)||surface.edit!=window)return result;
+    if(message==WM_SETTEXT||message==WM_CHAR||message==WM_PASTE||message==WM_CUT||message==WM_CLEAR||message==WM_UNDO||message==WM_IME_ENDCOMPOSITION)layout_text(surface);
+    if(message==WM_KEYDOWN||message==EM_SETSEL||message==WM_LBUTTONDOWN||message==WM_LBUTTONUP||
+       message==WM_LBUTTONDBLCLK||(message==WM_MOUSEMOVE&&(wp&MK_LBUTTON))||message==WM_SETFOCUS){
+        RECT region{};GetWindowRect(window,&region);MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&region),2);
+        InvalidateRect(surface.window,&region,FALSE);
+    }
     return result;
 }
 RECT source_view(Surface const& surface){
@@ -178,16 +224,40 @@ void brush_cursor(Surface& surface,POINT point,bool visible){if(surface.brush_vi
 void paint_brush_cursor(Surface const& surface,HDC dc){if(!surface.brush_visible||surface.tool!=Tool::eraser||!surface.document)return;struct Runtime{ULONG_PTR token{};Runtime(){Gdiplus::GdiplusStartupInput input;Gdiplus::GdiplusStartup(&token,&input,nullptr);}~Runtime(){if(token)Gdiplus::GdiplusShutdown(token);}};static Runtime runtime;if(!runtime.token)return;auto area=image_viewport(surface),source=display_view(surface);auto point=to_document(surface,surface.brush_point);Gdiplus::Graphics graphics(dc);graphics.SetClip(Gdiplus::Rect(area.left,area.top,area.right-area.left,area.bottom-area.top));graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);float sx=float(area.right-area.left)/std::max(1L,source.right-source.left),sy=float(area.bottom-area.top)/std::max(1L,source.bottom-source.top);float width=surface.style.width*sx,height=surface.style.width*sy,cx=area.left+(point.x-source.left+.5f)*sx,cy=area.top+(point.y-source.top+.5f)*sy;Gdiplus::Pen dark(Gdiplus::Color(230,16,20,28),3.f),light(Gdiplus::Color(245,235,245,255),1.f);graphics.DrawEllipse(&dark,cx-width/2,cy-height/2,width,height);graphics.DrawEllipse(&light,cx-width/2,cy-height/2,width,height);graphics.DrawLine(&light,cx-2,cy,cx+2,cy);graphics.DrawLine(&light,cx,cy-2,cx,cy+2);}
 void layout_text(Surface& surface) {
     if(!surface.edit||!surface.document||surface.edit_index<0||size_t(surface.edit_index)>=surface.document->items.size())return;
-    auto const& item=surface.document->items[size_t(surface.edit_index)];if(item.points.empty())return;
-    RECT area=image_viewport(surface);double scale=image_scale_y(surface);auto anchor=from_document(surface,item.points.front());int x=std::clamp(anchor.x,area.left,std::max(area.left,area.right-1)),y=std::clamp(anchor.y,area.top,std::max(area.top,area.bottom-1));
-    int available=std::max(1,int(area.right)-x),vertical=std::max(1,int(area.bottom)-y);
-    int length=GetWindowTextLengthW(surface.edit);std::wstring text(size_t(length)+1,L'\0');GetWindowTextW(surface.edit,text.data(),length+1);text.resize(size_t(length));
-    if(text.empty()||text.back()==L'\n')text+=L' ';HDC dc=GetDC(surface.edit);if(!dc)return;auto old=SelectObject(dc,surface.edit_font.get());TEXTMETRICW metrics{};GetTextMetricsW(dc,&metrics);
-    int natural=0;size_t begin=0;while(begin<text.size()){auto end=text.find(L'\n',begin);if(end==std::wstring::npos)end=text.size();SIZE extent{};GetTextExtentPoint32W(dc,text.data()+begin,int(end-begin),&extent);natural=std::max(natural,int(extent.cx));begin=end+1;}
-    int width=std::min(available,std::max(int(108*scale),natural+12));RECT measured{0,0,std::max(1,width-12),0};DrawTextW(dc,text.c_str(),int(text.size()),&measured,DT_CALCRECT|DT_EDITCONTROL|DT_NOPREFIX);
-    int height=std::min(vertical,std::max(int(24*scale),std::max(int(metrics.tmHeight),int(measured.bottom))+10));SelectObject(dc,old);ReleaseDC(surface.edit,dc);
-    RECT before{};GetWindowRect(surface.edit,&before);MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&before),2);
-    if(before.left!=x||before.top!=y||before.right-before.left!=width||before.bottom-before.top!=height)SetWindowPos(surface.edit,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+    auto& item=surface.document->items[size_t(surface.edit_index)];if(item.points.empty())return;
+    auto edit=surface.edit;
+    int length=GetWindowTextLengthW(edit);std::wstring text(size_t(length)+1,L'\0');
+    int copied=GetWindowTextW(edit,text.data(),length+1);text.resize(size_t(copied));
+    bool changed=text!=item.text||!(item.style==surface.style);
+    if(changed){item.text=std::move(text);item.style=surface.style;surface.document->changed();}
+    auto area=image_viewport(surface);auto anchor=from_document(surface,item.points.front());
+    int x=std::clamp(anchor.x,area.left,std::max(area.left,area.right-1));
+    int y=std::clamp(anchor.y,area.top,std::max(area.top,area.bottom-1));
+    auto bounds=item.bounds();auto bottom=from_document(surface,{bounds.right,bounds.bottom});
+    int em=std::max(1,int(std::lround(item.style.font_size*image_scale_y(surface))));
+    auto dpi=GetDpiForWindow(edit);
+    int minimum=std::max(em,MulDiv(64,dpi?int(dpi):96,96));
+    int width=std::clamp(std::max(minimum,int(bottom.x)-x+6),1,std::max(1,int(area.right)-x));
+    int height=std::clamp(std::max(em*3/2,int(bottom.y)-y+4),1,std::max(1,int(area.bottom)-y));
+    RECT before{};GetWindowRect(edit,&before);MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&before),2);
+    bool moved=before.left!=x||before.top!=y||before.right-before.left!=width||before.bottom-before.top!=height;
+    if(moved||changed){
+        RECT format{em/6,0,std::max(em/6+1,width),height};
+        if(moved)SetWindowPos(edit,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW);
+        SendMessageW(edit,EM_SETRECTNP,0,LPARAM(&format));
+        RECT after{x,y,x+width,y+height},dirty{};UnionRect(&dirty,&before,&after);
+        int margin=MulDiv(5,dpi?int(dpi):96,96);
+        InflateRect(&dirty,margin,margin);InvalidateRect(surface.window,&dirty,FALSE);
+    }
+}
+// A change of editor state may leave the pointer stationary. Only update
+// the cursor when it really belongs to this canvas or its input control.
+void refresh_annotation_cursor(Surface const& surface){
+    if(!IsWindowVisible(surface.window)||GetCapture())return;
+    POINT screen{};if(!GetCursorPos(&screen))return;
+    HWND target=WindowFromPoint(screen);
+    if(target==surface.window||(surface.edit&&target==surface.edit))
+        SendMessageW(target,WM_SETCURSOR,WPARAM(target),MAKELPARAM(HTCLIENT,WM_MOUSEMOVE));
 }
 void start_text(Surface &surface,POINT point,int index=-1) {
     if(!surface.document) return;commit_text(surface);surface.document->checkpoint();surface.edit_index=index;
@@ -197,12 +267,16 @@ void start_text(Surface &surface,POINT point,int index=-1) {
     surface.active=surface.edit_index;surface.style=item.style;point=from_document(surface,item.points.front());int x=point.x,y=point.y;double scale=image_scale_y(surface);
     surface.edit_font.reset(CreateFontW(-int(item.style.font_size*scale),0,0,0,item.style.bold?FW_BOLD:FW_NORMAL,
         item.style.italic,item.style.underline,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,item.style.font.c_str()));
-    surface.edit_brush.reset(CreateSolidBrush(RGB(27,33,42)));
-    surface.edit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",item.text.c_str(),WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN,
+    surface.edit=CreateWindowExW(WS_EX_TRANSPARENT,L"EDIT",item.text.c_str(),WS_CHILD|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN,
         x,y,108,24,surface.window,reinterpret_cast<HMENU>(8),g_app.instance,nullptr);
-    SendMessageW(surface.edit,WM_SETFONT,WPARAM(surface.edit_font.get()),TRUE);SendMessageW(surface.edit,EM_SETLIMITTEXT,8192,0);
-    SetWindowSubclass(surface.edit,text_proc,1,DWORD_PTR(&surface));if(IsWindowVisible(surface.window)){SetForegroundWindow(surface.window);SetFocus(surface.edit);}
+    if(!surface.edit){
+        if(index<0)surface.document->items.pop_back();
+        surface.document->finish_edit();surface.edit_index=-1;surface.active=-1;surface.edit_font.reset();return;
+    }
+    SendMessageW(surface.edit,WM_SETFONT,WPARAM(surface.edit_font.get()),FALSE);SendMessageW(surface.edit,EM_SETLIMITTEXT,8192,0);
+    SetWindowSubclass(surface.edit,text_proc,1,DWORD_PTR(&surface));ShowWindow(surface.edit,SW_SHOWNOACTIVATE);if(IsWindowVisible(surface.window)){SetForegroundWindow(surface.window);SetFocus(surface.edit);}
     int end=GetWindowTextLengthW(surface.edit);SendMessageW(surface.edit,EM_SETSEL,WPARAM(end),LPARAM(end));layout_text(surface);InvalidateRect(surface.window,nullptr,FALSE);update_toolbar(surface);
+    refresh_annotation_cursor(surface);
 }
 void commit_text(Surface &surface) {
     if(!surface.edit) return;HWND edit=std::exchange(surface.edit,nullptr);int length=GetWindowTextLengthW(edit);
@@ -212,9 +286,16 @@ void commit_text(Surface &surface) {
         if(std::all_of(item.text.begin(),item.text.end(),[](wchar_t value){return iswspace(value)!=0;})) { surface.document->items.erase(surface.document->items.begin()+surface.edit_index);surface.active=-1; }
         surface.document->changed();
     }
-    surface.document->finish_edit();surface.edit_index=-1;DestroyWindow(edit);surface.edit_font.reset();surface.edit_brush.reset();InvalidateRect(surface.window,nullptr,FALSE);
+    surface.document->finish_edit();surface.edit_index=-1;DestroyWindow(edit);surface.edit_font.reset();InvalidateRect(surface.window,nullptr,FALSE);
+    refresh_annotation_cursor(surface);
+}
+void remember_style(Surface& surface,Tool tool,Style const& style){
+    auto group=tool_group(tool);if(group<0)return;
+    surface.group_styles[size_t(group)]=style;surface.changed_styles|=1u<<group;
 }
 void change_style(Surface &surface) {
+    auto selected=surface.document&&surface.active>=0&&size_t(surface.active)<surface.document->items.size();
+    remember_style(surface,selected&&surface.tool!=Tool::eraser?surface.document->items[size_t(surface.active)].tool:surface.tool,surface.style);
     if(surface.tool==Tool::eraser){surface.group_styles[6]=surface.style;InvalidateRect(surface.window,nullptr,FALSE);}
     if(!surface.edit&&surface.tool!=Tool::eraser&&surface.document&&surface.active>=0&&size_t(surface.active)<surface.document->items.size()) {
         surface.document->checkpoint();auto& item=surface.document->items[size_t(surface.active)];int number=item.style.number;item.style=surface.style;if(item.tool==Tool::number)item.style.number=number;surface.document->changed();InvalidateRect(surface.window,nullptr,FALSE);
@@ -242,7 +323,8 @@ void capture_command(uintptr_t owner,int command,int value,wchar_t const* text) 
     if(command==CaptureOcr){
         if(surface.complete)return;
         commit_text(surface);unique_gdi<HBITMAP> result;
-        if(!frontend::recognize(render_result(surface,result)))error_box(surface.window,tr(L"识别未启动",L"Could not start recognition"),E_FAIL);
+        static uint64_t nextTicket{};surface.document->ocr_ticket=++nextTicket;
+        if(!frontend::recognize(render_result(surface,result),nextTicket,value))error_box(surface.window,tr(L"识别未启动",L"Could not start recognition"),E_FAIL);
         return;
     }
     if(command==CaptureSave){if(is_capture)finish(*session,false,true);else save_image(surface);return;}
@@ -339,8 +421,8 @@ LRESULT CALLBACK toolbar_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     case WM_CREATE: {
         surface->toolbar=window;surface->tooltips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,window,nullptr,g_app.instance,nullptr);
         SendMessageW(surface->tooltips,TTM_SETMAXTIPWIDTH,0,px(240));SendMessageW(surface->tooltips,TTM_SETDELAYTIME,TTDT_INITIAL,450);
-        wchar_t const* zh[]={L"选择与移动",L"矩形",L"圆形",L"直线",L"箭头",L"画笔",L"高亮笔",L"文字：点击输入，双击编辑",L"序号标记",L"框选马赛克",L"涂鸦马赛克",L"撤销",L"贴到屏幕",L"保存图片",L"复制",L"关闭",L"录屏",L"滚动长截图"};
-        wchar_t const* en[]={L"Select and move",L"Rectangle",L"Ellipse",L"Line",L"Arrow",L"Pen",L"Highlighter",L"Text: click to type, double-click to edit",L"Number marker",L"Mosaic region",L"Mosaic brush",L"Undo",L"Pin to screen",L"Save image",L"Copy",L"Close",L"Record screen",L"Scrolling capture"};
+        wchar_t const* zh[]={L"选择与移动",L"矩形",L"圆形",L"直线",L"箭头",L"画笔",L"高亮笔",L"文字：单击空白处输入，拖动已有文字，双击编辑",L"序号标记",L"框选马赛克",L"涂鸦马赛克",L"撤销",L"贴到屏幕",L"保存图片",L"复制",L"关闭",L"录屏",L"滚动长截图"};
+        wchar_t const* en[]={L"Select and move",L"Rectangle",L"Ellipse",L"Line",L"Arrow",L"Pen",L"Highlighter",L"Text: click to add, drag to move, double-click to edit",L"Number marker",L"Mosaic region",L"Mosaic brush",L"Undo",L"Pin to screen",L"Save image",L"Copy",L"Close",L"Record screen",L"Scrolling capture"};
         for(int n=0;n<18;++n) { auto name=tr(zh[n],en[n]);HWND button=CreateWindowExW(0,L"BUTTON",name,WS_CHILD|WS_VISIBLE|BS_OWNERDRAW|WS_TABSTOP,px(10+n*41),px(8),px(36),px(38),window,reinterpret_cast<HMENU>(INT_PTR(n+10)),g_app.instance,nullptr);SetWindowSubclass(button,tool_button_proc,1,0);tool_tip(*surface,button,name); }
         for(int n=0;n<6;++n) { HWND button=CreateWindowExW(0,L"BUTTON",n==0?tr(L"自定义颜色",L"Custom color"):tr(L"预设颜色",L"Preset color"),WS_CHILD|WS_VISIBLE|BS_OWNERDRAW|WS_TABSTOP,px(460+n*46),px(59),px(35),px(32),window,reinterpret_cast<HMENU>(INT_PTR(50+n)),g_app.instance,nullptr);SetWindowSubclass(button,tool_button_proc,1,0);tool_tip(*surface,button,n==0?tr(L"调色板",L"Color palette"):tr(L"应用此颜色",L"Use this color")); }
         BOOL dark=TRUE;DwmSetWindowAttribute(window,20,&dark,sizeof dark);DWORD rounded=2;DwmSetWindowAttribute(window,33,&rounded,sizeof rounded);
@@ -358,7 +440,18 @@ LRESULT CALLBACK toolbar_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         }
         bool disabled=(draw->itemState&ODS_DISABLED)!=0,hot=GetPropW(draw->hwndItem,L"LightBlock.Hover")!=nullptr,selected=(id>=10&&id<=20&&int(surface->tool)==id-10)||(id==102&&(surface->tool==Tool::text||surface->tool==Tool::number)&&surface->style.bold)||(id==103&&(surface->tool==Tool::text||surface->tool==Tool::number)&&surface->style.italic);
         COLORREF fill=selected?RGB(48,75,67):(draw->itemState&ODS_SELECTED)?RGB(57,67,78):hot?RGB(43,50,61):RGB(24,27,33);rounded(draw->hDC,r,px(8),fill,selected?RGB(100,158,137):fill);
-        if(id>=50&&id<56) { COLORREF colors[]={surface->style.color,RGB(247,91,86),RGB(250,201,88),RGB(102,205,171),RGB(86,154,250),RGB(250,250,250)};InflateRect(&r,-px(3),-px(3));rounded(draw->hDC,r,px(7),colors[id-50],colors[id-50]);if(id==50) { SetTextColor(draw->hDC,RGB(20,28,34));auto old=SelectObject(draw->hDC,g_app.heading);DrawTextW(draw->hDC,L"+",1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);SelectObject(draw->hDC,old); } }
+        if(id>=50&&id<56) { COLORREF colors[]={surface->style.color,RGB(247,91,86),RGB(250,201,88),RGB(102,205,171),RGB(86,154,250),RGB(250,250,250)};InflateRect(&r,-px(3),-px(3));if(id!=50)rounded(draw->hDC,r,px(7),colors[id-50],colors[id-50]);
+            else {
+                int cx=(r.left+r.right)/2,cy=(r.top+r.bottom)/2,radius=std::min(r.right-r.left,r.bottom-r.top)/2;
+                for(int n=0;n<120;++n){
+                    double angle=n*6.28318530718/120;
+                    unique_gdi<HPEN> pen(CreatePen(PS_SOLID,px(2),ColorHLSToRGB(WORD(n*2),130,230)));
+                    auto old=SelectObject(draw->hDC,pen.get());MoveToEx(draw->hDC,cx,cy,nullptr);
+                    LineTo(draw->hDC,cx+int(std::round(radius*std::cos(angle))),cy+int(std::round(radius*std::sin(angle))));SelectObject(draw->hDC,old);
+                }
+                int inner=radius/2;rounded(draw->hDC,{cx-inner,cy-inner,cx+inner,cy+inner},inner,colors[0],RGB(255,255,255));
+            }
+        }
         else if(id>=10&&id<=27) vector_tool(draw->hDC,r,id,disabled?RGB(73,81,91):selected?RGB(166,228,202):RGB(230,237,244),bool(surface->complete));
         else { wchar_t text[8]{};GetWindowTextW(draw->hwndItem,text,8);auto old=SelectObject(draw->hDC,g_app.heading);SetTextColor(draw->hDC,selected?RGB(166,228,202):RGB(230,237,244));DrawTextW(draw->hDC,text,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);SelectObject(draw->hDC,old); }
         if(draw->itemState&ODS_FOCUS) { InflateRect(&r,-2,-2);DrawFocusRect(draw->hDC,&r); }return TRUE;
@@ -397,14 +490,70 @@ LRESULT CALLBACK toolbar_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     }
     return DefWindowProcW(window,message,wp,lp);
 }
+bool is_text_hit(Surface const& surface,int hit){
+    return surface.document&&hit>=0&&size_t(hit)<surface.document->items.size()&&surface.document->items[size_t(hit)].tool==Tool::text;
+}
+// Both the screenshot and the pin/video editor use the same hit test for
+// pointer feedback and input. Only the screenshot can move an empty canvas.
+LPCWSTR annotation_cursor(Surface const& surface,POINT client,bool movable_canvas){
+    if(surface.edit){
+        RECT input{};GetWindowRect(surface.edit,&input);
+        MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&input),2);
+        if(PtInRect(&input,client))return IDC_IBEAM;
+    }
+    if(surface.moving)return IDC_SIZEALL;
+    if(surface.tool==Tool::eraser)return nullptr;
+    if(surface.tool==Tool::select&&movable_canvas)return IDC_SIZEALL;
+    if(surface.tool!=Tool::text&&surface.tool!=Tool::select)return IDC_CROSS;
+    int hit=hit_annotation(surface,to_document(surface,client));
+    if(surface.tool==Tool::select)return hit>=0?IDC_SIZEALL:IDC_ARROW;
+    return is_text_hit(surface,hit)?IDC_SIZEALL:IDC_IBEAM;
+}
+void set_annotation_cursor(Surface& surface,POINT client,bool movable_canvas){
+    auto cursor=annotation_cursor(surface,client,movable_canvas);
+    if(!cursor)brush_cursor(surface,client,true);
+    SetCursor(cursor?LoadCursorW(nullptr,cursor):nullptr);
+}
+void edit_text_at(Surface& surface,int index,POINT client){
+    surface.tool=Tool::text;
+    start_text(surface,to_document(surface,client),index);
+    if(!surface.edit)return;
+    MapWindowPoints(surface.window,surface.edit,&client,1);
+    RECT bounds{};GetClientRect(surface.edit,&bounds);
+    client.x=std::clamp(client.x,0L,std::max(0L,bounds.right-1));
+    client.y=std::clamp(client.y,0L,std::max(0L,bounds.bottom-1));
+    auto hit=SendMessageW(surface.edit,EM_CHARFROMPOS,0,MAKELPARAM(client.x,client.y));
+    if(hit!=-1)SendMessageW(surface.edit,EM_SETSEL,LOWORD(hit),LOWORD(hit));
+}
 void mouse_down(Surface &surface,POINT point,bool twice=false) {
     surface.move_anchor=point;surface.move_started=false;
-    auto viewport=image_viewport(surface);if(!PtInRect(&viewport,point))return;
-    if(!surface.document) return;if(surface.edit){commit_text(surface);return;}point=to_document(surface,point);surface.previous=point;int hit=hit_annotation(surface,point);
+    auto viewport=image_viewport(surface);
+    if(!PtInRect(&viewport,point)){if(surface.edit)commit_text(surface);return;}
+    if(!surface.document)return;
+    bool finishing=surface.edit!=nullptr;
+    if(finishing)commit_text(surface);
+    point=to_document(surface,point);surface.previous=point;
+    int hit=hit_annotation(surface,point);
+    bool text_hit=is_text_hit(surface,hit);
+    // Finish an open edit before selecting another item, including the
+    // case where discarding an empty edit changed the annotation indices.
+    if(finishing&&!text_hit)return;
     if(surface.tool==Tool::eraser) {if(surface.document->begin_erase(point,surface.style.width)){surface.active=int(surface.document->items.size()-1);surface.drawing=true;SetCapture(surface.window);InvalidateRect(surface.window,nullptr,FALSE);update_toolbar(surface);}return;}
-    if(twice&&hit>=0&&surface.document->items[size_t(hit)].tool==Tool::text) { surface.tool=Tool::text;start_text(surface,point,hit);return; }
-    if(surface.tool==Tool::select) { surface.active=hit;if(hit>=0) { surface.document->checkpoint();surface.moving=true;surface.style=surface.document->items[size_t(hit)].style; } }
-    else if(surface.tool==Tool::text) {if(hit>=0&&surface.document->items[size_t(hit)].tool==Tool::text){surface.active=hit;surface.document->checkpoint();surface.moving=true;surface.style=surface.document->items[size_t(hit)].style;}else{start_text(surface,point);return;}}
+    if(twice&&text_hit&&(surface.tool==Tool::text||surface.tool==Tool::select)){
+        edit_text_at(surface,hit,surface.move_anchor);return;
+    }
+    if(surface.tool==Tool::text&&!text_hit){start_text(surface,point);return;}
+    if(surface.tool==Tool::select||surface.tool==Tool::text){
+        surface.active=hit;
+        if(hit>=0){
+            surface.document->checkpoint();surface.moving=true;surface.correction={};surface.guide={-1,-1};
+            surface.targets={source_view(surface)};
+            for(auto const& other:surface.document->items)
+                if(&other!=&surface.document->items[size_t(hit)]&&other.tool!=Tool::eraser&&other.tool!=Tool::sequence&&other.tool!=Tool::image_crop&&other.tool!=Tool::redaction)
+                    surface.targets.push_back(other.bounds());
+            surface.style=surface.document->items[size_t(hit)].style;
+        }
+    }
     else {
         if(surface.document->items.size()>=256) return;surface.document->checkpoint();Annotation item;item.tool=surface.tool;item.style=surface.style;item.points={point,point};
         surface.document->items.push_back(std::move(item));surface.active=int(surface.document->items.size()-1);surface.drawing=true;
@@ -413,32 +562,135 @@ void mouse_down(Surface &surface,POINT point,bool twice=false) {
     surface.document->changed();SetCapture(surface.window);InvalidateRect(surface.window,nullptr,FALSE);update_toolbar(surface);
 }
 POINT constrained_shape(POINT anchor,POINT point,bool constrain){if(!constrain)return point;int size=std::min(std::abs(point.x-anchor.x),std::abs(point.y-anchor.y));return {anchor.x+(point.x<anchor.x?-size:size),anchor.y+(point.y<anchor.y?-size:size)};}
+bool nudge(Surface& surface,WPARAM key){
+    if(key<VK_LEFT||key>VK_DOWN||surface.edit||!surface.editing||surface.drawing||surface.moving||surface.cropping||
+       !surface.document||surface.active<0||size_t(surface.active)>=surface.document->items.size())return false;
+    auto& item=surface.document->items[size_t(surface.active)];
+    if(item.tool==Tool::sequence||item.tool==Tool::image_crop||item.tool==Tool::eraser||item.tool==Tool::redaction)return false;
+    LONG size=GetKeyState(VK_SHIFT)<0?10:1;auto b=item.bounds(),v=source_view(surface);
+    LONG dx=key==VK_LEFT?-size:key==VK_RIGHT?size:0,dy=key==VK_UP?-size:key==VK_DOWN?size:0;
+    dx=std::clamp(dx,std::min(0L,v.left-b.left),std::max(0L,v.right-b.right));
+    dy=std::clamp(dy,std::min(0L,v.top-b.top),std::max(0L,v.bottom-b.bottom));
+    if(dx||dy){surface.document->checkpoint();item.translate(dx,dy);surface.document->changed();surface.document->finish_edit();
+        InvalidateRect(surface.window,nullptr,FALSE);update_toolbar(surface);}
+    return true;
+}
+void snap(Surface& surface,RECT b,int& dx,int& dy){
+    dx-=surface.correction.x;dy-=surface.correction.y;surface.correction={};surface.guide={-1,-1};
+    if(GetKeyState(VK_MENU)<0)return;
+    OffsetRect(&b,dx,dy);auto limit=std::clamp(int(std::round(5./std::max(.01,image_scale_y(surface)))),1,32);
+    auto axis=[&](LONG a,LONG z,LONG& correction,LONG& guide,bool horizontal){
+        auto best=limit+1;
+        for(auto& t:surface.targets){
+            auto l=horizontal?t.left:t.top,r=horizontal?t.right:t.bottom;
+            auto test=[&](LONG from,LONG to){if(std::abs(to-from)<best){best=int(std::abs(to-from));guide=to;correction=to-from;}};
+            test(a,l);test(z,r);test((a+z)/2,(l+r)/2);test(a,r);test(z,l);
+        }
+    };
+    axis(b.left,b.right,surface.correction.x,surface.guide.x,true);
+    axis(b.top,b.bottom,surface.correction.y,surface.guide.y,false);
+    dx+=surface.correction.x;dy+=surface.correction.y;
+}
 void mouse_move(Surface &surface,POINT point) {
     brush_cursor(surface,point,true);
     if(!surface.document||surface.active<0||size_t(surface.active)>=surface.document->items.size()||(!surface.drawing&&!surface.moving)) return;
-    if(surface.moving&&!surface.move_started){auto dpi=GetDpiForWindow(surface.window);int threshold=std::max(1,MulDiv(10,dpi?dpi:96,96));if(std::abs(point.x-surface.move_anchor.x)+std::abs(point.y-surface.move_anchor.y)<threshold)return;surface.move_started=true;}
+    if(surface.moving&&!surface.move_started){
+        auto dpi=GetDpiForWindow(surface.window);
+        int dx=std::max(2,GetSystemMetricsForDpi(SM_CXDRAG,dpi?dpi:96));
+        int dy=std::max(2,GetSystemMetricsForDpi(SM_CYDRAG,dpi?dpi:96));
+        if(std::abs(point.x-surface.move_anchor.x)<dx&&std::abs(point.y-surface.move_anchor.y)<dy)return;
+        surface.move_started=true;
+    }
     point=to_document(surface,point,false);auto &item=surface.document->items[size_t(surface.active)];
     if(surface.drawing&&item.tool==Tool::eraser){if(surface.document->extend_erase(point))InvalidateRect(surface.window,nullptr,FALSE);surface.previous=point;return;}
-    if(surface.moving){int dx=point.x-surface.previous.x,dy=point.y-surface.previous.y;if(item.tool==Tool::text&&!item.points.empty()){auto anchor=item.points.front();auto view=source_view(surface);int inset=std::max(1,int(std::ceil(8./std::max(.001,image_scale_y(surface)))));dx=std::clamp(anchor.x+dx,view.left,std::max(view.left,view.right-inset))-anchor.x;dy=std::clamp(anchor.y+dy,view.top,std::max(view.top,view.bottom-inset))-anchor.y;}item.translate(dx,dy);}
+    if(surface.moving){int dx=point.x-surface.previous.x,dy=point.y-surface.previous.y;snap(surface,item.bounds(),dx,dy);if(item.tool==Tool::text&&!item.points.empty()){auto anchor=item.points.front();auto view=source_view(surface);int inset=std::max(1,int(std::ceil(8./std::max(.001,image_scale_y(surface)))));dx=std::clamp(anchor.x+dx,view.left,std::max(view.left,view.right-inset))-anchor.x;dy=std::clamp(anchor.y+dy,view.top,std::max(view.top,view.bottom-inset))-anchor.y;}item.translate(dx,dy);}
     else if(item.tool==Tool::pen||item.tool==Tool::highlight||item.tool==Tool::mosaic_brush) {
         double distance=std::hypot(double(point.x-surface.previous.x),double(point.y-surface.previous.y));int steps=std::max(1,int(distance/(item.tool==Tool::mosaic_brush?std::max(1,item.style.width/3):std::max(2,item.style.width))));
         for(int n=1;n<=steps&&item.points.size()<4096;++n) item.points.push_back({surface.previous.x+(point.x-surface.previous.x)*n/steps,surface.previous.y+(point.y-surface.previous.y)*n/steps});
     } else {if(item.tool==Tool::rectangle||item.tool==Tool::ellipse)point=constrained_shape(item.points.front(),point,GetKeyState(VK_SHIFT)<0);item.points.back()=point;}
     surface.previous=point;surface.document->changed();InvalidateRect(surface.window,nullptr,FALSE);
 }
-void mouse_up(Surface &surface) {if(surface.document&&surface.drawing&&surface.active>=0&&size_t(surface.active)<surface.document->items.size()){auto const& item=surface.document->items[size_t(surface.active)];bool shape=item.tool==Tool::rectangle||item.tool==Tool::ellipse||item.tool==Tool::mosaic,line=item.tool==Tool::line||item.tool==Tool::arrow;if((shape||line)&&item.points.size()>=2){auto a=item.points.front(),b=item.points.back();if((shape&&(a.x==b.x||a.y==b.y))||(line&&a.x==b.x&&a.y==b.y)){surface.document->items.erase(surface.document->items.begin()+surface.active);surface.active=-1;surface.document->changed();}}}surface.drawing=false;surface.moving=false;surface.move_started=false;if(surface.document)surface.document->finish_edit();ReleaseCapture();update_toolbar(surface);}
+void mouse_up(Surface &surface) {
+    surface.guide={-1,-1};surface.targets.clear();if(surface.moving)InvalidateRect(surface.window,nullptr,FALSE);
+    // A new edit may have been created on button-down. Keep its undo
+    // checkpoint open until the text is actually committed.
+    if(surface.edit)return;
+    if(surface.document&&surface.active>=0&&size_t(surface.active)<surface.document->items.size()){
+        auto const& item=surface.document->items[size_t(surface.active)];
+        if(surface.drawing&&item.points.size()>=2){
+            bool shape=item.tool==Tool::rectangle||item.tool==Tool::ellipse||item.tool==Tool::mosaic;
+            bool line=item.tool==Tool::line||item.tool==Tool::arrow;
+            auto a=item.points.front(),b=item.points.back();
+            if((shape&&(a.x==b.x||a.y==b.y))||(line&&a.x==b.x&&a.y==b.y)){
+                surface.document->items.erase(surface.document->items.begin()+surface.active);
+                surface.active=-1;surface.document->changed();
+            }
+        }
+    }
+    surface.drawing=surface.moving=surface.move_started=false;
+    if(surface.document)surface.document->finish_edit();
+    // A single click selects. Only WM_LBUTTONDBLCLK opens existing text.
+    if(GetCapture()==surface.window)ReleaseCapture();
+    update_toolbar(surface);
+}
 void wheel(Surface &surface,POINT screen,WPARAM wp) {
     int delta=GET_WHEEL_DELTA_WPARAM(wp);auto reset=[&]{surface.wheel_target=-3;surface.wheel_delta=0;};if(!surface.document||!surface.wheel_sizes||!delta||surface.drawing||surface.moving){reset();return;}ScreenToClient(surface.window,&screen);auto viewport=image_viewport(surface);if(!PtInRect(&viewport,screen)){reset();return;}
-    if(surface.tool==Tool::eraser){int steps=wheel_steps(surface,-1,delta);if(!steps)return;brush_cursor(surface,screen,false);surface.style.width=std::clamp(surface.style.width+steps*2,1,160);surface.group_styles[6]=surface.style;brush_cursor(surface,screen,true);update_toolbar(surface);return;}
+    if(surface.tool==Tool::eraser){int steps=wheel_steps(surface,-1,delta);if(!steps)return;brush_cursor(surface,screen,false);surface.style.width=std::clamp(surface.style.width+steps*2,1,160);remember_style(surface,Tool::eraser,surface.style);brush_cursor(surface,screen,true);update_toolbar(surface);return;}
     if(surface.edit){RECT editor{};GetWindowRect(surface.edit,&editor);MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&editor),2);if(PtInRect(&editor,screen)){int size=stepped_size(surface.style.font_size,wheel_steps(surface,-2,delta),text_sizes);if(size!=surface.style.font_size){surface.style.font_size=size;change_style(surface);}return;}}
     int hit=hit_annotation(surface,to_document(surface,screen),false,surface.edit_index);if(hit<0){reset();return;}int steps=wheel_steps(surface,hit,delta);if(!steps)return;auto& item=surface.document->items[size_t(hit)];int value=item.tool==Tool::text||item.tool==Tool::number?item.style.font_size:item.style.width;int size=item.tool==Tool::text?stepped_size(value,steps,text_sizes):item.tool==Tool::number?stepped_size(value,steps,number_sizes):stepped_size(value,steps,stroke_sizes);if(size==value)return;surface.document->checkpoint();if(item.tool==Tool::text||item.tool==Tool::number)item.style.font_size=size;else item.style.width=size;
-    if(!surface.edit){surface.active=hit;surface.style=item.style;}surface.document->changed();InvalidateRect(surface.window,nullptr,FALSE);update_toolbar(surface);
+    remember_style(surface,item.tool,item.style);if(!surface.edit){surface.active=hit;surface.style=item.style;}surface.document->changed();InvalidateRect(surface.window,nullptr,FALSE);update_toolbar(surface);
 }
 void draw_bitmap(HDC dc,HBITMAP bitmap,RECT destination,int width,int height) {
     if(!bitmap) return;HDC source=CreateCompatibleDC(dc);auto old=SelectObject(source,bitmap);SetStretchBltMode(dc,HALFTONE);
     StretchBlt(dc,destination.left,destination.top,destination.right-destination.left,destination.bottom-destination.top,source,0,0,width,height,SRCCOPY);SelectObject(source,old);DeleteDC(source);
 }
-void paint_text_selection(Surface const& surface,HDC dc){if(!surface.editing||surface.edit||!surface.document||surface.active<0||size_t(surface.active)>=surface.document->items.size())return;auto const& item=surface.document->items[size_t(surface.active)];if(item.tool!=Tool::text)return;auto rect=item.bounds();POINT a=from_document(surface,{rect.left,rect.top}),b=from_document(surface,{rect.right,rect.bottom});auto viewport=image_viewport(surface);SaveDC(dc);IntersectClipRect(dc,viewport.left,viewport.top,viewport.right,viewport.bottom);unique_gdi<HPEN> pen(CreatePen(PS_DASH,1,RGB(77,155,255)));auto before=SelectObject(dc,pen.get()),brush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));Rectangle(dc,a.x-2,a.y-2,b.x+2,b.y+2);SelectObject(dc,before);SelectObject(dc,brush);RestoreDC(dc,-1);}
+// UI overlay only. Never draw the editing guide into the annotation bitmap.
+void paint_input_frame(Surface const& surface,HDC dc){
+    RECT box{};if(!surface.edit||!GetWindowRect(surface.edit,&box))return;
+    MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&box),2);
+    auto dpi=GetDpiForWindow(surface.edit);int pad=std::max(1,MulDiv(2,dpi?int(dpi):96,96));
+    InflateRect(&box,pad,pad);
+    RECT frame{},area=image_viewport(surface);
+    if(!IntersectRect(&frame,&box,&area)||frame.right-frame.left<4||frame.bottom-frame.top<4)return;
+    using namespace Gdiplus;
+    Graphics graphics(dc);
+    graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+    REAL scale=std::max(1.f,REAL(dpi)/96.f);
+    RectF outline(REAL(frame.left)+.5f,REAL(frame.top)+.5f,REAL(frame.right-frame.left)-1.5f,REAL(frame.bottom-frame.top)-1.5f);
+    Pen shadow(Color(82,16,34,51),scale+1.f),dash(Color(212,104,191,255),scale);
+    dash.SetDashStyle(DashStyleDash);
+    graphics.SetClip(Rect(area.left,area.top,area.right-area.left,area.bottom-area.top));
+    graphics.DrawRectangle(&shadow,outline);graphics.DrawRectangle(&dash,outline);
+}
+void paint_input_selection(Surface const& surface,HDC dc) {
+    if(!surface.document||surface.edit_index<0||size_t(surface.edit_index)>=surface.document->items.size())return;
+    DWORD start{},end{};SendMessageW(surface.edit,EM_GETSEL,WPARAM(&start),LPARAM(&end));
+    auto const& item=surface.document->items[size_t(surface.edit_index)];
+    if(start>=end||end>item.text.size()||item.points.empty())return;
+    auto area=image_viewport(surface),source=display_view(surface),bounds=item.bounds();
+    using namespace Gdiplus;
+    Graphics g(dc);g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.SetClip(Rect(area.left,area.top,area.right-area.left,area.bottom-area.top));
+    g.TranslateTransform(REAL(area.left),REAL(area.top));
+    g.ScaleTransform(REAL(area.right-area.left)/std::max(1L,source.right-source.left),REAL(area.bottom-area.top)/std::max(1L,source.bottom-source.top));
+    g.TranslateTransform(-REAL(source.left),-REAL(source.top));
+    Font font(item.style.font.c_str(),REAL(item.style.font_size),(item.style.bold?FontStyleBold:0)|(item.style.italic?FontStyleItalic:0)|(item.style.underline?FontStyleUnderline:0),UnitPixel);
+    StringFormat format(StringFormatFlagsNoWrap|StringFormatFlagsMeasureTrailingSpaces);
+    CharacterRange range(int(start),int(end-start));format.SetMeasurableCharacterRanges(1,&range);
+    RectF box(REAL(bounds.left),REAL(bounds.top),REAL(bounds.right-bounds.left),REAL(bounds.bottom-bounds.top));
+    Region highlight;SolidBrush tint(Color(90,65,157,255));
+    if(g.MeasureCharacterRanges(item.text.c_str(),int(item.text.size()),&font,box,&format,1,&highlight)==Ok)g.FillRegion(&tint,&highlight);
+}
+void paint_text_selection(Surface const& surface,HDC dc){
+    if(surface.moving&&(surface.guide.x>=0||surface.guide.y>=0)){
+        auto p=from_document(surface,surface.guide);auto area=image_viewport(surface);
+        unique_gdi<HPEN> pen(CreatePen(PS_DASH,1,RGB(47,223,207)));SaveDC(dc);
+        IntersectClipRect(dc,area.left,area.top,area.right,area.bottom);SetBkMode(dc,TRANSPARENT);SelectObject(dc,pen.get());
+        if(surface.guide.x>=0){MoveToEx(dc,p.x,area.top,nullptr);LineTo(dc,p.x,area.bottom);}
+        if(surface.guide.y>=0){MoveToEx(dc,area.left,p.y,nullptr);LineTo(dc,area.right,p.y);}
+        RestoreDC(dc,-1);
+    }
+    if(surface.edit){paint_input_frame(surface,dc);paint_input_selection(surface,dc);return;}if(!surface.editing||!surface.document||surface.active<0||size_t(surface.active)>=surface.document->items.size())return;auto const& item=surface.document->items[size_t(surface.active)];if(item.tool!=Tool::text&&(surface.tool!=Tool::select||surface.moving))return;auto rect=item.bounds();POINT a=from_document(surface,{rect.left,rect.top}),b=from_document(surface,{rect.right,rect.bottom});auto viewport=image_viewport(surface);SaveDC(dc);IntersectClipRect(dc,viewport.left,viewport.top,viewport.right,viewport.bottom);unique_gdi<HPEN> pen(CreatePen(PS_DASH,1,RGB(77,155,255)));auto before=SelectObject(dc,pen.get()),brush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));Rectangle(dc,a.x-2,a.y-2,b.x+2,b.y+2);SelectObject(dc,before);SelectObject(dc,brush);RestoreDC(dc,-1);}
 HWND create_pin(std::unique_ptr<Document> document,RECT screen,bool fit=false,std::function<void(std::vector<Annotation>)> complete={},bool edit=false,bool wheel_sizes=true,bool copy_on_open=true) {
     auto slot=std::find_if(pins.begin(),pins.end(),[](auto const& pin){return !pin;});
     if(slot==pins.end()) { error_box(g_app.window,tr(L"最多同时显示 12 张贴图",L"Up to twelve pins can be open at once"),E_OUTOFMEMORY);return nullptr; }
@@ -537,7 +789,7 @@ void pin_crop_paint(Surface const& surface,HDC dc){
     unique_gdi<HBRUSH> handle(CreateSolidBrush(RGB(90,189,250)));for(POINT p:std::array<POINT,8>{{{r.left,r.top},{(r.left+r.right)/2,r.top},{r.right,r.top},{r.left,(r.top+r.bottom)/2},{r.right,(r.top+r.bottom)/2},{r.left,r.bottom},{(r.left+r.right)/2,r.bottom},{r.right,r.bottom}}}){RECT dot{p.x-3,p.y-3,p.x+4,p.y+4};FillRect(dc,&dot,handle.get());}
 }
 void draw_pin_image(Surface& surface,HDC dc){
-    auto source=display_view(surface),destination=image_viewport(surface);auto image=surface.document->render(surface.edit?surface.edit_index:-1);if(!image)return;
+    auto source=display_view(surface),destination=image_viewport(surface);auto image=surface.document->render();if(!image)return;
     HDC pixels=CreateCompatibleDC(dc);if(!pixels)return;auto old=SelectObject(pixels,image);SetStretchBltMode(dc,HALFTONE);SetBrushOrgEx(dc,0,0,nullptr);StretchBlt(dc,destination.left,destination.top,destination.right-destination.left,destination.bottom-destination.top,pixels,source.left,source.top,source.right-source.left,source.bottom-source.top,SRCCOPY);SelectObject(pixels,old);DeleteDC(pixels);
 }
 int pin_resize_hit(Surface const& surface,POINT screen){
@@ -588,15 +840,23 @@ LRESULT CALLBACK pin_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         paint_text_selection(*surface,dc);paint_brush_cursor(*surface,dc);pin_crop_paint(*surface,dc);if(memory){BitBlt(output,ps.rcPaint.left,ps.rcPaint.top,ps.rcPaint.right-ps.rcPaint.left,ps.rcPaint.bottom-ps.rcPaint.top,dc,ps.rcPaint.left,ps.rcPaint.top,SRCCOPY);SelectObject(memory,previous);DeleteDC(memory);}EndPaint(window,&ps);return 0;
     }
     case WM_NCHITTEST:if(!surface->editing)return pin_resize_hit(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});break;
-    case WM_SETCURSOR:if(LOWORD(lp)==HTCLIENT&&surface->cropping){SetCursor(LoadCursorW(nullptr,IDC_CROSS));return TRUE;}if(LOWORD(lp)==HTCLIENT&&surface->editing&&surface->tool==Tool::eraser){POINT point{};GetCursorPos(&point);ScreenToClient(window,&point);auto area=image_viewport(*surface);if(PtInRect(&area,point)){brush_cursor(*surface,point,true);SetCursor(nullptr);return TRUE;}}break;
+    case WM_SETCURSOR:
+        if(LOWORD(lp)!=HTCLIENT)break;
+        if(surface->cropping){SetCursor(LoadCursorW(nullptr,IDC_CROSS));return TRUE;}
+        if(surface->editing){
+            POINT point{};GetCursorPos(&point);ScreenToClient(window,&point);
+            auto area=image_viewport(*surface);
+            if(PtInRect(&area,point)){set_annotation_cursor(*surface,point,false);return TRUE;}
+        }
+        break;
     case WM_MOUSELEAVE:surface->tracking=false;brush_cursor(*surface,surface->brush_point,false);return 0;
     case WM_NCLBUTTONDBLCLK:commit_text(*surface);if(surface->complete||copy_surface(*surface))DestroyWindow(window);return 0;
     case WM_NCLBUTTONDOWN:if(!surface->editing&&surface->resizable&&surface->border){auto edge=pin_resize_edge(int(wp));if(edge){surface->resize_drag=edge;surface->resize_anchor={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};GetWindowRect(window,&surface->resize_before);SetCapture(window);return 0;}}break;
-    case WM_LBUTTONDBLCLK:if(surface->cropping){pin_crop_apply(*surface);return 0;}mouse_down(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},true);return 0;
+    case WM_LBUTTONDBLCLK:if(surface->cropping){pin_crop_apply(*surface);return 0;}if(surface->editing)mouse_down(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},true);return 0;
     case WM_LBUTTONDOWN:if(surface->cropping){pin_crop_down(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;}if(surface->editing) mouse_down(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;
     case WM_MOUSEMOVE:if(surface->resize_drag){pin_resize_move(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;}if(surface->cropping){pin_crop_move(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;}mouse_move(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;
     case WM_LBUTTONUP:if(surface->resize_drag){surface->resize_drag=0;ReleaseCapture();return 0;}if(surface->cropping){surface->crop_drag=0;surface->crop_selected=valid(surface->crop_selection);ReleaseCapture();return 0;}mouse_up(*surface);return 0;
-    case WM_CAPTURECHANGED:surface->resize_drag=0;surface->crop_drag=0;surface->drawing=surface->moving=surface->move_started=false;if(surface->document)surface->document->finish_edit();return 0;
+    case WM_CAPTURECHANGED:surface->resize_drag=0;surface->crop_drag=0;surface->drawing=surface->moving=surface->move_started=false;if(surface->document&&!surface->edit)surface->document->finish_edit();return 0;
     case WM_CANCELMODE:surface->resize_drag=0;surface->crop_drag=0;surface->drawing=surface->moving=surface->move_started=false;if(surface->document)surface->document->finish_edit();if(GetCapture()==window)ReleaseCapture();return 0;
     case WM_MOUSEWHEEL:
         if(surface->cropping||surface->resize_drag)return 0;
@@ -623,8 +883,9 @@ LRESULT CALLBACK pin_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     case WM_SIZE:{auto view=source_view(*surface),area=image_viewport(*surface);surface->scale=double(area.right-area.left)/std::max(1L,view.right-view.left);layout_text(*surface);place_toolbar(*surface);InvalidateRect(window,nullptr,FALSE);return 0;}
     case WM_APP+71:if(surface->edit&&GetFocus()!=surface->edit&&!toolbar_has_focus(*surface,GetFocus())) commit_text(*surface);return 0;
     case WM_COMMAND:if(LOWORD(wp)==8&&HIWORD(wp)==EN_CHANGE)layout_text(*surface);return 0;
-    case WM_CTLCOLOREDIT:SetTextColor(HDC(wp),surface->style.color);SetBkColor(HDC(wp),RGB(27,33,42));return LRESULT(surface->edit_brush.get());
+    case WM_CTLCOLOREDIT:SetBkMode(HDC(wp),TRANSPARENT);return LRESULT(GetStockObject(NULL_BRUSH));
     case WM_KEYDOWN:
+        if(nudge(*surface,wp))return 0;
         if(surface->long_image&&(wp==VK_UP||wp==VK_DOWN||wp==VK_PRIOR||wp==VK_NEXT||wp==VK_HOME||wp==VK_END)){auto area=image_viewport(*surface);double step=wp==VK_UP?-48:wp==VK_DOWN?48:wp==VK_PRIOR?-(area.bottom-area.top)*.9:wp==VK_NEXT?(area.bottom-area.top)*.9:wp==VK_HOME?-1e9:1e9;pin_scroll(*surface,step);return 0;}
         if(wp==VK_ESCAPE) { if(surface->cropping)pin_crop_cancel(*surface);else if(surface->complete||!surface->editing)DestroyWindow(window);else close_toolbar(*surface); }
         else if(surface->cropping){if(wp==VK_RETURN)pin_crop_apply(*surface);}
@@ -676,7 +937,7 @@ void paint_capture(Capture &surface) {
     SelectClipRgn(dc,update.get());auto a=SelectObject(dc,surface.buffer.get()),b=SelectObject(source,surface.snapshot.get());BitBlt(dc,ps.rcPaint.left,ps.rcPaint.top,ps.rcPaint.right-ps.rcPaint.left,ps.rcPaint.bottom-ps.rcPaint.top,source,ps.rcPaint.left,ps.rcPaint.top,SRCCOPY);
     HDC shade=CreateCompatibleDC(output);unique_gdi<HBITMAP> pixel(CreateCompatibleBitmap(output,1,1));auto previous=SelectObject(shade,pixel.get());SetPixel(shade,0,0,RGB(13,19,27));
     RECT rect=surface.selection;bool selected=surface.selected||surface.drag!=0||valid(rect);shade_capture(surface,dc,shade);
-    if(surface.document&&surface.selected&&!surface.drag&&!surface.document->items.empty()) draw_bitmap(dc,surface.document->render(surface.edit?surface.edit_index:-1),rect,surface.document->width,surface.document->height);
+    if(surface.document&&surface.selected&&!surface.drag&&!surface.document->items.empty()) draw_bitmap(dc,surface.document->render(),rect,surface.document->width,surface.document->height);
     if(selected) {
         unique_gdi<HPEN> pen(CreatePen(PS_SOLID,2,RGB(90,189,250)));auto old_pen=SelectObject(dc,pen.get()),old_brush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
         Rectangle(dc,rect.left,rect.top,rect.right,rect.bottom);SelectObject(dc,old_brush);SelectObject(dc,old_pen);
@@ -701,16 +962,22 @@ LRESULT CALLBACK capture_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     case WM_PAINT:paint_capture(surface);return 0;
     case WM_SYSKEYDOWN:case WM_SYSKEYUP:
         if(wp==VK_MENU&&!surface.selected&&!surface.drag&&surface.smart){POINT point{};GetCursorPos(&point);WindowPick pick{point};pick.outer=message==WM_SYSKEYDOWN;EnumWindows(pick_window,LPARAM(&pick));OffsetRect(&pick.rectangle,-GetSystemMetrics(SM_XVIRTUALSCREEN),-GetSystemMetrics(SM_YVIRTUALSCREEN));auto before=surface.selection;RECT client{0,0,surface.width,surface.height};IntersectRect(&surface.selection,&pick.rectangle,&client);invalidate_selection(surface,before);return 0;}break;
+    case WM_CAPTURECHANGED:
+        if(surface.moving||surface.drawing){
+            surface.drawing=surface.moving=surface.move_started=false;
+            if(surface.document&&!surface.edit)surface.document->finish_edit();
+        }
+        return 0;
     case WM_LBUTTONDBLCLK:if(surface.selected) mouse_down(surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},true);return 0;
     case WM_LBUTTONDOWN: {
-        if(surface.edit){commit_text(surface);return 0;}
-        POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};surface.anchor=point;surface.before=surface.selection;
+        POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        if(surface.edit){mouse_down(surface,point);return 0;}
+        surface.anchor=point;surface.before=surface.selection;
         if(surface.selected) {
             int edge=resize_hit(surface,point);
             if(edge) { commit_text(surface);surface.drag=edge;hide_toolbar(surface);SetCapture(window);InvalidateRect(window,&surface.selection,FALSE); }
             else if(PtInRect(&surface.selection,point)) {
                 POINT local=to_document(surface,point);
-                if(surface.edit){commit_text(surface);return 0;}
                 if(surface.tool==Tool::select&&hit_annotation(surface,local)<0) { surface.drag=16;hide_toolbar(surface);SetCapture(window);InvalidateRect(window,&surface.selection,FALSE); }
                 else mouse_down(surface,point);
             }else {hide_toolbar(surface);surface.drag=32;surface.selected=false;auto before=surface.selection;surface.selection=normalized(point,point);invalidate_selection(surface,before);SetCapture(window);}
@@ -754,12 +1021,27 @@ LRESULT CALLBACK capture_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         if(surface.selected||surface.drag) capture_command(uintptr_t(window),CaptureReset,0,nullptr);
         else DestroyWindow(window);return 0;
     case WM_MOUSELEAVE:surface.tracking=false;brush_cursor(surface,surface.brush_point,false);return 0;
-    case WM_SETCURSOR:if(LOWORD(lp)==HTCLIENT){POINT point{};GetCursorPos(&point);ScreenToClient(window,&point);LPCWSTR cursor=IDC_CROSS;if(surface.selected){int edge=resize_hit(surface,point);if(edge==5||edge==10)cursor=IDC_SIZENWSE;else if(edge==6||edge==9)cursor=IDC_SIZENESW;else if(edge&3)cursor=IDC_SIZEWE;else if(edge&12)cursor=IDC_SIZENS;else if(PtInRect(&surface.selection,point)){if(surface.tool==Tool::eraser){brush_cursor(surface,point,true);SetCursor(nullptr);return TRUE;}if(surface.tool==Tool::select)cursor=IDC_SIZEALL;else if(surface.tool==Tool::text)cursor=surface.document&&hit_annotation(surface,to_document(surface,point))>=0?IDC_SIZEALL:IDC_IBEAM;}}SetCursor(LoadCursorW(nullptr,cursor));return TRUE;}break;
+    case WM_SETCURSOR:{
+        if(LOWORD(lp)!=HTCLIENT)break;
+        POINT point{};GetCursorPos(&point);ScreenToClient(window,&point);
+        LPCWSTR cursor=IDC_CROSS;
+        if(surface.edit&&HWND(wp)==surface.edit)cursor=IDC_IBEAM;
+        else if(surface.selected){
+            int edge=resize_hit(surface,point);
+            if(edge==5||edge==10)cursor=IDC_SIZENWSE;
+            else if(edge==6||edge==9)cursor=IDC_SIZENESW;
+            else if(edge&3)cursor=IDC_SIZEWE;
+            else if(edge&12)cursor=IDC_SIZENS;
+            else if(PtInRect(&surface.selection,point)){set_annotation_cursor(surface,point,true);return TRUE;}
+        }
+        SetCursor(LoadCursorW(nullptr,cursor));return TRUE;
+    }
     case WM_MOUSEWHEEL:if(surface.selected) wheel(surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},wp);return 0;
     case WM_APP+71:if(surface.edit&&GetFocus()!=surface.edit&&!toolbar_has_focus(surface,GetFocus())) commit_text(surface);return 0;
     case WM_COMMAND:if(LOWORD(wp)==8&&HIWORD(wp)==EN_CHANGE)layout_text(surface);return 0;
-    case WM_CTLCOLOREDIT:SetTextColor(HDC(wp),surface.style.color);SetBkColor(HDC(wp),RGB(27,33,42));return LRESULT(surface.edit_brush.get());
+    case WM_CTLCOLOREDIT:SetBkMode(HDC(wp),TRANSPARENT);return LRESULT(GetStockObject(NULL_BRUSH));
     case WM_KEYDOWN:
+        if(nudge(surface,wp))return 0;
         if(wp==VK_ESCAPE) DestroyWindow(window);
         else if(wp==VK_RETURN&&surface.selected&&!surface.edit) capture_command(uintptr_t(window),CaptureCopy,0,nullptr);
         else if(wp=='Z'&&GetKeyState(VK_CONTROL)<0&&surface.document) capture_command(uintptr_t(window),GetKeyState(VK_SHIFT)<0?CaptureRedo:CaptureUndo,0,nullptr);
@@ -771,6 +1053,23 @@ LRESULT CALLBACK capture_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     return DefWindowProcW(window,message,wp,lp);
 }
 }
+int capture_redact(uint64_t ticket,int const* coords,int count)try{
+    if(!ticket||!coords||count<1||count>256)return 0;
+    auto matches=[&](Surface* s){return s&&s->document&&s->document->ocr_ticket==ticket;};
+    Surface* owner=matches(session.get())?session.get():nullptr;
+    for(auto& pin:pins)if(matches(pin.get()))owner=pin.get();
+    if(!owner||!owner->editing||owner->drawing||owner->moving||owner->cropping||owner->edit)return 0;
+    auto& d=*owner->document;if(d.items.size()+size_t(count)>256)return 0;
+    auto view=source_view(*owner);auto next=d.items;
+    for(int i=0;i<count;i++,coords+=4){
+        if(coords[0]<0||coords[1]<0||coords[2]>view.right-view.left||coords[3]>view.bottom-view.top||
+            coords[2]<=coords[0]||coords[3]<=coords[1])return 0;
+        Annotation a;a.tool=Tool::redaction;
+        a.points={{view.left+coords[0],view.top+coords[1]},{view.left+coords[2],view.top+coords[3]}};next.push_back(std::move(a));
+    }
+    d.checkpoint();d.items.swap(next);d.changed();d.finish_edit();owner->active=-1;
+    InvalidateRect(owner->window,nullptr,FALSE);update_toolbar(*owner);return 1;
+}catch(...){return 0;}
 void capture_start(HWND owner,bool record) {
     (void)owner;if(g_app.close_requested||session) return;
     int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN),w=GetSystemMetrics(SM_CXVIRTUALSCREEN),h=GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -793,13 +1092,64 @@ HWND lb::capture::edit_project(HBITMAP bitmap,RECT location,std::vector<Annotati
 bool lb::capture::editor_tests() {
     Surface surface;surface.window=CreateWindowExW(0,L"STATIC",L"editor regression fixture",WS_POPUP,0,0,400,200,nullptr,nullptr,g_app.instance,nullptr);if(!surface.window)return false;
     scope_exit close([&]{commit_text(surface);DestroyWindow(surface.window);});HDC dc=GetDC(surface.window);HBITMAP bitmap=CreateCompatibleBitmap(dc,400,200);ReleaseDC(surface.window,dc);if(!bitmap)return false;surface.document=std::make_unique<Document>(bitmap);surface.tool=Tool::text;start_text(surface,{24,24});HWND original=surface.edit;if(!original||surface.document->items.size()!=1)return false;
+    // Exercise the on-screen overlay independently of the document. A blank
+    // edit must still have a visible edge without filling the typing area.
+    {
+        BITMAPINFO info{};auto& h=info.bmiHeader;h.biSize=sizeof h;h.biWidth=400;h.biHeight=-200;h.biPlanes=1;h.biBitCount=32;
+        void* bits{};unique_gdi<HBITMAP> frame(CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0));
+        if(!frame||!bits)return false;
+        HDC view=CreateCompatibleDC(nullptr);if(!view)return false;
+        auto old=SelectObject(view,frame.get());scope_exit cleanup([&]{SelectObject(view,old);DeleteDC(view);});
+        auto pixels=static_cast<uint32_t*>(bits);
+        RECT input{};GetWindowRect(original,&input);MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&input),2);
+        for(auto background:{0x001b2430u,0x00fafafau}){
+            std::fill_n(pixels,400*200,background);paint_text_selection(surface,view);GdiFlush();
+            int edge=0;
+            for(int y=0;y<200;++y)for(int x=0;x<400;++x)if((pixels[y*400+x]&0xffffffu)!=background){
+                if(x>input.left+3&&x<input.right-3&&y>input.top+3&&y<input.bottom-3)return false;
+                ++edge;
+            }
+            if(edge<40)return false;
+        }
+    }
     RECT empty{},longer{},multiline{},shorter{};GetWindowRect(original,&empty);SetWindowTextW(original,L"中文 test dynamically grows");GetWindowRect(original,&longer);SetWindowTextW(original,L"中文\r\nsecond line\r\nthird line");GetWindowRect(original,&multiline);SetWindowTextW(original,L"x");GetWindowRect(original,&shorter);
     if(longer.right-longer.left<=empty.right-empty.left||multiline.bottom-multiline.top<=empty.bottom-empty.top||shorter.right-shorter.left>=longer.right-longer.left)return false;
     surface.style.font_size=48;surface.style.bold=true;surface.style.underline=true;change_style(surface);LOGFONTW selectedFont{};GetObjectW(surface.edit_font.get(),sizeof selectedFont,&selectedFont);if(surface.edit!=original||surface.document->items.size()!=1||surface.style.font_size!=48||!selectedFont.lfUnderline)return false;
     SetWindowTextW(original,std::wstring(160,L'A').c_str());if(SendMessageW(original,EM_GETLINECOUNT,0,0)!=1)return false;
-    SetWindowTextW(surface.edit,L"中文 text");SendMessageW(surface.edit,EM_SETSEL,3,3);RECT text_rect{};GetWindowRect(surface.edit,&text_rect);SendMessageW(surface.edit,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),MAKELPARAM(text_rect.left+6,text_rect.top+6));if(surface.style.font_size!=56||surface.edit!=original)return false;surface.style.color=RGB(104,173,255);change_style(surface);DWORD first{},last{};SendMessageW(surface.edit,EM_GETSEL,WPARAM(&first),LPARAM(&last));if(surface.edit!=original||first!=3||last!=3||GetWindowTextLengthW(surface.edit)!=7)return false;commit_text(surface);if(surface.document->items[0].text!=L"中文 text"||surface.document->items[0].style.font_size!=56)return false;
+    SetWindowTextW(surface.edit,L"中文 text");SendMessageW(surface.edit,EM_SETSEL,3,3);RECT text_rect{};GetWindowRect(surface.edit,&text_rect);SendMessageW(surface.edit,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),MAKELPARAM(text_rect.left+6,text_rect.top+6));if(surface.style.font_size!=56||surface.edit!=original)return false;surface.style.color=RGB(104,173,255);change_style(surface);DWORD first{},last{};SendMessageW(surface.edit,EM_GETSEL,WPARAM(&first),LPARAM(&last));if(surface.edit!=original||first!=3||last!=3||GetWindowTextLengthW(surface.edit)!=7)return false;
+    if(!(GetWindowLongPtrW(original,GWL_EXSTYLE)&WS_EX_TRANSPARENT)||surface.document->items[0].text!=L"中文 text")return false;
+    auto rendered=[&]{
+        std::vector<DWORD> pixels(400*200);BITMAPINFO info{};auto& h=info.bmiHeader;h.biSize=sizeof h;h.biWidth=400;h.biHeight=-200;h.biPlanes=1;h.biBitCount=32;
+        HDC memory=CreateCompatibleDC(nullptr);if(!GetDIBits(memory,surface.document->render(),0,200,pixels.data(),&info,DIB_RGB_COLORS))pixels.clear();
+        DeleteDC(memory);return pixels;
+    };
+    auto live=rendered();commit_text(surface);surface.document->changed();
+    if(live.empty()||live!=rendered())return false;
+    if(surface.document->items[0].text!=L"中文 text"||surface.document->items[0].style.font_size!=56)return false;
     auto start=to_document(surface,{28,28}),end=to_document(surface,{48,38});auto anchor=surface.document->items[0].points[0];mouse_down(surface,{28,28});if(surface.edit||!surface.moving)return false;mouse_move(surface,{48,38});mouse_up(surface);if(surface.document->items[0].points[0].x!=anchor.x+end.x-start.x||surface.document->items[0].points[0].y!=anchor.y+end.y-start.y)return false;
-    mouse_down(surface,{48,38},true);if(!surface.edit)return false;DWORD caret_begin{},caret_end{};SendMessageW(surface.edit,EM_GETSEL,WPARAM(&caret_begin),LPARAM(&caret_end));if(caret_begin!=7||caret_end!=7)return false;mouse_down(surface,{390,190});if(surface.edit||surface.document->items.size()!=1)return false;
+    if(surface.edit)return false; // A drag must not open the text editor.
+    auto old_history=surface.document->history().past.size();
+    auto origin=surface.document->items[0].points[0];
+    POINT on_text=from_document(surface,{origin.x+4,origin.y+4}),blank{365,175};
+    for(bool movable:{false,true}){
+        if(annotation_cursor(surface,on_text,movable)!=IDC_SIZEALL||annotation_cursor(surface,blank,movable)!=IDC_IBEAM)return false;
+        surface.tool=Tool::select;
+        if(annotation_cursor(surface,on_text,movable)!=IDC_SIZEALL||annotation_cursor(surface,blank,movable)!=(movable?IDC_SIZEALL:IDC_ARROW))return false;
+        surface.tool=Tool::text;
+    }
+    mouse_down(surface,on_text);mouse_up(surface);
+    if(surface.edit||surface.active!=0||surface.document->history().past.size()!=old_history)return false;
+    mouse_down(surface,on_text,true);mouse_up(surface);
+    if(!surface.edit||surface.edit_index!=0||GetWindowTextLengthW(surface.edit)!=7)return false;
+    if(annotation_cursor(surface,on_text,false)!=IDC_IBEAM)return false;
+    DWORD caret{};SendMessageW(surface.edit,EM_GETSEL,WPARAM(&caret),0);if(caret>=7)return false;
+    SetWindowTextW(surface.edit,L"edited");commit_text(surface);
+    if(annotation_cursor(surface,on_text,false)!=IDC_SIZEALL)return false;
+    if(!surface.document->undo()||surface.document->items[0].text!=L"中文 text")return false;
+    surface.tool=Tool::select;
+    mouse_down(surface,on_text);mouse_up(surface);if(surface.edit)return false;
+    mouse_down(surface,on_text,true);if(!surface.edit||surface.tool!=Tool::text)return false;
+    mouse_down(surface,{390,190});if(surface.edit||surface.document->items.size()!=1)return false;
     start_text(surface,{390,190});RECT edge{};GetWindowRect(surface.edit,&edge);MapWindowPoints(nullptr,surface.window,reinterpret_cast<POINT*>(&edge),2);if(edge.right>398||edge.bottom>198)return false;SetWindowTextW(surface.edit,L" \r\n ");commit_text(surface);if(surface.document->items.size()!=1)return false;
     Annotation number;number.tool=Tool::number;number.style.number=1;number.points={{60,60}};surface.document->items={number};surface.active=0;surface.style=number.style;surface.style.number=2;surface.style.font_size=40;change_style(surface);if(surface.document->items[0].style.number!=1||surface.document->items[0].style.font_size!=40||surface.style.number!=2)return false;
     select_tool(surface,Tool::rectangle);surface.style.width=64;surface.style.color=RGB(104,173,255);select_tool(surface,Tool::mosaic);if(surface.style.width!=24)return false;surface.style.width=32;select_tool(surface,Tool::rectangle);if(surface.style.width!=64||surface.style.color!=RGB(104,173,255))return false;select_tool(surface,Tool::mosaic_brush);return surface.style.width==32;
@@ -813,7 +1163,7 @@ bool lb::capture::selection_visual_tests(){
 }
 bool lb::capture::selection_tests() {
     if(session)return false;auto state=std::make_unique<Capture>();state->width=640;state->height=480;HDC dc=GetDC(nullptr);state->snapshot.reset(CreateCompatibleBitmap(dc,640,480));state->buffer.reset(CreateCompatibleBitmap(dc,640,480));ReleaseDC(nullptr,dc);if(!state->snapshot||!state->buffer)return false;
-    WNDCLASSW cls{};cls.hInstance=g_app.instance;cls.lpfnWndProc=capture_proc;cls.lpszClassName=L"LightBlockDesktopNative.CaptureFixture";RegisterClassW(&cls);session=std::move(state);HWND window=CreateWindowExW(0,cls.lpszClassName,L"hidden capture fixture",WS_POPUP,0,0,640,480,nullptr,nullptr,g_app.instance,nullptr);if(!window){session.reset();return false;}session->window=window;scope_exit cleanup([&]{if(IsWindow(window))DestroyWindow(window);});
+    WNDCLASSW cls{};cls.hInstance=g_app.instance;cls.lpfnWndProc=capture_proc;cls.style=CS_DBLCLKS;cls.lpszClassName=L"LightBlockDesktopNative.CaptureFixture";RegisterClassW(&cls);session=std::move(state);HWND window=CreateWindowExW(0,cls.lpszClassName,L"hidden capture fixture",WS_POPUP,0,0,640,480,nullptr,nullptr,g_app.instance,nullptr);if(!window){session.reset();return false;}session->window=window;scope_exit cleanup([&]{if(IsWindow(window))DestroyWindow(window);});
     session->selected=true;session->tool=Tool::mosaic;session->drawing=true;session->moving=true;session->record_after_selection=true;session->transition_queued=true;session->selection={20,20,400,300};unsigned obsolete=session->transition_serial;
     capture_command(uintptr_t(window),CaptureReset,0,nullptr);if(session->selected||session->tool!=Tool::select||session->drawing||session->moving||session->record_after_selection||session->transition_queued)return false;
     session->smart=false;SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(20,20));SendMessageW(window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(400,300));SendMessageW(window,WM_LBUTTONUP,0,MAKELPARAM(400,300));if(!session->selected||!session->document||session->document->width!=380||session->document->height!=280)return false;
@@ -824,7 +1174,19 @@ bool lb::capture::selection_tests() {
     // Erasing either a hit or empty canvas is editing, never a new selection.
     mark.tool=Tool::rectangle;mark.style.filled=true;mark.points={{20,20},{100,100}};session->document->items={mark};session->document->changed();capture_command(uintptr_t(window),CaptureSelectTool,int(Tool::eraser),nullptr);SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(120,100));SendMessageW(window,WM_LBUTTONUP,0,MAKELPARAM(120,100));if(session->document->items.size()!=2||session->document->items.back().tool!=Tool::eraser||!session->selected||session->drag||session->tool!=Tool::eraser||!session->document->can_undo())return false;
     SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(200,180));SendMessageW(window,WM_LBUTTONUP,0,MAKELPARAM(200,180));if(!session->selected||session->drag||session->tool!=Tool::eraser)return false;
-    session->document->items.clear();session->document->changed();capture_command(uintptr_t(window),CaptureSelectTool,int(Tool::text),nullptr);start_text(*session,{40,40});if(!session->edit)return false;SetWindowTextW(session->edit,L"Erase after inline text");capture_command(uintptr_t(window),CaptureSelectTool,int(Tool::eraser),nullptr);if(session->edit||session->document->items.size()!=1||session->tool!=Tool::eraser||!session->selected)return false;
+    session->document->items.clear();session->document->changed();capture_command(uintptr_t(window),CaptureSelectTool,int(Tool::text),nullptr);
+    auto click=[&](int x,int y){auto pos=MAKELPARAM(x,y);SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,pos);SendMessageW(window,WM_LBUTTONUP,0,pos);};
+    click(110,90);if(!session->edit)return false;SetWindowTextW(session->edit,L"first");
+    click(230,180);if(session->edit)return false;
+    click(230,180);if(!session->edit)return false;SetWindowTextW(session->edit,L"second");
+    auto second_press=[&](int x,int y){auto pos=MAKELPARAM(x,y);SendMessageW(window,WM_LBUTTONDBLCLK,MK_LBUTTON,pos);SendMessageW(window,WM_LBUTTONUP,0,pos);};
+    click(115,96);if(session->edit||session->active!=0||session->document->items.size()!=2)return false;
+    second_press(115,96);if(!session->edit||session->edit_index!=0)return false;
+    commit_text(*session);
+    if(!session->document->undo()||session->document->items.size()!=1)return false;
+    click(115,96);if(session->edit||session->active!=0)return false;
+    second_press(115,96);if(!session->edit||session->edit_index!=0)return false;
+    SetWindowTextW(session->edit,L"Erase after inline text");capture_command(uintptr_t(window),CaptureSelectTool,int(Tool::eraser),nullptr);if(session->edit||session->document->items.size()!=1||session->tool!=Tool::eraser||!session->selected)return false;
     SendMessageW(window,WM_RBUTTONUP,0,0);if(!session||session->selected||session->document)return false;SendMessageW(window,WM_RBUTTONUP,0,0);return !session&&!IsWindow(window);
 }
 bool lb::capture::coordinate_tests(){
@@ -855,7 +1217,7 @@ bool lb::capture::wheel_tests(){
     surface.tool=Tool::text;surface.style.font_size=20;start_text(surface,{40,210});if(!surface.edit)return false;SetWindowTextW(surface.edit,L"typing");SendMessageW(surface.edit,EM_SETSEL,3,3);spin({60,220},120);DWORD a{},b{};SendMessageW(surface.edit,EM_GETSEL,WPARAM(&a),LPARAM(&b));if(!surface.edit||surface.style.font_size!=22||a!=3||b!=3)return false;commit_text(surface);
     auto count=surface.document->items.size(),history=surface.document->history().past.size();start_text(surface,{300,250});surface.style.bold=true;change_style(surface);SetWindowTextW(surface.edit,L"  ");commit_text(surface);if(surface.document->items.size()!=count||surface.document->history().past.size()!=history)return false;
     surface.tool=Tool::rectangle;mouse_down(surface,from_document(surface,{250,30}));mouse_up(surface);if(surface.document->items.size()!=count||surface.document->history().past.size()!=history)return false;
-    surface.tool=Tool::text;auto& text=surface.document->items.back();auto before=text.points[0];auto client=from_document(surface,{before.x+2,before.y+2});mouse_down(surface,client);mouse_move(surface,{client.x+1,client.y+1});mouse_up(surface);if(text.points[0].x!=before.x||text.points[0].y!=before.y||surface.document->history().past.size()!=history)return false;
+    surface.tool=Tool::text;auto& text=surface.document->items.back();auto before=text.points[0];auto client=from_document(surface,{before.x+2,before.y+2});mouse_down(surface,client);mouse_move(surface,{client.x+1,client.y+1});mouse_up(surface);if(surface.edit||text.points[0].x!=before.x||text.points[0].y!=before.y||surface.document->history().past.size()!=history)return false;
     mouse_down(surface,client);mouse_move(surface,{-300,-300});mouse_up(surface);if(text.points[0].x<0||text.points[0].y<0)return false;
     Annotation marker;marker.tool=Tool::sequence;marker.style.number=9876;surface.document->checkpoint();surface.document->items.push_back(marker);surface.document->finish_edit();if(next_number(*surface.document)!=9876)return false;surface.document->undo();if(next_number(*surface.document)!=1)return false;surface.document->redo();if(next_number(*surface.document)!=9876)return false;
     return stepped_size(9,1,text_sizes)==10&&stepped_size(9,-1,text_sizes)==8&&stepped_size(22,1,number_sizes)==26&&stepped_size(80,3,stroke_sizes)==80;
@@ -927,6 +1289,20 @@ bool capture_pin_tests(){
     // Cropping is only a source view and a history entry. It neither flattens
     // annotations nor allocates an original-image copy for each undo step.
     pin_crop_begin(*surface);surface->crop_selection={40,30,280,180};if(!pin_crop_apply(*surface)||surface->cropping||!surface->editing)return false;
+    {
+        auto& doc=*surface->document;doc.ocr_ticket=55;int boxes[]={2,3,30,20,50,70,85,90};
+        if(!capture_redact(55,boxes,2)||capture_redact(55,boxes,2)||doc.items.back().bounds().left!=90||
+            doc.items.back().bounds().top!=100||!doc.undo())return false;
+        surface->targets={{60,50,105,100}};surface->correction={};int dx=0,dy=0;
+        snap(*surface,{59,49,79,69},dx,dy);if(GetKeyState(VK_MENU)>=0&&(dx!=1||dy!=1))return false;
+        surface->targets.clear();surface->guide={-1,-1};surface->correction={};
+        Annotation a;a.tool=Tool::rectangle;a.points={{65,70},{80,85}};doc.items.push_back(a);surface->active=int(doc.items.size()-1);
+        if(!nudge(*surface,VK_RIGHT)||doc.items.back().bounds().left<=65||!doc.undo()||doc.items.back()!=a)return false;
+        doc.items.pop_back();doc.changed();surface->active=-1;
+        Styles saved=surface->group_styles;saved[1].color=RGB(1,2,3);saved[3].font=L"测试 Font";saved[3].bold=true;
+        if(!save_styles(saved,127))return false;Styles restored;load_styles(restored);
+        if(saved!=restored||!save_styles(surface->group_styles,127))return false;
+    }
     auto clipped=source_view(*surface);if(clipped.left!=40||clipped.top!=30||clipped.right!=280||clipped.bottom!=180||surface->document->width!=400)return false;
     viewport=image_viewport(*surface);auto origin=to_document(*surface,{viewport.left,viewport.top});if(origin.x!=40||origin.y!=30)return false;
     unique_gdi<HBITMAP> exported;auto rendered=render_result(*surface,exported);BITMAP metadata{};if(!GetObjectW(rendered,sizeof metadata,&metadata)||metadata.bmWidth!=240||metadata.bmHeight!=150)return false;

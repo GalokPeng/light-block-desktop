@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <wchar.h>
-enum { LB_STUDIO_UI_ABI=1 };
+enum { LB_STUDIO_UI_ABI=3 };
 struct UiStudioState {
     uint32_t serial;
     int phase,progress,width,height;
@@ -20,4 +20,6 @@ struct UiStudioApi {
     int (*open)(wchar_t const*);
     int (*export_file)(UiStudioExport const*);
     void (*cancel)();
+    int (*in_use)(wchar_t const*);
+    int (*resume)(wchar_t const*);
 };

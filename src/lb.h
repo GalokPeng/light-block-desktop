@@ -83,7 +83,7 @@ struct Image {
     size_t bytes{},scratch_capacity{},backup_capacity{};
     BOOL gif{};
 };
-struct Item { wchar_t path[LB_PATH], title[160]; MediaKind kind; HBITMAP thumb;int builtin; };
+struct Item { std::wstring path, title; MediaKind kind{}; HBITMAP thumb{};int builtin{-1}; };
 struct Player {
     lb::unique_handle process,job;
     DWORD pid, token;

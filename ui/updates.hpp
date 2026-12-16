@@ -21,16 +21,25 @@ private:
         return GetCurrentPackageFullName(&length,nullptr)==ERROR_INSUFFICIENT_BUFFER;
     }
     bool store_managed_=packaged_process();
+    int storeFailures_{};
+    void store_result(int available){
+        phase_=available<0?Phase::Error:available==0?Phase::Latest:Phase::Available;
+        if(available>=0){storeFailures_=0;checked_=QDateTime::currentDateTimeUtc();return;}
+        // Failed calls never consume the one-hour successful-check window.
+        int attempt=++storeFailures_;
+        QTimer::singleShot(attempt==1?15000:attempt==2?60000:300000,this,[this,attempt]{
+            if(store_updates()&&phase_==Phase::Error&&storeFailures_==attempt)store_check(true);
+        });
+    }
     void store_check(bool force){
-        if(phase_==Phase::Checking||(!force&&checked_.isValid()&&checked_.secsTo(QDateTime::currentDateTimeUtc())<3600))return;
+        if(phase_==Phase::Checking||(!force&&phase_!=Phase::Error&&checked_.isValid()&&checked_.secsTo(QDateTime::currentDateTimeUtc())<3600))return;
         auto ext=api.extension?static_cast<UiPlusApi const*>(api.extension(8)):nullptr;
         if(!ext||ext->version!=LB_PLUS_ABI||ext->size<sizeof(UiPlusApi)||!ext->store_update){phase_=Phase::Error;return;}
         phase_=Phase::Checking;
         auto worker=new QFutureWatcher<int>(this);
         connect(worker,&QFutureWatcher<int>::finished,this,[this,worker]{
             int available=worker->result();worker->deleteLater();
-            phase_=available<0?Phase::Error:available==0?Phase::Latest:Phase::Available;
-            checked_=QDateTime::currentDateTimeUtc();
+            store_result(available);
         });
         worker->setFuture(QtConcurrent::run([ext]{return ext->store_update();}));
     }
@@ -154,13 +163,24 @@ public:
         if(phase_==Phase::Latest)return ui::tr("已是最新","Up to date");
         if(phase_==Phase::Available)return ui::tr("有更新","Update ready");
         if(phase_==Phase::Checking)return ui::tr("检查中…","Checking…");
-        return ui::tr("商店更新","Store updates");
+        if(phase_==Phase::Error)return ui::tr("检查失败","Check failed");
+        return ui::tr("未检查","Not checked");
     }if(LB_PREVIEW_BUILD&&!fixture_)return ui::tr("测试版说明","Preview information");switch(phase_){case Phase::Checking:return ui::tr("正在检查更新…","Checking for updates…");case Phase::Latest:return ui::tr("已是最新版本","Up to date");case Phase::Available:return ui::tr("更新至 ","Update to ")+release_.tag;case Phase::Downloading:return ui::tr("更新下载 %1%","Downloading %1%").arg(total_?std::min<qint64>(100,received_*100/total_):0);case Phase::Preparing:return ui::tr("正在准备安装…","Preparing update…");case Phase::Installing:return ui::tr("正在退出并更新…","Closing to update…");case Phase::Error:return ui::tr("检查更新 · 重试","Check updates · Retry");default:return ui::tr("检查更新","Check for updates");}}
-    QString tooltip()const{if(store_updates())return ui::tr("打开 Microsoft Store 更新页面","Open updates in Microsoft Store");if(LB_PREVIEW_BUILD&&!fixture_)return ui::tr("测试版不参与正式版自动更新","Preview builds do not participate in stable updates");return !error_.isEmpty()?error_:phase_==Phase::Downloading?ui::tr("来源：%1 · 点击取消","Source: %1 · Click to cancel").arg(source_):ui::tr("从官方发布检查并安装更新","Check and install an official update");}
+    QString tooltip()const{if(store_updates()){
+        auto hint=ui::tr("打开 Microsoft Store 更新页面","Open updates in Microsoft Store");
+        if(phase_==Phase::Error)hint+="\n"+ui::tr("暂时无法连接商店，将自动重试。","Store unavailable. Will retry automatically.");
+        if(checked_.isValid())hint+="\n"+ui::tr("上次成功检查 · ","Last successful check · ")+checked_.toLocalTime().toString("MM-dd HH:mm");
+        return hint;
+    }if(LB_PREVIEW_BUILD&&!fixture_)return ui::tr("测试版不参与正式版自动更新","Preview builds do not participate in stable updates");return !error_.isEmpty()?error_:phase_==Phase::Downloading?ui::tr("来源：%1 · 点击取消","Source: %1 · Click to cancel").arg(source_):ui::tr("从官方发布检查并安装更新","Check and install an official update");}
     bool enabled()const{return phase_!=Phase::Checking&&phase_!=Phase::Preparing&&phase_!=Phase::Installing;}
     static bool tests(QString const& directory) {
         if(!QDir().mkpath(directory))return false;QJsonObject result;Release out;
-        UpdateService store;store.store_managed_=true;store.phase_=Phase::Latest;
+        UpdateService store;store.store_managed_=true;
+        auto idleText=store.text();store.store_result(-1);
+        bool failed=store.text()!=idleText&&!store.checked_.isValid();
+        store.store_result(0);auto last=store.checked_;store.store_result(-1);
+        result["store_failure_preserves_last_success"]=failed&&last.isValid()&&store.checked_==last;
+        store.store_result(0);
         bool latest=store.text()==ui::tr("已是最新","Up to date");store.phase_=Phase::Available;
         result["store_channel_delegates_updates"]=latest&&!store.reply_&&store.text()==ui::tr("有更新","Update ready")&&store.tooltip().contains("Microsoft Store");
         UpdateService production;if(LB_PREVIEW_BUILD)production.check(true);result["preview_no_update_request"]=!LB_PREVIEW_BUILD||(production.phase_==Phase::Idle&&!production.reply_);

@@ -14,6 +14,8 @@ struct Control {
     LONG expand_work_area,auto_hide;
 };
 void configure();
+void retry_restore();
+int restore_status();
 bool has_session();
 bool transition_tests();
 bool shutdown_tests();

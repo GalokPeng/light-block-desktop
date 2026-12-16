@@ -1,7 +1,7 @@
 #include "timeline.hpp"
 namespace lb {
 namespace {
-struct Control { Timeline *model{};UINT change{};bool dragging{}; };
+struct Control { Timeline *model{};UINT change{};bool dragging{};int grab{}; };
 LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     auto control=reinterpret_cast<Control*>(GetWindowLongPtrW(window,GWLP_USERDATA));
     if(message==WM_NCCREATE) { auto create=reinterpret_cast<CREATESTRUCTW*>(lp);control=static_cast<Control*>(create->lpCreateParams);SetWindowLongPtrW(window,GWLP_USERDATA,LPARAM(control)); }
@@ -21,10 +21,12 @@ LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         draw_text(dc,label,RECT{12,40,bounds.right-12,66},g_app.small,RGB(229,237,246),DT_CENTER|DT_SINGLELINE);EndPaint(window,&ps);return 0;
     }
     case WM_LBUTTONDOWN: {
-        int x=GET_X_LPARAM(lp),start=abs(x-model.x(model.first,bounds.right)),end=abs(x-model.x(model.last,bounds.right));model.active=std::min(start,end)<=12?(start<=end?Timeline::Handle::start:Timeline::Handle::end):Timeline::Handle::play;model.apply(model.frame_at(x,bounds.right));control->dragging=true;SetFocus(window);SetCapture(window);changed();return 0;
+        int x=GET_X_LPARAM(lp),start=abs(x-model.x(model.first,bounds.right)),end=abs(x-model.x(model.last,bounds.right));int y=GET_Y_LPARAM(lp);model.active=y>=11&&y<35&&std::min(start,end)<=5?(start<=end?Timeline::Handle::start:Timeline::Handle::end):Timeline::Handle::play;control->grab=model.active==Timeline::Handle::play?0:x-model.x(model.active==Timeline::Handle::start?model.first:model.last,bounds.right);
+        model.apply(model.frame_at(x-control->grab,bounds.right));control->dragging=true;SetFocus(window);SetCapture(window);changed();return 0;
     }
-    case WM_MOUSEMOVE:if(control->dragging) { model.apply(model.frame_at(GET_X_LPARAM(lp),bounds.right));changed(); }return 0;
-    case WM_LBUTTONUP:control->dragging=false;ReleaseCapture();return 0;
+    case WM_MOUSEMOVE:if(control->dragging) { model.apply(model.frame_at(GET_X_LPARAM(lp)-control->grab,bounds.right));changed(); }return 0;
+    case WM_LBUTTONUP:if(control->dragging){model.apply(model.frame_at(GET_X_LPARAM(lp)-control->grab,bounds.right));control->dragging=false;ReleaseCapture();changed();}return 0;
+    case WM_CAPTURECHANGED:if(control->dragging){control->dragging=false;changed();}return 0;
     case WM_KEYDOWN:if(wp==VK_LEFT||wp==VK_RIGHT) { model.step(wp==VK_RIGHT,GetKeyState(VK_SHIFT)<0);changed(); }return 0;
     case WM_DESTROY:delete control;SetWindowLongPtrW(window,GWLP_USERDATA,0);return 0;
     }return DefWindowProcW(window,message,wp,lp);

@@ -8,7 +8,7 @@ namespace lb::frontend {
 bool initialize(bool visible);
 int restore_profile();
 void schedule_backup();
-bool recognize(HBITMAP bitmap);
+bool recognize(HBITMAP bitmap,uint64_t ticket,int redact);
 bool folder_preview(wchar_t const* path);
 bool active();
 int run();

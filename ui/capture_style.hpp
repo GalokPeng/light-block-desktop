@@ -196,6 +196,18 @@ inline QToolButton* button(QString key,QString tooltip,QWidget* parent=nullptr,b
 inline QFrame* divider(QWidget* parent=nullptr) {
     auto item=new QFrame(parent);item->setObjectName(QStringLiteral("toolDivider"));item->setFixedSize(1,20);return item;
 }
+inline void customSwatch(QToolButton* button,QColor selected) {
+    if(button->property("wheelColor")==selected)return;
+    button->setProperty("wheelColor",selected);
+    QPixmap wheel(96,96);wheel.fill(Qt::transparent);
+    QPainter painter(&wheel);painter.setRenderHint(QPainter::Antialiasing);
+    QConicalGradient hues(48,48,90);
+    for(int k=0;k<=12;++k)hues.setColorAt(k/12.,QColor::fromHsv((k*30)%360,206,255));
+    painter.setPen(Qt::NoPen);painter.setBrush(hues);painter.drawEllipse(QRectF(3,3,90,90));
+    painter.setPen(QPen(QColor(255,255,255,230),4));painter.setBrush(selected);painter.drawEllipse(QRectF(26,26,44,44));painter.end();
+    button->setStyleSheet("QToolButton{padding:0;border:0;border-radius:7px;background:transparent;}QToolButton:hover{background:#404954;}");
+    button->setIconSize(QSize(24,24));button->setIcon(QIcon(wheel));
+}
 inline void setSwatch(QToolButton* button,QColor color,bool selected=false,bool custom=false) {
     button->setStyleSheet(QStringLiteral("QToolButton { background:%1; border:%2px solid %3; border-radius:%4px; padding:0; } QToolButton:hover { border-color:#c4dafd; }")
         .arg(color.name(QColor::HexRgb)).arg(selected||custom?2:1).arg(selected||custom?QStringLiteral("#81acff"):QStringLiteral("#596472")).arg(custom?6:5));

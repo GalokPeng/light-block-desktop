@@ -1,3 +1,18 @@
+# v2.3.0 · 录屏草稿、截图打码与桌面整理 / Recording drafts, screenshot redaction and desktop organization
+
+- 关闭录屏预览后，可从「截屏 → 媒体工作台 → 草稿箱」继续编辑，保留时间范围、画面裁剪、标注和播放位置。草稿依赖原录屏。新增磁盘空间预警，优化计时、进度跳转和置顶预览。
+- 截图文字可原位输入，双击再次编辑。新增自定义颜色、样式记忆、方向键微调和对齐参考线。马赛克工具可在本机识别手机号、邮箱和证件号，支持勾选遮挡和整批撤销。分享前请核对结果。
+- 壁纸新增收藏夹、最近使用和自定义合集，可关联轮播。优化大型图库内存占用、批量导入、下载续传和压缩替换校验。
+- 收纳支持按文件名、类型和修改时间分组，先预演再应用，可撤销。美化方案可保存任务栏、收纳、指针、粒子和配色。优化多屏布局与任务栏恢复。
+- 快速启动支持拼音首字母、别名、关键词和常用排序。便签新增待办清单、专注计时和稍后提醒。文件工作台可保存批量改名预设。
+- 新增剪贴板严格隐私模式、备份状态和恢复预览。改进商店更新检测、便签搜索和性能采样。
+- Resume a recording in Capture → Media studio → Drafts. Keep the source video to restore trims, crops, annotations and playback position. Recording also gains disk space warnings and improved timing, seeking and pinned playback.
+- Edit text in place, save styles, pick custom colors, and align annotations with guides or arrow keys. Under Mosaic, use local OCR to mask selected phone numbers, emails and ID numbers. Review the result before sharing.
+- Mark favorite wallpapers, revisit recent choices and link collections to rotation. Improved library memory use, batch imports, download recovery and compressed file replacement.
+- Preview and undo organizer rules based on names, file types and modification dates. Save appearance presets for the taskbar, organizer, pointer, particles and colors. Improved multi-monitor layout and taskbar recovery.
+- Find apps with pinyin initials, aliases, keywords and usage ranking. Connect note checklists to focus sessions and reminders. Save batch rename presets in File workbench.
+- Added strict clipboard privacy, backup status and restore previews. Improved Store update checks, note search and performance sampling.
+
 # v2.2.0 · 壁纸轮播、图库整理与桌面工具 / Wallpaper rotation, library and desktop tools
 
 - 壁纸支持顺序、随机和昼夜轮播。静态图、GIF 和视频可以组合播放，也可以在缩略图中勾选指定壁纸。

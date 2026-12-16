@@ -55,7 +55,7 @@ inline void pickRotation(QWidget* pick,QString title,QString key){
     list->setResizeMode(QListView::Adjust);list->setGridSize({184,133});list->setUniformItemSizes(true);list->setMouseTracking(true);
     list->setItemDelegate(new RotationTile(list));list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     auto json=read();auto names=json["wallpaperNames"].toObject();
-    auto paths=json[key].toString().split('\n',Qt::SkipEmptyParts);QSet<QString> selected(paths.begin(),paths.end());
+    auto paths=selectionIds(json[key].toString());QSet<QString> selected(paths.begin(),paths.end());
     UiState snapshot{};api.state(&snapshot);
     for(int i=0;i<snapshot.count;++i){
         UiItem item{};if(!api.item(i,&item))continue;
@@ -63,7 +63,7 @@ inline void pickRotation(QWidget* pick,QString title,QString key){
         auto check=new QListWidgetItem(name,list);
         check->setData(Qt::UserRole,path);check->setData(Qt::UserRole+1,i);
         check->setData(Qt::UserRole+2,item.kind==0?tr("静态","Image"):item.kind==1?QString("GIF"):tr("视频","Video"));
-        check->setToolTip(name+"\n"+path);check->setCheckState(selected.contains(path)?Qt::Checked:Qt::Unchecked);
+        check->setToolTip(name+"\n"+path);check->setCheckState(selected.contains(assetId(path))?Qt::Checked:Qt::Unchecked);
     }
     auto count=label("","muted",true);v->addWidget(count);
     auto refresh=[=]{
@@ -78,6 +78,6 @@ inline void pickRotation(QWidget* pick,QString title,QString key){
         UiState snap{};api.state(&snap);if(rev!=snap.thumbnail_revision){rev=snap.thumbnail_revision;list->viewport()->update();}
     });timer.start();
     if(choose.exec()!=QDialog::Accepted)return;
-    QStringList files;for(int i=0;i<list->count();++i)if(list->item(i)->checkState()==Qt::Checked)files<<list->item(i)->data(Qt::UserRole).toString();
-    put(key,files.join('\n'),718);
+    QStringList files;for(int i=0;i<list->count();++i)if(list->item(i)->checkState()==Qt::Checked)files<<assetId(list->item(i)->data(Qt::UserRole).toString());
+    auto prefs=read();if(key=="rotationSet")prefs.remove("albumLink");prefs[key]=files.join('\n');save(prefs,718);
 }

@@ -33,7 +33,7 @@ if ($rebuildPch) {
     if ($LASTEXITCODE -ne 0) { throw 'C++ precompiled header failed.' }
     Set-Content -LiteralPath $signatureFile -Value $signature -Encoding utf8
 }
-$headers = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -File | Where-Object Extension -In '.h','.hpp')
+$headers = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -File | Where-Object Extension -In '.h','.hpp','.inc')
 $headerStamp = ($headers | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
 $runtimeStamp = (Get-Item -LiteralPath (Join-Path $build 'runtime_identity.hpp')).LastWriteTimeUtc
 $objects = @()
@@ -65,7 +65,13 @@ for ($attempt=0; $attempt -lt 10; $attempt++) {
     }
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $dist 'assets') | Out-Null
-Get-ChildItem -LiteralPath (Join-Path $root 'assets') -File | Copy-Item -Destination (Join-Path $dist 'assets') -Force
+# A local preview can keep a bundled GIF open. Leave identical assets in place.
+foreach ($asset in (Get-ChildItem -LiteralPath (Join-Path $root 'assets') -File)) {
+    $target = Join-Path (Join-Path $dist 'assets') $asset.Name
+    if (!(Test-Path -LiteralPath $target) -or (Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $asset.FullName).Hash) {
+        Copy-Item -LiteralPath $asset.FullName -Destination $target -Force
+    }
+}
 $cursorSource = Join-Path $root 'assets/cursors'
 $cursorDestination = Join-Path $dist 'assets/cursors'
 New-Item -ItemType Directory -Force -Path $cursorDestination | Out-Null

@@ -169,7 +169,7 @@ void start_worker() {
                     if(job.action!=Action::edit&&!store) store.emplace(directory()/L"history.sqlite3");
                     if(store&&GetTickCount64()>=prune_at){store->prune();prune_at=GetTickCount64()+900000;}
                     if(job.action==Action::edit) snapshot(job.sequence,&reply.bitmap);
-                    else if(job.action==Action::capture) { auto item=snapshot(job.sequence);if(item&&lb::prefs::clipboard_allowed(GetClipboardOwner())&&!store->add(*item)) throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA)); }
+                    else if(job.action==Action::capture) { auto item=snapshot(job.sequence);if(item&&GetClipboardSequenceNumber()==job.sequence&&lb::prefs::clipboard_allowed(GetClipboardOwner())&&!store->add(*item)) throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA)); }
                     else if(job.action==Action::pin) store->toggle_pin(job.id);
                     else if(job.action==Action::remove) store->remove(job.id);else if(job.action==Action::clear) store->clear();
                     else if(job.action==Action::copy||job.action==Action::preview||job.action==Action::inspect) { reply.copied=store->get(job.id);reply.copy=job.action==Action::copy;reply.preview=job.action==Action::preview;if(job.action!=Action::inspect&&reply.copied&&reply.copied->kind) reply.bitmap=decode(reply.copied->image); }

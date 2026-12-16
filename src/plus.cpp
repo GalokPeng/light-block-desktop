@@ -58,7 +58,7 @@ int recognize(unsigned char const* data,int width,int height,int lang,wchar_t* o
         using namespace Media::Ocr;
         auto engine=lang==0?OcrEngine::TryCreateFromUserProfileLanguages():
             OcrEngine::TryCreateFromLanguage(Globalization::Language(lang==1?L"zh-Hans":L"en-US"));
-        if(!engine&&lang==2){
+        if(!engine&&(lang==2||lang==4)){
             engine=OcrEngine::TryCreateFromUserProfileLanguages();
             if(engine)status=2;
         }
@@ -68,6 +68,15 @@ int recognize(unsigned char const* data,int width,int height,int lang,wchar_t* o
             auto bitmap=Graphics::Imaging::SoftwareBitmap::CreateCopyFromBuffer(bytes.DetachBuffer(),Graphics::Imaging::BitmapPixelFormat::Gray8,width,height);
             auto cjk=[](wchar_t ch){return (ch>=0x3400&&ch<=0x9fff)||(ch>=0x3000&&ch<=0x303f)||(ch>=0xff01&&ch<=0xff1f);};
             for(auto const& line:engine.RecognizeAsync(bitmap).get().Lines()){
+                if(lang==4){
+                    for(auto const& word:line.Words()){
+                        auto b=word.BoundingRect();
+                        auto label=word.Text();
+                        text+=std::to_wstring(int(b.X))+L"\t"+std::to_wstring(int(b.Y))+L"\t"+
+                            std::to_wstring(int(b.X+b.Width+1))+L"\t"+std::to_wstring(int(b.Y+b.Height+1))+L"\t"+label.c_str()+L"\n";
+                    }
+                    text+=L"\n";continue;
+                }
                 auto value=line.Text();std::wstring_view view(value);
                 for(size_t n=0;n<view.size();++n){
                     if(view[n]==L' '&&n&&n+1<view.size()&&cjk(view[n-1])&&cjk(view[n+1]))continue;
@@ -96,4 +105,4 @@ int status(){
         (g_app.settings.taskbar_enabled?8:0)|(g_app.settings.clipboard_enabled?16:0)|(lb::organizer::has_session()?32:0)|(lb::taskbar::has_session()?64:0);
 }
 }
-UiPlusApi const* plus_api(){static UiPlusApi const api{LB_PLUS_ABI,sizeof(UiPlusApi),runtime,devices,recognize,status,store_update,finish_conversion};return &api;}
+UiPlusApi const* plus_api(){static UiPlusApi const api{LB_PLUS_ABI,sizeof(UiPlusApi),runtime,devices,recognize,status,store_update,finish_conversion,import_report,retire_conversion,lb::taskbar::restore_status,appearance_settings,[]()->wchar_t const*{return g_app.settings.active_path;},lb::organizer::rule_operation,capture_redact};return &api;}

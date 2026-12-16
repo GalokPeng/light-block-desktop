@@ -210,6 +210,10 @@ static LRESULT CALLBACK worker_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
     case WM_LB_VIDEO:
         if(wp==MF_MEDIA_ENGINE_EVENT_CANPLAY) { video_resize(w);if(!w->paused && !w->auto_paused) w->engine->Play(); }
         else if(wp==MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY || wp==MF_MEDIA_ENGINE_EVENT_PLAYING) { video_resize(w);ready(w); }
+        else if(wp==MF_MEDIA_ENGINE_EVENT_SEEKED&&w->embed&&w->engine) {
+            double seconds=w->engine->GetCurrentTime();
+            if(std::isfinite(seconds)&&seconds>=0)PostMessageW(w->owner,WM_LB_POSITION,w->token,LPARAM(int64_t(seconds*1000)));
+        }
         else if(wp==MF_MEDIA_ENGINE_EVENT_ERROR) {
             IMFMediaError *error=NULL;w->error=E_FAIL;
             if(w->engine && SUCCEEDED(w->engine->GetError(&error)) && error) { w->error=error->GetExtendedErrorCode();if(SUCCEEDED(w->error)) w->error=E_FAIL;error->Release(); }
@@ -363,7 +367,8 @@ int worker_main(int argc,wchar_t **argv) {
         DestroyWindow(w->window);
     } else {
         if(!w->hidden_probe) ShowWindow(w->window,SW_SHOWNOACTIVATE);
-        SetTimer(w->window,2,500,NULL);
+        wchar_t owner_type[96]{};if(w->embed)GetClassNameW(w->owner,owner_type,96);
+        SetTimer(w->window,2,!wcscmp(owner_type,L"LightBlockDesktopNative.RecordingFrame")?100:500,NULL);
         if(w->report) SetTimer(w->window,3,4200,NULL);
         if(w->kind!=MEDIA_VIDEO) {w->frame_due=lb::next_frame_due(GetTickCount64(),w->image.delay);image_frame(w);}
     }

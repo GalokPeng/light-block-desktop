@@ -20,7 +20,7 @@ public:
     std::wstring error_text() const;
     std::vector<std::filesystem::path> paths() const;
 };
-HRESULT mux(std::filesystem::path const& video,std::vector<std::filesystem::path> const& tracks,std::filesystem::path const& output,int64_t duration_us,bool lossless,media::Control& control);
+HRESULT mux(std::filesystem::path const& video,std::vector<std::filesystem::path> const& tracks,std::filesystem::path const& output,int64_t duration_us,bool lossless,media::Control& control,int64_t offset_us=0);
 bool tests(std::filesystem::path const& directory);
 bool lifetime_tests(std::filesystem::path const& directory);
 void cleanup_abandoned(std::filesystem::path const& directory);

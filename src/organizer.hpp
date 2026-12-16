@@ -1,3 +1,4 @@
+#include <map>
 #pragma once
 #include "lb.h"
 #include <chrono>
@@ -61,7 +62,11 @@ public:
     Group& create_group(std::wstring name);
     std::vector<size_t> view(int order,std::wstring const& query,std::wstring const& group={}) const;
     size_t collect_due(std::chrono::steady_clock::time_point now);
-    std::wstring classify(std::wstring const& path,bool directory,bool system=false) const;
+    std::wstring classify(std::wstring const& path,bool directory,bool system=false,uint64_t modified=0) const;
+    std::wstring matched_rule(std::wstring const& path,uint64_t modified)const;
+    using Plan=std::map<std::wstring,std::pair<std::wstring,std::wstring>>;
+    Plan plan_rules() const;
+    bool apply_rules(Plan const& plan);
 };
 bool configure(bool preview=false);
 bool has_session();
@@ -81,6 +86,7 @@ bool entry_tests(std::wstring const& directory);
 bool interaction_tests(std::wstring const& directory);
 bool surface_tests(std::wstring const& directory);
 bool arrival_tests(std::wstring const& directory);
+int rule_operation(int,wchar_t*,unsigned);
 int settings_group(int index,UiGroup* out);
 int settings_group_action(int action,wchar_t const* group,wchar_t const* argument,int value);
 bool settings_group_tests(std::wstring const& directory);

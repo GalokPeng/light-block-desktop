@@ -201,11 +201,12 @@ bool lifetime_tests(std::filesystem::path const& directory){
         auto owned=weak.lock();SetEvent(latch->get());if(!owned||WaitForSingleObject(owned->done.get(),2000)!=WAIT_OBJECT_0||!std::filesystem::exists(folder/L"late-owned-write.txt"))return false;owned.reset();auto deadline=GetTickCount64()+1000;while(!weak.expired()&&GetTickCount64()<deadline)Sleep(1);if(!weak.expired())return false;
     }return true;}catch(...){return false;}
 }
-HRESULT mux(std::filesystem::path const& video,std::vector<std::filesystem::path> const& tracks,std::filesystem::path const& output,int64_t duration_us,bool lossless,media::Control& control){
+HRESULT mux(std::filesystem::path const& video,std::vector<std::filesystem::path> const& tracks,std::filesystem::path const& output,int64_t duration_us,bool lossless,media::Control& control,int64_t offset_us){
     if(tracks.empty()||tracks.size()>2||duration_us<=0)return E_INVALIDARG;
     auto partial=output;partial+=L".partial";auto log=output;log+=L".log";scope_exit cleanup([&]{std::error_code e;std::filesystem::remove(partial,e);std::filesystem::remove(log,e);});
     std::vector<std::wstring> args{L"-i",video.wstring()};for(auto const& file:tracks)args.insert(args.end(),{L"-i",file.wstring()});
-    std::wstring filter;for(size_t n=0;n<tracks.size();++n)filter+=L"["+std::to_wstring(n+1)+L":a]aresample=48000,asetpts=PTS-STARTPTS[a"+std::to_wstring(n)+L"];";
+    auto trim=L"atrim=start_sample="+std::to_wstring(std::clamp<int64_t>(offset_us,0,5000000)*48/1000)+L",";
+    std::wstring filter;for(size_t n=0;n<tracks.size();++n)filter+=L"["+std::to_wstring(n+1)+L":a]aresample=48000,"+trim+L"asetpts=PTS-STARTPTS[a"+std::to_wstring(n)+L"];";
     filter+=tracks.size()==2?L"[a0][a1]amix=inputs=2:duration=longest:normalize=1,apad[outa]":L"[a0]apad[outa]";
     wchar_t duration[40];StringCchPrintfW(duration,40,L"%.6f",duration_us/1000000.);
     args.insert(args.end(),{L"-filter_complex_threads",L"1",L"-filter_complex",filter,L"-map",L"0:v:0",L"-map",L"[outa]",L"-c:v",L"copy",L"-c:a",lossless?L"flac":L"aac",L"-ac",L"2",L"-t",duration});

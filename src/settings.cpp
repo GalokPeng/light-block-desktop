@@ -361,3 +361,43 @@ bool settings_runtime_tests(){
     StringCchCopyW(g_app.wallpaper.pending_path,LB_PATH,L"fixture.gif");g_app.settings.wallpaper_sound=1;apply_wallpaper_audio();
     return g_app.wallpaper.muted&&!PeekMessageW(&message,sink,WM_LB_CONTROL,WM_LB_CONTROL,PM_REMOVE);
 }
+
+// Version 1 layout is independent of the display order in the settings page.
+int appearance_settings(int* values,unsigned capacity,int write){
+    constexpr size_t fields[]={
+#define LOOK(k) offsetof(Settings,k)
+        LOOK(organizer_enabled),LOOK(organizer_alignment),LOOK(organizer_view),LOOK(organizer_icon_size),
+        LOOK(organizer_glass),LOOK(organizer_opacity),LOOK(organizer_color),LOOK(icon_color),LOOK(icon_opacity),
+        LOOK(taskbar_enabled),LOOK(taskbar_radius),LOOK(taskbar_opacity),LOOK(taskbar_color),
+        LOOK(taskbar_expand_work_area),LOOK(taskbar_auto_hide),LOOK(cursor_theme),LOOK(cursor_scale),
+        LOOK(cursor_color),LOOK(cursor_particles),LOOK(particle_style),LOOK(particle_color)
+#undef LOOK
+    };
+    if(!values||capacity<ARRAYSIZE(fields)||(write&&g_app.close_requested))return 0;
+    auto before=g_app.settings,next=before;
+    for(unsigned i=0;i<ARRAYSIZE(fields);++i){
+        auto ptr=reinterpret_cast<BYTE*>(&next)+fields[i];
+        if(!write){memcpy(values+i,ptr,sizeof(int));continue;}
+        auto opt=std::find_if(std::begin(options),std::end(options),[&](auto const& o){return o.offset==fields[i];});
+        if(opt==std::end(options)||values[i]<opt->low||values[i]>opt->high)return 0;
+        memcpy(ptr,values+i,sizeof(int));
+    }
+    if(!write)return ARRAYSIZE(fields);
+    if(!memcmp(&next,&before,sizeof next))return 1;
+    auto busy=[](wchar_t const* name){lb::unique_handle h(CreateMutexW(nullptr,FALSE,name));return !h||GetLastError()==ERROR_ALREADY_EXISTS;};
+    if((next.taskbar_enabled&&!lb::taskbar::has_session()&&busy(L"Local\\Still.TaskbarStyle"))||
+       (next.organizer_enabled&&!lb::organizer::has_session()&&busy(L"Local\\Still.DesktopIconVisibility"))||
+       (next.cursor_theme&&!lb::pointer::has_session()&&busy(L"Local\\Qingkuai.PointerStyle")))return 0;
+    next.organizer_views[next.organizer_alignment]=next.organizer_view;
+    if(next.organizer_alignment!=before.organizer_alignment)next.organizer_custom_position=0;
+    auto apply=[]{
+        bool ok1=lb::organizer::configure()||!g_app.settings.organizer_enabled;
+        bool ok2=lb::pointer::configure()||!g_app.settings.cursor_theme;
+        bool ok3=lb::particles::configure()||!g_app.settings.cursor_particles;
+        return ok1&&ok2&&ok3;
+    };
+    g_app.settings=next;
+    if(!apply()||!save_config()){g_app.settings=before;apply();save_config();return 0;}
+    if(before.taskbar_enabled||next.taskbar_enabled)lb::taskbar::configure();
+    return 1;
+}

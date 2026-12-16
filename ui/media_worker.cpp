@@ -164,7 +164,9 @@ public:
             wts_=LoadLibraryExW(L"wtsapi32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
             if(wts_) {using Fn=BOOL(WINAPI*)(HWND,DWORD);auto fn=std::bit_cast<Fn>(GetProcAddress(wts_,"WTSRegisterSessionNotification"));if(fn) fn(handle_,0);}
         }
-        move_surface(true);sound(false);watch_.setInterval(250);QObject::connect(&watch_,&QTimer::timeout,this,[this]{watch();});watch_.start();
+        move_surface(true);sound(false);
+        wchar_t owner_type[96]{};if(request_.embed)GetClassNameW(HWND(request_.owner),owner_type,96);
+        watch_.setInterval(!wcscmp(owner_type,L"LightBlockDesktopNative.RecordingFrame")?100:250);QObject::connect(&watch_,&QTimer::timeout,this,[this]{watch();});watch_.start();
         player_.setSource(QUrl::fromLocalFile(QString::fromWCharArray(request_.path)));player_.play();
     }
     ~Surface() override {

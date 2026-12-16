@@ -29,6 +29,7 @@ void checkpoint(Sample const& sample){
        <<",\"parent_private\":"<<sample.parent.private_bytes<<",\"parent_handles\":"<<sample.parent.handles
        <<",\"parent_cpu_seconds\":"<<double(sample.parent.cpu_100ns-parent_cpu_baseline)/1e7
        <<",\"gdi\":"<<sample.parent.gdi<<",\"user\":"<<sample.parent.user
+       <<",\"playback_ready\":"<<int(ready_at&&requested&&phase>=0&&phase<12&&g_app.player.ready&&!g_app.player.closing)
        <<",\"child_pid\":"<<(g_app.player.process?g_app.player.pid:0)<<",\"failures\":"<<failures<<"}\n";
     auto line=out.str();DWORD written{};
     if(!WriteFile(file,line.data(),DWORD(line.size()),&written,nullptr)||written!=line.size())++failures;
@@ -74,6 +75,6 @@ void tick(){
     }
     if(!requested){wchar_t path[LB_PATH];auto full=std::filesystem::path(g_app.directory)/L"assets"/media[phase%3];StringCchCopyW(path,LB_PATH,full.c_str());player_preview_embed(path,g_app.window);requested=true;ready_at=0;phase_start=now;return;}
     if(g_app.player.failed||now-phase_start>18000){++failures;phase=12;player_stop_preview();return;}
-    if(g_app.player.ready&&!g_app.player.pending&&!g_app.player.closing){if(!ready_at){ready_at=now;++ready_count;}if(now-ready_at>=3000){++phase;requested=false;}}
+    if(g_app.player.ready&&!g_app.player.pending&&!g_app.player.closing){if(!ready_at){ready_at=now;++ready_count;if(soak_ms)checkpoint(sample);}if(now-ready_at>=3000){++phase;requested=false;}}
 }
 }

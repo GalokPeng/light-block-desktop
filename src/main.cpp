@@ -23,9 +23,12 @@
 #include "capture_gate.hpp"
 #include <commdlg.h>
 #include <map>
+#include <deque>
 
 struct Hit { RECT rect;int id; };
 static Hit hits[180];static UINT hit_count;static UINT taskbar_created;static std::atomic_bool cancel_import;static UINT grid_offset,hidden_builtins;
+static std::wstring retiring;
+static lb::unique_handle promoted_copy;
 static wchar_t removing[LB_PATH];static ULONGLONG remove_started;
 static bool desktop_menu_active{},fixture_mode{};
 static lb::capture::StartGate capture_gate;
@@ -71,7 +74,7 @@ static void bitmap_draw(HDC dc,HBITMAP bitmap,RECT r,BOOL fill) {
 static const wchar_t *item_title(UINT index) {
     static const wchar_t *zh[]={L"夜驰 · 城郊高速",L"银河 · 高山湖泊",L"山海 · 晨光海湾",L"海岸 · 雨夜弯道",L"流光 · GIF",L"律动 · 视频"};
     static const wchar_t *en[]={L"Night drive",L"Milky Way",L"Mountain bay",L"Rain coast",L"Star trail · GIF",L"Motion · Video"};
-    int builtin=g_app.items[index].builtin;return builtin>=0&&builtin<6?(g_app.english?en[builtin]:zh[builtin]):g_app.items[index].title;
+    int builtin=g_app.items[index].builtin;return builtin>=0&&builtin<6?(g_app.english?en[builtin]:zh[builtin]):g_app.items[index].title.c_str();
 }
 static const wchar_t *page_title() {
     const wchar_t *zh[]={L"让桌面，轻一点",L"随手可用的工具",L"关于轻块桌面",L"美化",L"设置",L"截屏"};
@@ -152,7 +155,7 @@ static void paint(HWND window) {
 static void add_item(const wchar_t *path,const wchar_t *title,HBITMAP thumbnail,int builtin=-1) {
     if(g_app.count>=LB_MAX_ITEMS) { if(thumbnail) DeleteObject(thumbnail);return; }
     g_app.items.emplace_back();Item *item=&g_app.items.back();
-    StringCchCopyW(item->path,LB_PATH,path);StringCchCopyW(item->title,160,title);item->kind=media_kind(path);item->thumb=thumbnail;item->builtin=builtin;
+    item->path=path;item->title=title;item->kind=media_kind(path);item->thumb=thumbnail;item->builtin=builtin;
     if(!thumbnail&&g_app.window) lb::thumbnails::request(path);
     ++g_app.count;++g_app.library_revision;
 }
@@ -166,7 +169,7 @@ static void load_library(void) {
     if(find!=INVALID_HANDLE_VALUE) { do { if((data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) || media_kind(data.cFileName)==MEDIA_UNKNOWN) continue;path_join(path,LB_PATH,directory,data.cFileName);auto name=data.cFileName;
         auto first=wcschr(name,L'-');if(first&&first!=name&&std::all_of(name,first,[](wchar_t c){return c>=L'0'&&c<=L'9';}))name=first+1;
         add_item(path,name,NULL); }while(FindNextFileW(find,&data));FindClose(find); }
-    Json migrated;path_join(index,LB_PATH,g_app.data,L"migrated-library.json");if(json_file(&migrated,index,16*1024*1024)){int entries=json_property(&migrated,0,"entries");if(entries>=0&&migrated.tokens[entries].type==JSON_ARRAY){std::map<std::wstring,std::wstring> titles;for(int at=entries+1;at<migrated.tokens[entries].next;at=migrated.tokens[at].next){wchar_t path_value[LB_PATH],title[160];if(json_string(&migrated,json_property(&migrated,at,"path"),path_value,LB_PATH)&&json_string(&migrated,json_property(&migrated,at,"title"),title,160))titles[path_value]=title;}for(auto& item:g_app.items)if(auto it=titles.find(item.path);it!=titles.end())StringCchCopyW(item.title,160,it->second.c_str());}}
+    Json migrated;path_join(index,LB_PATH,g_app.data,L"migrated-library.json");if(json_file(&migrated,index,16*1024*1024)){int entries=json_property(&migrated,0,"entries");if(entries>=0&&migrated.tokens[entries].type==JSON_ARRAY){std::map<std::wstring,std::wstring> titles;for(int at=entries+1;at<migrated.tokens[entries].next;at=migrated.tokens[at].next){wchar_t path_value[LB_PATH],title[160];if(json_string(&migrated,json_property(&migrated,at,"path"),path_value,LB_PATH)&&json_string(&migrated,json_property(&migrated,at,"title"),title,160))titles[path_value]=title;}for(auto& item:g_app.items)if(auto it=titles.find(item.path.c_str());it!=titles.end())item.title=it->second;}}
 }
 static bool save_library(void) {
     wchar_t path[LB_PATH],json[100];path_join(path,LB_PATH,g_app.data,L"library.json");StringCchPrintfW(json,100,L"{\"schema\":1,\"hidden_builtins\":%u}\n",hidden_builtins);return write_utf8_atomic(path,json)!=FALSE;
@@ -182,7 +185,7 @@ static void remove_tick(void) {
     int released=player_file_released(removing);
     if(released<0||GetTickCount64()-remove_started>65000){finish();set_status(L"壁纸未能安全释放，文件与图库条目已保留，请重试",L"The wallpaper could not be released safely. Its file and library entry were retained; try again.");return;}
     if(!released)return;
-    for(UINT n=0;n<g_app.count;++n)if(!_wcsicmp(g_app.items[n].path,removing)){
+    for(UINT n=0;n<g_app.count;++n)if(!_wcsicmp(g_app.items[n].path.c_str(),removing)){
         if(g_app.items[n].builtin>=0){auto previous=hidden_builtins;hidden_builtins|=1u<<g_app.items[n].builtin;if(!save_library()){hidden_builtins=previous;finish();set_status(L"无法保存图库，已保留原条目",L"Could not save the library. The entry was retained.");return;}erase_item(n);finish();set_status(L"已隐藏内置壁纸，可从图库菜单恢复",L"Bundled wallpaper hidden. Restore it from the library menu.");return;}
         if(DeleteFileW(removing)||GetLastError()==ERROR_FILE_NOT_FOUND){erase_item(n);finish();set_status(L"已删除图库副本，原文件保持不变",L"Library copy removed. Your original file is unchanged.");}return;
     }
@@ -200,7 +203,7 @@ static void library_menu(POINT point) {
         auto result=id?SHOpenFolderAndSelectItems(id,0,nullptr,0):E_FAIL;
         if(id)ILFree(id);
         if(FAILED(result))set_status(L"无法打开壁纸所在位置",L"Could not open the wallpaper folder.");
-    }else if(action==1&&index>=0&&index<int(g_app.count)&&selected==g_app.items[index].path) { app_delete_item(index); }else if(action==2) { UINT previous=hidden_builtins;hidden_builtins=0;if(!save_library()) { hidden_builtins=previous;return; }for(UINT n=0;n<g_app.count;++n) if(g_app.items[n].thumb) DeleteObject(g_app.items[n].thumb);g_app.items.clear();g_app.count=0;load_library();InvalidateRect(g_app.window,nullptr,FALSE); }
+    }else if(action==1&&index>=0&&index<int(g_app.count)&&selected==g_app.items[index].path.c_str()) { app_delete_item(index); }else if(action==2&&retiring.empty()) { UINT previous=hidden_builtins;hidden_builtins=0;if(!save_library()) { hidden_builtins=previous;return; }for(UINT n=0;n<g_app.count;++n) if(g_app.items[n].thumb) DeleteObject(g_app.items[n].thumb);g_app.items.clear();g_app.count=0;load_library();InvalidateRect(g_app.window,nullptr,FALSE); }
 }
 static DWORD CALLBACK copy_progress(LARGE_INTEGER total,LARGE_INTEGER transferred,LARGE_INTEGER stream_size,LARGE_INTEGER stream_done,DWORD stream,DWORD reason,HANDLE src,HANDLE dst,LPVOID data) {
     (void)stream_size;(void)stream_done;(void)stream;(void)reason;(void)src;(void)dst;
@@ -268,7 +271,12 @@ static void store_import(Import* i,const wchar_t* directory) {
 static DWORD WINAPI import_thread(void *data) {
     auto *i=static_cast<Import*>(data);CoInitializeEx(NULL,COINIT_MULTITHREADED);
     wchar_t directory[LB_PATH];path_join(directory,LB_PATH,g_app.data,L"media");
-    store_import(i,directory);
+    auto kind=media_kind(i->source);
+    if((kind==MEDIA_IMAGE||kind==MEDIA_GIF)&&_wcsicmp(PathFindExtensionW(i->source),L".webp")){
+        Image image;
+        if(FAILED(image_open(&image,i->source)))i->error=ERROR_BAD_FORMAT;
+    }
+    if(!i->error)store_import(i,directory);
     CoUninitialize();
     if(!PostMessageW(g_app.window,WM_LB_IMPORT,1001,(LPARAM)i)) { if(i->existing) CloseHandle(i->existing);free(i); }
     return 0;
@@ -297,18 +305,62 @@ bool library_storage_tests(const wchar_t* root) {
     if(!import(L"full.jpg",L"",true).empty()||import(L"second.jpg")!=dir/L"second.jpg") return false;
     wchar_t original[41];return hash_file(first.c_str(),L"SHA1",original,41)&&wcscmp(original,expected)==0;
 }
-static void import_file(const wchar_t *path,const wchar_t *expected=nullptr,bool apply=false) {
-    if(g_app.close_requested) return;
-    if(g_app.import_thread) { set_status(L"已有文件正在导入，请稍候",L"An import is already running.");return; }
-    if(media_kind(path)==MEDIA_UNKNOWN) { set_status(L"请选择图片、GIF 或 Windows 支持的视频",L"Choose an image, GIF or Windows-supported video.");return; }
-    auto *i=static_cast<Import*>(calloc(1,sizeof(Import)));if(!i) return;
-    i->apply=apply;i->full=g_app.count>=LB_MAX_ITEMS;
-    if(expected&&FAILED(StringCchCopyW(i->sha1,ARRAYSIZE(i->sha1),expected))) { free(i);return; }
-    StringCchCopyW(i->source,LB_PATH,path);wchar_t directory[LB_PATH],name[300];path_join(directory,LB_PATH,g_app.data,L"media");ensure_directory(directory);
-    StringCchPrintfW(name,300,L"%llu-%s",GetTickCount64(),PathFindFileNameW(path));
-    if(!path_join(i->dest,LB_PATH,directory,name)) { free(i);return; }
-    cancel_import=false;g_app.import_thread=CreateThread(NULL,0,import_thread,i,0,NULL);
-    if(!g_app.import_thread) free(i);else set_status(L"正在复制原始文件到图库…",L"Copying the original file into your library…");
+namespace {
+struct ImportRequest { std::wstring source,digest; bool apply; };
+std::deque<ImportRequest> imports;
+std::vector<std::wstring> receipts;
+unsigned added{},duplicates{},failed_imports{};
+void import_result(wchar_t const* path,DWORD error,bool duplicate=false){
+    std::wstring result;
+    if(error){++failed_imports;result=tr(L"失败 ",L"Failed ")+std::to_wstring(error);}
+    else if(duplicate){++duplicates;result=tr(L"重复",L"Duplicate");}
+    else{++added;result=tr(L"已导入",L"Added");}
+    receipts.push_back(result+L"   "+PathFindFileNameW(path));
+}
+void pump_imports(){
+    if(g_app.import_thread||g_app.close_requested)return;
+    while(!imports.empty()){
+        auto job=std::move(imports.front());imports.pop_front();
+        auto* i=static_cast<Import*>(calloc(1,sizeof(Import)));
+        if(!i){import_result(job.source.c_str(),ERROR_OUTOFMEMORY);continue;}
+        i->apply=job.apply;i->full=g_app.count>=LB_MAX_ITEMS;
+        auto path=job.source.c_str();
+        wchar_t directory[LB_PATH],name[300];path_join(directory,LB_PATH,g_app.data,L"media");
+        DWORD error=0;
+        auto file=PathFindFileNameW(path);
+        if(media_kind(path)==MEDIA_UNKNOWN)error=ERROR_BAD_FORMAT;
+        else if(FAILED(StringCchCopyW(i->source,LB_PATH,path))||FAILED(StringCchCopyW(i->sha1,41,job.digest.c_str())))error=ERROR_FILENAME_EXCED_RANGE;
+        else if(!ensure_directory(directory)||(GetFileAttributesW(directory)&FILE_ATTRIBUTE_REPARSE_POINT))error=ERROR_ACCESS_DENIED;
+        else{
+            if(wcslen(file)>214)StringCchPrintfW(name,300,L"%llu-%.200s%s",GetTickCount64(),file,PathFindExtensionW(file));
+            else StringCchPrintfW(name,300,L"%llu-%s",GetTickCount64(),file);
+            if(!path_join(i->dest,LB_PATH,directory,name))error=ERROR_FILENAME_EXCED_RANGE;
+        }
+        if(!error){
+            cancel_import=false;g_app.import_thread=CreateThread(nullptr,0,import_thread,i,0,nullptr);
+            if(g_app.import_thread){
+                StringCchPrintfW(g_app.status,240,tr(L"正在导入 %u / %u",L"Importing %u / %u"),unsigned(receipts.size()+1),unsigned(receipts.size()+imports.size()+1));return;
+            }
+            error=GetLastError();
+        }
+        free(i);import_result(path,error);
+    }
+    StringCchPrintfW(g_app.status,240,tr(L"已导入 %u · 重复 %u · 失败 %u",L"Added %u · Duplicates %u · Failed %u"),added,duplicates,failed_imports);
+    InvalidateRect(g_app.window,nullptr,FALSE);
+}
+}
+int import_report(int index,wchar_t* out,unsigned length){
+    if(index<0)return int(receipts.size());
+    return unsigned(index)<receipts.size()&&out&&SUCCEEDED(StringCchCopyW(out,length,receipts[size_t(index)].c_str()));
+}
+static void import_file(const wchar_t *path,const wchar_t *expected=nullptr,bool apply=false){
+    if(!path||g_app.close_requested)return;
+    if(!g_app.import_thread&&imports.empty()){
+        receipts.clear();added=duplicates=failed_imports=0;
+    }
+    if(imports.size()>=LB_MAX_ITEMS){import_result(path,ERROR_TOO_MANY_NAMES);return;}
+    imports.push_back({path,expected?expected:L"",apply});
+    if(imports.size()==1&&!g_app.import_thread)PostMessageW(g_app.window,WM_LB_IMPORT,1002,0);
 }
 static void browse_file(void) {
     wchar_t file[LB_PATH]=L"";OPENFILENAMEW dialog={sizeof dialog};dialog.hwndOwner=g_app.window;dialog.lpstrFilter=L"Images / GIF / Video\0*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.gif;*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.webm;*.mkv\0All files\0*.*\0\0";dialog.lpstrFile=file;dialog.nMaxFile=LB_PATH;dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
@@ -380,7 +432,7 @@ static void request_exit(bool session_ending=false) {
         if(!notes_shutdown()&&!session_ending) {lb::frontend::update_exit_failed();return;}
         g_app.close_requested=TRUE;shutdown_started=GetTickCount64();shutdown_logged=0;shutdown_pending.clear();
         log_line(L"shutdown requested session=%d",session_ending);
-        cancel_import=true;
+        cancel_import=true;imports.clear();
         cancel_capture_start();KillTimer(g_app.window,22);
         lb::particles::shutdown();lb::focus::shutdown();capture_shutdown();launcher_shutdown();settings_close();
         player_stop(TRUE);
@@ -431,8 +483,8 @@ static void command(int id) {
     case 103:settings_show(1);break;
     case 104:settings_show(4);break;
     case 105:settings_show(0);break;
-    case 500: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path,removing)) player_request(g_app.items[g_app.selected].path,FALSE);break; }
-    case 501: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path,removing)) player_request(g_app.items[g_app.selected].path,TRUE);break; }
+    case 500: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path.c_str(),removing)) player_request(g_app.items[g_app.selected].path.c_str(),FALSE);break; }
+    case 501: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path.c_str(),removing)) player_request(g_app.items[g_app.selected].path.c_str(),TRUE);break; }
     case 502:lb::prefs::stop_rotation();player_stop(TRUE);g_app.settings.active_path[0]=0;save_config();break;
     case 505:lb::prefs::stop_rotation();player_restore_wallpaper();break;
     case 507:if(desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);break;
@@ -468,6 +520,7 @@ static void command(int id) {
         lb::organizer::configure();lb::taskbar::configure();lb::pointer::configure();lb::particles::configure();
         lb::prefs::stop_rotation();player_restore_wallpaper();settings_refresh();set_status(L"正在恢复桌面，请稍候",L"Restoring desktop…");break;
     }
+    case 720:if(!fixture_mode)lb::taskbar::retry_restore();break;
     case 715:save_config();break;
     case 717:case 718:case 719:{
         int prior=lb::prefs::seconds();auto exclude=lb::prefs::text("exclude");
@@ -486,30 +539,68 @@ static void command(int id) {
 }
 void app_command(int id) { command(id); }
 void app_delete_item(int index) {
-    if(index<0||index>=int(g_app.count)||*removing)return;auto const& item=g_app.items[index];
-    if(item.builtin<0){auto parent=std::filesystem::path(item.path).parent_path(),allowed=std::filesystem::path(g_app.data)/L"media";if(_wcsicmp(parent.c_str(),allowed.c_str()))return;}
-    StringCchCopyW(removing,LB_PATH,item.path);remove_started=GetTickCount64();player_forget(item.path);SetTimer(g_app.window,19,100,nullptr);remove_tick();
+    if(index<0||index>=int(g_app.count)||*removing||!retiring.empty())return;auto const& item=g_app.items[index];
+    if(item.builtin<0){auto parent=std::filesystem::path(item.path.c_str()).parent_path(),allowed=std::filesystem::path(g_app.data)/L"media";if(_wcsicmp(parent.c_str(),allowed.c_str()))return;}
+    StringCchCopyW(removing,LB_PATH,item.path.c_str());remove_started=GetTickCount64();player_forget(item.path.c_str());SetTimer(g_app.window,19,100,nullptr);remove_tick();
 }
 // Promote a fully encoded and decoded file on the same volume. Do not pass
 // explicit copies through normal import deduplication. Never overwrite a source.
 int finish_conversion(wchar_t const* source,wchar_t const* temp,wchar_t const* dest,int replace)try{
     namespace fs=std::filesystem;
-    if(!source||!temp||!dest||*removing||g_app.close_requested||g_app.count>=LB_MAX_ITEMS||g_app.import_thread)return 0;
+    if(!source||!temp||!dest||*removing||!retiring.empty()||g_app.close_requested||g_app.count>=LB_MAX_ITEMS||g_app.import_thread)return 0;
     auto root=fs::path(g_app.data);auto media=root/L"media",staging=root/L"conversions";
     auto pending=fs::path(temp),output=fs::path(dest);
     if(pending.parent_path()!=staging||output.parent_path()!=media||pending.extension()!=output.extension()||(output.extension()!=L".mp4"&&output.extension()!=L".jpg"&&output.extension()!=L".png")||
         !pending.filename().wstring().starts_with(L"lb-")||output.wstring().size()>=LB_PATH||!ensure_directory(media.c_str()))return 0;
     for(auto const& dir:{media,staging,pending})if(GetFileAttributesW(dir.c_str())&FILE_ATTRIBUTE_REPARSE_POINT)return 0;
-    UINT old=0;while(old<g_app.count&&_wcsicmp(g_app.items[old].path,source))++old;
+    UINT old=0;while(old<g_app.count&&_wcsicmp(g_app.items[old].path.c_str(),source))++old;
     if(old==g_app.count||!_wcsicmp(dest,source)||!MoveFileExW(temp,dest,MOVEFILE_WRITE_THROUGH))return 0;
     auto name=output.stem().wstring();
     auto sep=name.find(L'-');if(sep!=name.npos)name.erase(0,sep+1);
     add_item(dest,name.c_str(),nullptr);
     g_app.selected=g_app.count-1;g_app.filter=media_kind(dest);
-    if(replace)app_delete_item(int(old));
-    set_status(L"压缩完成，已在本地图库选中",L"Compressed wallpaper selected in your library.");
+    if(replace){
+        // The copy must survive the entire asynchronous release and preference
+        // transaction. Do not retire the original if it cannot be pinned for reading.
+        promoted_copy.reset(CreateFileW(dest,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        retiring=source;
+        if(promoted_copy)player_forget(source);
+        set_status(L"已生成副本，等待释放旧壁纸…",L"Copy created. Waiting for the original to be released…");
+    }else set_status(L"已生成压缩副本",L"Compressed copy created.");
     return 1;
 }catch(...){return 0;}
+// The caller commits names and playlists between readiness and final retirement.
+// An aborted or failed retirement always leaves the source in the library.
+int retire_conversion(wchar_t const* source,int phase)try{
+    if(!source||retiring.empty()||retiring!=source)return -1;
+    auto finish=[&](int result){
+        player_cancel_delete(source);promoted_copy.reset();retiring.clear();
+        if(result>0)set_status(L"已替换壁纸",L"Wallpaper replaced.");
+        else set_status(L"未完成替换，已保留原壁纸和副本",L"Replacement failed. Both files retained.");
+        return result;
+    };
+    if(phase<0||!promoted_copy||g_app.close_requested)return finish(-1);
+    int ready=player_file_released(source);
+    if(ready<=0)return ready==0&&!phase?0:finish(-1);
+    for(UINT n=0;n<g_app.count;++n){
+        auto& item=g_app.items[n];if(item.path!=source)continue;
+        if(item.builtin>=0){
+            if(!phase)return 1;
+            auto before=hidden_builtins;hidden_builtins|=1u<<item.builtin;
+            if(!save_library()){hidden_builtins=before;return finish(-1);}
+        }else{
+            if(std::filesystem::path(source).parent_path()!=std::filesystem::path(g_app.data)/L"media")return finish(-1);
+            if(!phase){
+                lb::unique_handle check(CreateFileW(source,DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+                if(check)return 1;
+                return GetLastError()==ERROR_SHARING_VIOLATION?0:finish(-1);
+            }
+            if(!DeleteFileW(source))return finish(-1);
+        }
+        erase_item(n);return finish(1);
+    }
+    return finish(-1);
+}catch(...){player_cancel_delete(source);promoted_copy.reset();retiring.clear();return -1;}
 static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     if(online_message(message,wp,lp)) return 0;
     if(lb::clipboard::message(message,wp,lp)) return 0;
@@ -539,23 +630,28 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
     case WM_LB_HELLO:case WM_LB_READY:case WM_LB_ERROR:case WM_LB_POSITION:case WM_LB_DURATION:case WM_LB_STATE:
         player_message(message,wp,lp);if(message==WM_LB_STATE&&desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);if(message==WM_LB_READY) lb::focus::message(message,wp,lp);SetPropW(window,L"LB.PlayerPID",(HANDLE)(uintptr_t)g_app.player.pid);SetPropW(window,L"LB.Ready",(HANDLE)(uintptr_t)g_app.player.ready);return 0;
     case WM_LB_IMPORT:
+        if(wp==1002){pump_imports();return 0;}
         if(wp==1001) {
             auto *i=reinterpret_cast<Import*>(lp);
             if(g_app.import_thread) { CloseHandle(g_app.import_thread);g_app.import_thread=nullptr; }
             if(i->ok) {
-                UINT index=0;while(index<g_app.count && _wcsicmp(g_app.items[index].path,i->dest)) ++index;
+                UINT index=0;while(index<g_app.count && _wcsicmp(g_app.items[index].path.c_str(),i->dest)) ++index;
                 if(index==g_app.count) add_item(i->dest,PathFindFileNameW(i->source),nullptr);
                 if(index<g_app.count) { g_app.selected=index;g_app.filter=g_app.items[index].kind; }
                 if(i->existing) set_status(L"图库中已有相同壁纸",L"This wallpaper is already in your library.");
                 else set_status(L"原始文件已复制到图库",L"Original file copied into your library.");
                 if(i->apply&&!g_app.close_requested) player_request(i->dest,TRUE);
-            } else if(i->error==ERROR_TOO_MANY_NAMES) set_status(L"图库已达到 10000 项上限，请先整理现有内容",L"The library has reached 10000 items. Remove unused entries first.");
-            else if(!g_app.close_requested) error_box(window,tr(L"文件导入失败",L"File import failed"),HRESULT_FROM_WIN32(i->error));
+            }
+            import_result(i->source,i->ok?0:i->error,i->existing!=nullptr);
             if(i->existing) CloseHandle(i->existing);
-            free(i);
-        }
-        else { StringCchPrintfW(g_app.status,240,tr(L"正在复制原始文件… %u%%",L"Copying original file… %u%%"),(UINT)wp);InvalidateRect(window,NULL,FALSE); }return 0;
-    case WM_DROPFILES: { wchar_t path[LB_PATH];if(DragQueryFileW((HDROP)wp,0,path,LB_PATH)) import_file(path);DragFinish((HDROP)wp);return 0; }
+            free(i);pump_imports();
+        }else{
+            StringCchPrintfW(g_app.status,240,tr(L"导入 %u / %u · %u%%",L"Import %u / %u · %u%%"),unsigned(receipts.size()+1),unsigned(receipts.size()+imports.size()+1),UINT(wp));
+            InvalidateRect(window,NULL,FALSE);
+        }return 0;
+    case WM_DROPFILES: { wchar_t path[LB_PATH];auto count=DragQueryFileW((HDROP)wp,0xffffffff,nullptr,0);
+        for(UINT i=0;i<count;++i)if(DragQueryFileW((HDROP)wp,i,path,LB_PATH))import_file(path);
+        DragFinish((HDROP)wp);return 0; }
     case WM_LB_TRAY: {
         UINT event=LOWORD(lp);if(event==NIN_SELECT || event==NIN_KEYSELECT || event==WM_LBUTTONUP) show_main();
         else if(event==WM_CONTEXTMENU || event==WM_RBUTTONUP) { HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,901,tr(L"打开设置",L"Open settings"));AppendMenuW(menu,MF_STRING,700,tr(L"新建便签",L"New note"));AppendMenuW(menu,MF_STRING,712,lb::recording::active()?tr(L"结束录屏",L"Stop recording"):tr(L"开始录屏",L"Start recording"));AppendMenuW(menu,MF_STRING,502,tr(L"停止壁纸",L"Stop wallpaper"));AppendMenuW(menu,MF_STRING,505,tr(L"恢复系统壁纸",L"Restore original wallpaper"));AppendMenuW(menu,MF_SEPARATOR,0,NULL);AppendMenuW(menu,MF_STRING,714,tr(L"一键恢复桌面…",L"Restore desktop…"));AppendMenuW(menu,MF_STRING,900,tr(L"退出轻块桌面",L"Quit Light Block Desktop"));POINT p;GetCursorPos(&p);SetForegroundWindow(window);int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,NULL);DestroyMenu(menu);if(id) command(id);PostMessageW(window,WM_NULL,0,0); }return 0;
@@ -623,7 +719,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR line,int show) {
     if(lifecycle_fixture) SetPropW(window,L"LB.LifecycleFixture",HANDLE(1));
     bool qt_frontend=!stress&&!legacy_ui&&lb::frontend::initialize(!background&&!ui_snapshots&&!update_fixture);
     if(!stress&&!legacy_ui&&!qt_frontend) { MessageBoxW(nullptr,tr(L"界面组件不完整，请重新安装轻块桌面。你的数据会被保留。",L"UI components are incomplete. Reinstall Light Block Desktop; your data will be preserved."),L"Light Block Desktop",MB_OK|MB_ICONERROR);DestroyWindow(window);for(UINT n=0;n<g_app.count;++n) if(g_app.items[n].thumb) DeleteObject(g_app.items[n].thumb);CloseHandle(g_app.mutex);LocalFree(argv);CoUninitialize();return 9; }
-    if(!background&&!qt_frontend)for(UINT n=0;n<std::min(g_app.count,12u);++n)lb::thumbnails::request(g_app.items[n].path);theme_window(window);set_status(L"选择壁纸，预览或应用到桌面",L"Choose a wallpaper to preview or apply to your desktop.");if(performance_report)lb::performance::start(performance_report);else if(stress) stress_begin(report,crash);else if(!background&&!qt_frontend&&!ui_snapshots&&!update_fixture) { ShowWindow(window,show);ShowWindow(window,SW_RESTORE);SetWindowPos(window,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);SetForegroundWindow(window);UpdateWindow(window); }
+    if(!background&&!qt_frontend)for(UINT n=0;n<std::min(g_app.count,12u);++n)lb::thumbnails::request(g_app.items[n].path.c_str());theme_window(window);set_status(L"选择壁纸，预览或应用到桌面",L"Choose a wallpaper to preview or apply to your desktop.");if(performance_report)lb::performance::start(performance_report);else if(stress) stress_begin(report,crash);else if(!background&&!qt_frontend&&!ui_snapshots&&!update_fixture) { ShowWindow(window,show);ShowWindow(window,SW_RESTORE);SetWindowPos(window,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);SetForegroundWindow(window);UpdateWindow(window); }
     if(!stress && g_app.settings.restore_on_start && *g_app.settings.active_path && GetFileAttributesW(g_app.settings.active_path)!=INVALID_FILE_ATTRIBUTES) player_request(g_app.settings.active_path,TRUE);
     if(!stress) notes_restore();
     if(!stress) lb::taskbar::configure();

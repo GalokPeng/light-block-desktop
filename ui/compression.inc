@@ -56,16 +56,38 @@ inline void optimize(QWidget* parent,LocalWallpaper item,bool replace,std::funct
         if(!backend()->finish_conversion(w(source),w(temp),w(dest),replace)){
             QFile::remove(out);QMessageBox::warning(parent,caption,tr("未能加入图库。请确认图库未满且没有正在进行的导入或删除。","Could not add the file. Check library capacity and pending imports or deletions."));return;
         }
-        auto json=read();auto names=json["wallpaperNames"].toObject();
-        if(replace){
-            names.remove(nameKey(source));
-            for(QString key:{"rotationSet","daySet","nightSet"}){
-                auto paths=json[key].toString().split('\n',Qt::SkipEmptyParts);
-                if(paths.contains(source)){for(auto& path:paths)if(path==source)path=dest;json[key]=paths.join('\n');}
+        auto timer=new QTimer(parent);timer->setInterval(150);
+        auto start=QDateTime::currentMSecsSinceEpoch();
+        QObject::connect(timer,&QObject::destroyed,[source,replace]{if(replace&&backend())backend()->retire(w(source),-1);});
+        auto finish=[=]{
+            int ready=replace?backend()->retire(w(source),0):1;
+            if(!ready&&QDateTime::currentMSecsSinceEpoch()-start<15000)return;
+            timer->stop();timer->deleteLater();
+            auto previous=read();auto json=previous;auto names=json["wallpaperNames"].toObject();
+            if(replace){
+                names.remove(nameKey(source));
+                for(QString key:{"rotationSet","daySet","nightSet"}){
+                    auto ids=selectionIds(json[key].toString());
+                    int n=ids.indexOf(assetId(source));
+                    if(n>=0){ids[n]=assetId(dest);json[key]=ids.join('\n');}
+                }
             }
-        }
-        if(title!=safe)names[nameKey(dest)]=title;
-        json["wallpaperNames"]=names;save(json);reveal(dest);
+            if(title!=safe||(replace&&item.title!=title))names[nameKey(dest)]=replace?item.title:title;
+            if(!names.isEmpty()||json.contains("wallpaperNames"))json["wallpaperNames"]=names;
+            QFile settings(s(state.data)+"/preferences.json");
+            bool readable=!settings.exists()||(settings.open(QIODevice::ReadOnly)&&settings.size()<=1024*1024&&QJsonDocument::fromJson(settings.readAll()).isObject());
+            settings.close();
+            bool saved=ready>0&&readable&&(json==previous||save(json,717,false));
+            bool ok=replace?backend()->retire(w(source),saved?1:-1)>0:saved;
+            bool rollback=true;
+            if(!ok&&saved&&json!=previous)rollback=save(previous,717,false);
+            reveal(dest);
+            if(!ok)QMessageBox::warning(parent,caption,rollback?
+                tr("副本已加入图库，原壁纸已保留。请检查占用、可用空间或配置写入权限。","Copy added. Original kept. Check file locks, free space and write permissions."):
+                tr("两个文件都已保留，但未能恢复名称和轮播设置，请检查图库。","Both files kept. Review titles and rotation settings because rollback failed."));
+        };
+        QObject::connect(timer,&QTimer::timeout,parent,finish);
+        timer->start();finish();
     });
     task->setFuture(QtConcurrent::run([=]{return convertWallpaper(source,item.kind,prefix,stop);}));
 }

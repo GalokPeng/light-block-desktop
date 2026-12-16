@@ -103,11 +103,45 @@ bool snapshots(QString const& directory) {
                 auto old=items_[hasCopy()].path;auto prefix=s(state.data)+"/conversions/lb-"+QUuid::createUuid().toString(QUuid::Id128);
                 auto file=plus::convertWallpaper(items_[0].path,0,prefix,std::make_shared<std::atomic_bool>(false));
                 auto temp=QDir::toNativeSeparators(file);auto dest=QDir::toNativeSeparators(s(state.data)+"/media/1-Static.jpg");
-                check=!file.isEmpty()&&plus::backend()->finish_conversion(w(old),w(temp),w(dest),1);
+                auto lock=CreateFileW(w(old),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+                check=lock!=INVALID_HANDLE_VALUE&&!file.isEmpty()&&plus::backend()->finish_conversion(w(old),w(temp),w(dest),1);
+                bool releasePending=check&&plus::backend()->retire(w(old),0)==0&&QFileInfo::exists(old)&&QFileInfo::exists(dest);
+                if(lock!=INVALID_HANDLE_VALUE)CloseHandle(lock);
+                report["conversion_locked_source_waits"]=releasePending;check=check&&releasePending;
                 QElapsedTimer elapsed;elapsed.start();
-                while(check&&QFileInfo::exists(old)&&elapsed.elapsed()<10000){qApp->processEvents();QThread::msleep(12);}
-                refresh_state();check=check&&!QFileInfo::exists(old)&&hasCopy()<0&&selected_>=0&&items_[selected_].path==dest&&items_[selected_].kind==0;
+                while(check&&plus::backend()->retire(w(old),0)==0&&elapsed.elapsed()<10000){qApp->processEvents();QThread::msleep(12);}
+                check=check&&plus::backend()->retire(w(old),1)==1;refresh_state();check=check&&!QFileInfo::exists(old)&&hasCopy()<0&&selected_>=0&&items_[selected_].path==dest&&items_[selected_].kind==0;
             }
+        }
+        if(testMode=="replace"&&check){
+            QTemporaryDir inputs;
+            auto run=[&](bool drag){
+                QList<QUrl> urls;
+                for(int n=0;n<20;++n){
+                    auto path=inputs.filePath(QString("测试-%1-%2.png").arg(drag?2:1).arg(n));
+                    QImage image(20,20,QImage::Format_RGB32);image.fill(QColor(drag?150:20,n==17?2:n,55));
+                    if(n==5){QFile f(path);if(!f.open(QIODevice::WriteOnly))return false;f.write("broken");}
+                    else if(!image.save(path))return false;
+                    urls.append(QUrl::fromLocalFile(path));
+                }
+                auto count=items_.size();
+                if(drag){
+                    QMimeData data;data.setUrls(urls);
+                    QDropEvent event(QPointF(),Qt::CopyAction,&data,Qt::LeftButton,Qt::NoModifier);dropEvent(&event);
+                }else for(auto url:urls)api.import_file(w(url.toLocalFile()));
+                QElapsedTimer timer;timer.start();auto ext=plus::backend();
+                while(timer.elapsed()<15000&&ext->import_report(-1,nullptr,0)<20){qApp->processEvents();QThread::msleep(10);}
+                refresh_state();
+                return ext->import_report(-1,nullptr,0)==20&&items_.size()==count+18;
+            };
+            bool batch=inputs.isValid()&&run(false)&&run(true);
+            report["two_batches_20_inputs_each"]=batch;check=check&&batch;
+            QStringList paths;
+            for(int n=0;n<10000;++n)paths<<QString("D:/原图库/%1/%2-海边.mp4").arg(QString(136,'x')).arg(n);
+            auto ids=plus::selectionIds(paths.join('\n'));auto cfg=plus::read();
+            for(auto key:{"rotationSet","daySet","nightSet"})cfg[key]=ids.join('\n');
+            bool scale=ids.size()==10000&&plus::save(cfg,717,false)&&plus::selectionIds(plus::read()["nightSet"].toString())==ids&&ids[12]==plus::assetId("C:/media/12-海边.mp4");
+            report["three_rotation_sets_10000"]=scale;check=check&&scale;
         }
         report["gallery_integration"]=check;ok=check&&ok;resize(sizeBefore);navigate(5);
     }
@@ -158,6 +192,37 @@ bool snapshots(QString const& directory) {
         title->click();history=versionFound&&!older&&!title->isChecked();title->click();history=history&&title->isChecked();
     }
     report["bundled_release_history_toggle"]=history;ok=history&&ok;
+    if(plus::backend()&&!items_.isEmpty()){
+        int look[48]{};auto apiLook=plus::backend()->appearance;auto n=apiLook(look,48,0);
+        bool valid=n==21&&apiLook(look,n,1)==1;
+        look[1]=999;valid=valid&&apiLook(look,n,1)==0;report["appearance_schema_and_reject_invalid"]=valid;ok=valid&&ok;
+        auto restoreAlbum=albumsData_;auto prior=plus::read();
+        auto id=plus::assetId(items_.first().path);
+        auto linked=prior;linked["rotation"]=0;linked["albumLink"]="+qa";linked["rotationSet"]="";plus::save(linked,718);
+        change_album("+qa",id);
+        bool playlist=sets::read("albums").value("+qa").toString()==id&&plus::read()["rotationSet"].toString()==id;
+        change_album("+qa",id);playlist=playlist&&!plus::read().contains("albumLink")&&plus::read()["rotationSet"].toString().isEmpty();
+        change_album("*",id);album_="*";cards();playlist=playlist&&local_grid_->model()->rowCount()==1;album_.clear();
+        albumsData_=restoreAlbum;sets::save(this,"albums",albumsData_);cards();plus::save(prior,718);
+        report["favorites_and_live_album_rotation"]=playlist;ok=playlist&&ok;
+        QJsonObject patterns{{"Batch","{n:03}-{name}{ext}"}};
+        bool presets=sets::save(this,"rename-presets",patterns)&&sets::read("rename-presets")==patterns;
+        report["rename_preset_roundtrip"]=presets;ok=presets&&ok;
+    }
+    {
+        auto dir=s(state.data)+"/notes";QDir().mkpath(dir);
+        QTemporaryFile note(dir+"/note-XXXXXX.txt");bool ready=note.open();
+        auto file=note.fileName();note.close();auto f=task_link::service();UiFocusState running{};
+        bool started=ready&&f&&task_link::start(file,5);
+        task_link::stop(file+"-other");
+        bool kept=started&&f->read(&running)&&running.stage==1&&
+            QDir::fromNativeSeparators(task_link::linked(running))==QDir::fromNativeSeparators(file);
+        bool completed=kept&&finish_linked_note(task_link::linked(running))&&f->read(&running)&&!running.stage&&
+            QSettings(file+".ini",QSettings::IniFormat).value("note/done").toBool();
+        if(started&&!completed)task_link::stop(file);
+        if(ready)QFile::remove(file+".ini");
+        report["note_focus_session_isolation_and_completion"]=completed;ok=completed&&ok;
+    }
     bool extra=plus::fixtures(report);report["extended_features"]=extra;ok=extra&&ok;
     bool storage_ok=storage::fixture_tests();report["storage_measure_and_safe_cover_cleanup"]=storage_ok;ok=storage_ok&&ok;
     bool local_library=LocalLibraryView::fixture_tests(directory);report["local_library_virtualization"]=local_library;ok=local_library&&ok;

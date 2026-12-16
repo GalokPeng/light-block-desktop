@@ -21,12 +21,12 @@ void read_state(UiState* out) {
     out->library_revision=g_app.library_revision;out->thumbnail_revision=g_app.thumbnail_revision;
 }
 int read_item(int n,UiItem* out) {
-    if(!out||n<0||n>=int(g_app.count)) return 0;*out={};auto const& item=g_app.items[n];out->kind=int(item.kind);out->builtin=item.builtin;out->thumbnail=uintptr_t(item.thumb);StringCchCopyW(out->path,LB_UI_PATH,item.path);
-    wchar_t const* zh[]={L"夜驰 · 城郊高速跑车",L"银河 · 高山湖泊星空",L"山海 · 晨光与海湾",L"海岸 · 雨夜弯道",L"星轨弧光",L"光的呼吸"};wchar_t const* en[]={L"Night drive",L"Milky Way",L"Mountain bay",L"Rain coast",L"Star trail · GIF",L"Motion · Video"};StringCchCopyW(out->title,180,item.builtin>=0&&item.builtin<6?tr(zh[item.builtin],en[item.builtin]):item.title);return 1;
+    if(!out||n<0||n>=int(g_app.count)) return 0;*out={};auto const& item=g_app.items[n];out->kind=int(item.kind);out->builtin=item.builtin;out->thumbnail=uintptr_t(item.thumb);StringCchCopyW(out->path,LB_UI_PATH,item.path.c_str());
+    wchar_t const* zh[]={L"夜驰 · 城郊高速跑车",L"银河 · 高山湖泊星空",L"山海 · 晨光与海湾",L"海岸 · 雨夜弯道",L"星轨弧光",L"光的呼吸"};wchar_t const* en[]={L"Night drive",L"Milky Way",L"Mountain bay",L"Rain coast",L"Star trail · GIF",L"Motion · Video"};StringCchCopyW(out->title,180,item.builtin>=0&&item.builtin<6?tr(zh[item.builtin],en[item.builtin]):item.title.c_str());return 1;
 }
 uintptr_t thumbnail(int index) {return uintptr_t(thumbnails::get(index));}
 void select_item(int index) { if(index>=0&&index<int(g_app.count)) g_app.selected=UINT(index); }
-void preview(int index,uintptr_t host) { if(index<0) { player_stop_preview();return; }if(index>=int(g_app.count)||!IsWindow(HWND(host))) return;g_app.selected=UINT(index);player_preview_embed(g_app.items[index].path,HWND(host)); }
+void preview(int index,uintptr_t host) { if(index<0) { player_stop_preview();return; }if(index>=int(g_app.count)||!IsWindow(HWND(host))) return;g_app.selected=UINT(index);player_preview_embed(g_app.items[index].path.c_str(),HWND(host)); }
 uintptr_t tool(int action,uintptr_t host) { if(!IsWindow(HWND(host))) return 0;switch(action) { case 707:return uintptr_t(clipboard::embed(HWND(host)));case 708:return uintptr_t(files::embed(HWND(host)));case 709:return uintptr_t(focus::embed(HWND(host))); }return 0; }
 void tool_size(int action,int,int) { switch(action) {case 707:clipboard::layout();break;case 708:files::layout();break;case 709:focus::layout();break;} }
 void play_file(wchar_t const* path,uintptr_t host) { if(path&&IsWindow(HWND(host))) player_preview_embed(path,HWND(host)); }
@@ -47,10 +47,10 @@ int restore_profile(){
     if(!restore)return -1;
     auto result=restore(g_app.data);if(result>=0)load_config();return result;
 }
-bool recognize(HBITMAP bitmap){
+bool recognize(HBITMAP bitmap,uint64_t ticket,int redact){
     if(!module||!exports||!bitmap)return false;
-    auto fn=reinterpret_cast<int(*)(uintptr_t)>(GetProcAddress(module,"LightBlockRecognize"));
-    return fn&&fn(uintptr_t(bitmap));
+    auto fn=reinterpret_cast<int(*)(uintptr_t,uint64_t,int)>(GetProcAddress(module,"LightBlockRecognizeV2"));
+    return fn&&fn(uintptr_t(bitmap),ticket,redact);
 }
 bool folder_preview(wchar_t const* path){
     if(!module||!exports)return false;

@@ -23,11 +23,50 @@ void Model::initialize_groups() {
     COLORREF colors[]={RGB(203,183,247),RGB(166,228,202),RGB(154,200,255),RGB(245,209,142),RGB(239,181,197),RGB(154,200,255),RGB(245,209,142),RGB(203,183,247)};
     for(size_t n=0;n<8;++n) groups.push_back({ids[n],tr(zh[n],en[n]),colors[n],true});
 }
-std::wstring Model::classify(std::wstring const& path,bool directory,bool system) const {
-    if(!system&&!directory){
-        auto filename=std::filesystem::path(path).filename().wstring();
-        for(auto const& group:groups)if(!group.patterns.empty()&&PathMatchSpecW(filename.c_str(),group.patterns.c_str()))return group.id;
+static bool split_rule(std::wstring& spec,int& days){
+    auto pos=spec.find_last_of(L'|');if(pos==spec.npos)return true;
+    if(!pos||pos+1>=spec.size()||spec.find(L'|')!=pos)return false;
+    wchar_t* end{};auto n=wcstol(spec.c_str()+pos+1,&end,10);
+    if(*end||!n||n>36500||n< -36500)return false;
+    days=int(n);spec.resize(pos);return true;
+}
+std::wstring Model::matched_rule(std::wstring const& path,uint64_t modified)const{
+    auto filename=std::filesystem::path(path).filename().wstring();
+    for(auto const& group:groups){
+        if(group.patterns.empty())continue;
+        auto spec=group.patterns;int days{};
+        if(!split_rule(spec,days)||!PathMatchSpecW(filename.c_str(),spec.c_str()))continue;
+        if(days){
+            if(!modified)continue;
+            FILETIME ft{};GetSystemTimeAsFileTime(&ft);
+            auto now=(uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime;
+            auto age=now-std::min(now,modified);
+            if((age<uint64_t(abs(days))*864000000000ull)!=(days>0))continue;
+        }
+        return group.id;
     }
+    return {};
+}
+Model::Plan Model::plan_rules()const{
+    Plan plan;
+    for(auto const& item:entries){
+        if(item.directory||item.system||item.external||item.loose)continue;
+        auto target=matched_rule(item.path,item.modified);
+        if(!target.empty()&&target!=item.group)plan.emplace(item.path,std::make_pair(item.group,target));
+    }
+    return plan;
+}
+bool Model::apply_rules(Plan const& plan){
+    if(plan.empty()||plan_rules()!=plan)return false;
+    auto before=entries;std::vector<Entry> changes;
+    for(auto& item:entries)if(auto it=plan.find(item.path);it!=plan.end()){
+        changes.push_back(item);item.group=it->second.second;
+    }
+    if(!save()){entries=std::move(before);return false;}
+    remember(std::move(changes));return true;
+}
+std::wstring Model::classify(std::wstring const& path,bool directory,bool system,uint64_t modified) const {
+    if(!system&&!directory){auto match=matched_rule(path,modified);if(!match.empty())return match;}
     if(system) return known_group(groups,L"system")?L"system":L"other";if(directory) return known_group(groups,L"folders")?L"folders":L"other";
     auto extension=lower(std::filesystem::path(path).extension().wstring());
     std::pair<wchar_t const*,wchar_t const*> types[]={
@@ -117,7 +156,7 @@ bool Model::apply_scan(std::vector<RootListing> const& roots,bool defer_new,bool
     auto append=[&](std::wstring path,std::wstring name,bool directory,bool system,uint64_t modified) {
         auto existing=previous.find(lower(path));if(existing!=previous.end()) { Entry item=entries[existing->second];metadata_changed|=item.modified!=modified||item.directory!=directory;changed|=item.external||item.path!=path||(!item.custom_name&&item.name!=name);item.path=std::move(path);if(!item.custom_name)item.name=std::move(name);item.external=false;item.modified=modified;item.directory=directory;found.push_back(std::move(item));previous.erase(existing);return; }
         changed=true;
-        Entry item;item.path=std::move(path);item.name=std::move(name);item.group=classify(item.path,directory,system);item.modified=modified;item.system=system;item.directory=directory;item.loose=defer_new&&!system;item.due=std::chrono::steady_clock::now()+std::chrono::seconds(lb::prefs::seconds());found.push_back(std::move(item));
+        Entry item;item.path=std::move(path);item.name=std::move(name);item.group=classify(item.path,directory,system,modified);item.modified=modified;item.system=system;item.directory=directory;item.loose=defer_new&&!system;item.due=std::chrono::steady_clock::now()+std::chrono::seconds(lb::prefs::seconds());found.push_back(std::move(item));
     };
     append(L"shell:MyComputerFolder",tr(L"此电脑",L"This PC"),false,true,0);append(L"shell:RecycleBinFolder",tr(L"回收站",L"Recycle Bin"),false,true,0);append(L"ms-settings:",tr(L"Windows 设置",L"Windows settings"),false,true,0);
     for(auto const& root:roots) {
@@ -150,6 +189,7 @@ bool Model::apply_scan(std::vector<RootListing> const& roots,bool defer_new,bool
 bool Model::set_patterns(std::wstring const& id,std::wstring patterns){
     auto group=std::find_if(groups.begin(),groups.end(),[&](auto const& g){return g.id==id;});
     if(group==groups.end()||patterns.size()>240||patterns.find_first_of(L"/\\:\r\n")!=std::wstring::npos)return false;
+    auto spec=patterns;int days{};if(!split_rule(spec,days))return false;
     auto previous=group->patterns;group->patterns=std::move(patterns);
     if(save())return true;
     group->patterns=std::move(previous);return false;
@@ -253,6 +293,12 @@ static bool workflow_tests(std::filesystem::path const& dir){
     if(!model.set_patterns(L"documents",L"Minutes*.docx;*.PDF")||
        model.classify(L"Minutes 01.docx",false)!=L"documents"||model.classify(L"report.pdf",false)!=L"documents")return false;
     if(!model.set_patterns(L"images",L"*.abc")||model.classify(L"new.ABC",false)!=L"images")return false;
+    {Model dry(dir/L"rules");std::filesystem::create_directories(dir/L"rules");dry.initialize_groups();
+    FILETIME ft{};GetSystemTimeAsFileTime(&ft);
+    Entry fresh;fresh.path=L"test.txt";fresh.group=L"documents";fresh.modified=(uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime;
+    dry.entries.push_back(fresh);fresh.path=L"test2.txt";fresh.modified-=864000000000ull*10;dry.entries.push_back(fresh);
+    if(!dry.set_patterns(L"images",L"test*.txt|7")||!dry.set_patterns(L"media",L"*.txt|-7")||dry.set_patterns(L"other",L"*|nan"))return false;
+    auto plan=dry.plan_rules();if(plan.size()!=2||!dry.apply_rules(plan)||dry.entries[0].group!=L"images"||dry.entries[1].group!=L"media"||dry.apply_rules(plan)||!dry.undo()||dry.plan_rules()!=plan)return false;}
     for(int i=0;i<11;++i){
         auto path=(dir/(std::to_wstring(i)+L".txt")).wstring();
         model.entries.push_back({path,std::to_wstring(i),L"documents",uint64_t(i)});

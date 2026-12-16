@@ -146,29 +146,76 @@ class OnlinePage:public QWidget {
     void selected(QModelIndex const& current) {
         close_preview();selected_=current.isValid()?current.data(Qt::UserRole).toInt():-1;preview_error_.clear();if(selected_>=0){auto image=cover(selected_);auto kind=kind_name(entries_[selected_].toObject()["kind"].toString());poster_->display(image,kind);inspector_cover_->display(image,kind);}update_details();
     }
-    static QList<int>& queue(){static QList<int> waiting;return waiting;}
+    struct PendingDownloads {
+        QList<int> waiting;
+        int running=-1;
+        QStringList keys;
+        QPointer<QTimer> timer;
+        bool initialized{};
+    };
+    static PendingDownloads& pending(){static PendingDownloads jobs;return jobs;}
+    static QList<int>& queue(){return pending().waiting;}
+    static QString queue_path(){return s(state.data)+"/download-queue.json";}
+    static QList<int> remap(QByteArray data,QStringList const& keys){
+        QList<int> ids;
+        for(auto value:QJsonDocument::fromJson(data).array()){
+            auto id=value.toString();if(id.size()!=40)continue;
+            int n=keys.indexOf(id);if(n>=0&&!ids.contains(n))ids.append(n);
+        }
+        return ids;
+    }
+    static bool persist(){
+        auto& jobs=pending();QJsonArray ids;
+        if(jobs.running>=0)ids.append(jobs.keys.value(jobs.running));
+        for(int i:jobs.waiting)ids.append(jobs.keys.value(i));
+        QSaveFile file(queue_path());
+        auto bytes=QJsonDocument(ids).toJson(QJsonDocument::Compact);
+        return file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size()&&file.commit();
+    }
     static void pump_background(){
-        static QPointer<QTimer> timer;
-        if(!timer){
-            timer=new QTimer(qApp);
-            QObject::connect(timer,&QTimer::timeout,qApp,[]{
-                if(queue().isEmpty()){timer->stop();return;}
-                UiState live{};api.state(&live);
-                if(!live.download_busy)api.online(queue().takeFirst(),0);
+        auto& jobs=pending();
+        if(!jobs.timer){
+            jobs.timer=new QTimer(qApp);
+            QObject::connect(jobs.timer,&QTimer::timeout,qApp,[]{
+                auto& jobs=pending();UiState live{};api.state(&live);
+                if(live.download_busy)return;
+                if(jobs.running>=0){
+                    // Preserve an interrupted transfer on shutdown. A user cancellation
+                    // clears the durable entry before signalling the worker.
+                    if(live.download_error&&live.download_stage==4)return;
+                    jobs.running=-1;persist();
+                }
+                if(queue().isEmpty()){jobs.timer->stop();return;}
+                jobs.running=queue().takeFirst();
+                api.online(jobs.running,0);
             });
         }
-        if(!timer->isActive())timer->start(600);
+        if(!jobs.timer->isActive())jobs.timer->start(600);
+    }
+    static void resume_queue(QJsonArray entries){
+        auto& jobs=pending();if(entries.isEmpty())return;
+        if(!jobs.waiting.isEmpty()||jobs.running>=0)return;
+        jobs.keys.clear();
+        for(auto value:entries)jobs.keys.append(value.toObject()["sha1"].toString());
+        if(jobs.initialized)return;
+        jobs.initialized=true;
+        QFile f(queue_path());if(!f.open(QIODevice::ReadOnly)||f.size()>16384)return;
+        jobs.waiting=remap(f.readAll(),jobs.keys);
+        if(!queue().isEmpty())pump_background();
     }
     void enqueue(){
         if(selected_<0||fixture_)return;
         api.state(&snapshot_);preview_error_.clear();
-        auto& waiting=queue();
-        if(waiting.removeAll(selected_)){update_details();return;}
-        if(snapshot_.download_busy){
-            if(!snapshot_.download_preview&&snapshot_.download_index==selected_)api.online(-1,0);
-            else {waiting.append(selected_);pump_background();}
-        }else api.online(selected_,0);
-        UiState latest{};api.state(&latest);refresh(latest);update_details();
+        resume_queue(entries_);
+        auto& jobs=pending();
+        if(!queue().removeAll(selected_)){
+            if(snapshot_.download_busy&&!snapshot_.download_preview&&snapshot_.download_index==selected_){
+                jobs.running=-1;api.online(-1,0);
+            }else if(snapshot_.download_busy||!queue().isEmpty())queue().append(selected_);
+            else{jobs.running=selected_;api.online(selected_,0);}
+        }
+        if(!persist())preview_error_=ui::tr("队列保存失败，退出后可能无法续传。","Could not save the queue for restart.");
+        pump_background();UiState latest{};api.state(&latest);refresh(latest);update_details();
     }
     void close_preview() {
         ++generation_;if(image_loader_)image_loader_->cancel();if(waiting_&&!fixture_)api.state(&snapshot_);bool cancel=waiting_&&snapshot_.download_busy&&snapshot_.download_preview&&snapshot_.download_index==preview_intent_;bool was_media=media_playing_;preview_intent_=-1;waiting_=preview_mode_=media_playing_=false;
@@ -234,8 +281,16 @@ public:
     void restore_view(ViewState const& saved){
         kind_=std::clamp(saved.kind,0,2);filters_[kind_]->setChecked(true);{QSignalBlocker block(search_);search_->setText(saved.query);}selected_=-1;for(int n=0;n<entries_.size();++n)if(entries_[n].toObject()["id"].toString()==saved.id){selected_=n;break;}filter_entries();if(view_->currentIndex().isValid())view_->scrollTo(view_->currentIndex(),QAbstractItemView::PositionAtCenter);
     }
+    static void resume_saved_downloads(){
+        if(!QFileInfo::exists(queue_path()))return;
+        auto catalog_api=api.extension?static_cast<UiCatalogApi const*>(api.extension(6)):nullptr;
+        if(!catalog_api||catalog_api->version!=LB_ONLINE_CATALOG_ABI||catalog_api->size!=sizeof(UiCatalogApi))return;
+        QFile file(s(catalog_api->path()));
+        if(file.open(QIODevice::ReadOnly)&&file.size()<=2*1024*1024)
+            resume_queue(QJsonDocument::fromJson(file.readAll()).object()["entries"].toArray());
+    }
     explicit OnlinePage(QWidget* parent=nullptr,bool allow_network=true,QJsonArray supplied={}):QWidget(parent),fixture_(!allow_network) {
-        if(supplied.isEmpty())load_catalog();else entries_=std::move(supplied);snapshot_=state;serial_=state.download_serial;last_dark_=state.dark;network_=new QNetworkAccessManager(this);cover_pump_.setSingleShot(true);cover_pump_.setInterval(0);connect(&cover_pump_,&QTimer::timeout,this,[this]{pump_covers();});
+        if(supplied.isEmpty())load_catalog();else entries_=std::move(supplied);if(!fixture_)resume_queue(entries_);snapshot_=state;serial_=state.download_serial;last_dark_=state.dark;network_=new QNetworkAccessManager(this);cover_pump_.setSingleShot(true);cover_pump_.setInterval(0);connect(&cover_pump_,&QTimer::timeout,this,[this]{pump_covers();});
         auto layout=new QHBoxLayout(this);layout->setContentsMargins(0,0,0,0);layout->setSpacing(16);auto left=new QVBoxLayout;left->setSpacing(12);auto top=new QHBoxLayout;
         search_=new QLineEdit;search_->setPlaceholderText(ui::tr("搜索在线壁纸、标题或标签…","Search wallpapers, titles or tags…"));search_->setAccessibleName(ui::tr("搜索在线壁纸","Search online wallpapers"));search_->setClearButtonEnabled(true);top->addWidget(search_,1);
         refresh_button_=button(ui::tr("刷新","Refresh"),[this]{refresh_catalog();});top->addWidget(refresh_button_);left->addLayout(top);
@@ -256,14 +311,12 @@ public:
     void refresh(UiState const& snapshot) {
         bool changed=snapshot_.download_received!=snapshot.download_received||snapshot_.download_stage!=snapshot.download_stage||snapshot_.download_elapsed!=snapshot.download_elapsed||snapshot_.download_idle!=snapshot.download_idle||snapshot_.download_busy!=snapshot.download_busy||snapshot_.download_percent!=snapshot.download_percent||snapshot_.download_index!=snapshot.download_index||last_dark_!=bool(state.dark);last_dark_=state.dark;snapshot_=snapshot;bool completed=snapshot.download_serial!=serial_;serial_=snapshot.download_serial;
         if(completed){view_->viewport()->update();bool matching=waiting_&&preview_mode_&&preview_intent_==selected_&&preview_generation_==generation_&&snapshot.download_preview&&snapshot.download_index==preview_intent_&&snapshot.download_serial!=preview_serial_&&isVisible();if(matching){if(snapshot.download_error){close_preview();preview_error_=ui::tr("预览暂不可用，可重试或先下载原文件。","Preview is unavailable. Retry or download the original first.");}else play(s(snapshot.download_path));}else if(snapshot.download_error&&snapshot.download_index==selected_)preview_error_=ui::tr("下载或校验未完成，请重试或打开作品来源。","Download or verification did not complete. Retry or open the source.");}
-        if(!fixture_&&!snapshot.download_busy&&!queue().isEmpty()){
-            auto next=queue().takeFirst();
-            if(next>=0&&next<entries_.size()&&!downloaded(entries_[next].toObject()))api.online(next,0);
-            api.state(&snapshot_);changed=true;
-        }
         if(completed||changed){update_details();view_->viewport()->update();}
     }
     bool fixture_tests(QString const& directory) {
+        QString a(40,'a'),b(40,'b'),removed(40,'c');
+        auto saved=QJsonDocument(QJsonArray{a,removed,b,a}).toJson();
+        if(remap(saved,{b,a})!=QList<int>{1,0}||!remap("[invalid",{a,b}).empty())return false;
         if(!allowed_cover(QUrl("https://svs.gsfc.nasa.gov/vis/cover.jpg"))||allowed_cover(QUrl("https://svs.gsfc.nasa.gov.evil.example/cover.jpg"))||allowed_cover(QUrl("https://user@svs.gsfc.nasa.gov/cover.jpg"))||allowed_cover(QUrl("http://svs.gsfc.nasa.gov/cover.jpg")))return false;
         QJsonArray fixtures;for(int n=0;n<8;++n){QString kind=n<4?"image":n<6?"gif":"video";fixtures.append(QJsonObject{{"id",QString("fixture-%1").arg(n)},{"title",QJsonObject{{"zh",QString("测试风景 %1").arg(n+1)},{"en",QString("Fixture landscape %1").arg(n+1)}}},{"kind",kind},{"filename",QString("fixture-%1.jpg").arg(n)},{"thumbnail_url",QString("https://thumb.wikimedia.org/fixture-%1.png").arg(n)},{"width",1920},{"height",1080},{"bytes",1200000+n*500000},{"author","Local UI fixture"},{"license","CC0"},{"source_url","https://example.org/source"},{"license_url","https://creativecommons.org/publicdomain/zero/1.0/"},{"tags",QJsonArray{"fixture-tag"}},{"fixture_downloaded",n==0}});}
         OnlinePage fixture(nullptr,false,fixtures);fixture.setObjectName("root");fixture.setAttribute(Qt::WA_StyledBackground);fixture.setStyleSheet(window()->styleSheet());fixture.resize(1000,660);

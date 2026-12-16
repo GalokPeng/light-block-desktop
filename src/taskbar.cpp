@@ -292,6 +292,23 @@ void configure() {
     if(CreateProcessW(g_app.exe,command,nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,g_app.directory,&startup,&process)) { client.process.reset(process.hProcess);CloseHandle(process.hThread);SetTimer(g_app.window,16,250,nullptr); }
 }
 bool has_session() { return bool(client.process); }
+static DWORD last_failure{};
+int restore_status(){
+    if(client.recovering||(client.stopping&&client.process))return -1;
+    if(client.recovery_failed)return int(last_failure?last_failure:ERROR_RETRY);
+    return int(last_failure);
+}
+void retry_restore(){
+    if(g_app.close_requested||client.recovering)return;
+    auto old=g_app.settings.taskbar_enabled;g_app.settings.taskbar_enabled=0;
+    if(!save_config()){g_app.settings.taskbar_enabled=old;last_failure=ERROR_WRITE_FAULT;return;}
+    client.recovery_failed=false;last_failure=0;
+    if(shutdown()){
+        if(client.recovery_failed)set_status(L"任务栏恢复失败，请在诊断中心查看原因",L"Recovery failed. See Diagnostics for details.");
+        else set_status(L"已恢复系统任务栏",L"System taskbar restored.");
+    }
+    else set_status(L"正在恢复系统任务栏…",L"Restoring the system taskbar…");
+}
 bool layout_recovery_tests() {
     if(layout_pending())return false;
     HWND window=CreateWindowExW(0,L"STATIC",L"layout-restore-fixture",WS_POPUP,0,0,400,48,nullptr,nullptr,g_app.instance,nullptr);if(!window)return false;
@@ -424,7 +441,7 @@ bool shutdown() {
     if(client.process) { tick();if(client.process) return false; }
     if(!client.recovery_failed&&(recovery_pending()||layout_pending())) {
         if(start_recovery()) return false;
-        client.recovery_failed=true;log_line(L"Taskbar recovery launch failed; receipt retained for next startup");
+        last_failure=ERROR_OPEN_FAILED;client.recovery_failed=true;log_line(L"Taskbar recovery launch failed; receipt retained for next startup");
     }
     return true;
 }
@@ -433,13 +450,15 @@ void tick() {
     if(!client.process || WaitForSingleObject(client.process.get(),0)==WAIT_OBJECT_0) {
         DWORD code=0;if(client.process) GetExitCodeProcess(client.process.get(),&code);client.process.reset();KillTimer(g_app.window,16);
         bool retiring=std::exchange(client.stopping,false);
+        if(code)last_failure=code;
         bool recovering=std::exchange(client.recovering,false);
-        if(recovering&&(code||recovery_pending()||layout_pending())) {client.recovery_failed=true;g_app.settings.taskbar_enabled=0;save_config();set_status(L"任务栏恢复暂未完成，恢复记录已保留；请稍后重新打开轻块桌面",L"Taskbar recovery is pending. Its recovery record is preserved; reopen Light Block Desktop to retry.");return;}
+        if(recovering&&(code||recovery_pending()||layout_pending())) {client.recovery_failed=true;g_app.settings.taskbar_enabled=0;save_config();set_status(L"任务栏恢复暂未完成，恢复记录已保留，请在故障诊断中心重试",L"Taskbar recovery is pending. Its recovery record is preserved. Retry in Diagnostics.");return;}
         // A successful cleanup must not relaunch a failing helper indefinitely.
         if(code&&!retiring&&!recovering&&g_app.settings.taskbar_enabled){g_app.settings.taskbar_enabled=0;save_config();}
         if(!recovering&&!client.recovery_failed&&(recovery_pending()||layout_pending())) {if(start_recovery()) {set_status(L"正在检查并恢复系统任务栏…",L"Checking and restoring the Windows taskbar…");return;}}
         if(code&&!retiring) { set_status(code==ERROR_BUSY?L"另一个轻块版本正在管理任务栏，请先关闭其任务栏美化":L"任务栏组件未能完成初始化，已停止美化",code==ERROR_BUSY?L"Another Light Block version owns the taskbar. Disable its styling first.":L"Taskbar initialization failed. Styling has been stopped."); }
         else if(!g_app.close_requested&&g_app.settings.taskbar_enabled) configure();
+        else if(!g_app.close_requested&&retiring&&!code)set_status(L"已恢复系统任务栏",L"System taskbar restored.");
     }
 }
 int helper_main(int argc,wchar_t **argv) {

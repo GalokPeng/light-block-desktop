@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <wchar.h>
-enum { LB_LAUNCHER_UI_ABI=1, LB_LAUNCHER_ICON_SIZE=32 };
+enum { LB_LAUNCHER_UI_ABI=2, LB_LAUNCHER_ICON_SIZE=32 };
 struct LauncherUiState { uint32_t revision;int count,indexing; };
 struct LauncherUiResult {
     uint64_t id;
@@ -17,5 +17,6 @@ struct LauncherUiApi {
     int (*icon)(uint64_t id,uint32_t* premultiplied_argb,int capacity);
     int (*activate)(uint64_t id);
     int (*tests)();
+    void (*personalize)(wchar_t const* path,int command,wchar_t const* keywords,int opens);
 };
 LauncherUiApi const* launcher_ui_api();

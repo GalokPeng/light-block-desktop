@@ -1,3 +1,4 @@
+#include "../src/asset_id.hpp"
 #pragma once
 #include "../src/plus_api.h"
 #include <QtConcurrent>
@@ -13,12 +14,22 @@ inline QJsonObject read(QString root=s(state.data)){
     if(!f.open(QIODevice::ReadOnly)||f.size()>1024*1024)return {};
     return QJsonDocument::fromJson(f.readAll()).object();
 }
-inline bool save(QJsonObject json,int action=717){
+inline QString assetId(QString const& path){return QString::fromStdWString(wallpaper_id(path.toStdWString()));}
+inline QStringList selectionIds(QString const& value){
+    auto ids=value.split('\n',Qt::SkipEmptyParts);
+    for(auto& id:ids)id=assetId(id);
+    ids.removeDuplicates();return ids;
+}
+inline bool save(QJsonObject json,int action=717,bool warn=true){
     auto root=s(state.data);
+    for(QString key:{"rotationSet","daySet","nightSet"}){
+        auto old=json.value(key).toString();
+        if(!old.isEmpty()&&!old.startsWith('@'))json[key]=selectionIds(old).join('\n');
+    }
     auto data=QJsonDocument(json).toJson(QJsonDocument::Compact);
     QSaveFile file(root+"/preferences.json");
     if(data.size()>1024*1024||!file.open(QIODevice::WriteOnly)||file.write(data)!=data.size()||!file.commit()){
-        QMessageBox::warning(QApplication::activeWindow(),tr("设置","Settings"),tr("未能保存设置，请检查可用空间和写入权限。","Could not save the change. Check free space and write access."));
+        if(warn)QMessageBox::warning(QApplication::activeWindow(),tr("设置","Settings"),tr("未能保存设置，请检查可用空间和写入权限。","Could not save the change. Check free space and write access."));
         return false;
     }
     if(api.action)api.action(action);
@@ -214,6 +225,17 @@ inline void diagnostics(QWidget* parent){
     grid->addRow(tr("收纳 / 任务栏美化 / 剪贴板已启用","Organizer / taskbar / clipboard enabled"),label(value(flags&4)+" / "+value(flags&8)+" / "+value(flags&16)));
     grid->addRow(tr("收纳 / 任务栏会话运行中","Organizer / taskbar sessions"),label(value(flags&32)+" / "+value(flags&64)));
     grid->addRow(tr("录制组件 / 上次编码器","Recorder / last encoder"),label(value(installed)+" / "+(encoder.isEmpty()?"—":encoder)));
+    auto restore=button(tr("仅恢复系统任务栏","Restore taskbar only"),[&]{
+        if(QMessageBox::question(&dialog,dialog.windowTitle(),tr("关闭任务栏美化并重试恢复系统任务栏？其他桌面设置保持不变。","Disable taskbar styling and retry recovery? Other desktop settings will stay unchanged."))==QMessageBox::Yes)api.action(720);
+    });
+    auto outcome=label("","muted",true);grid->addRow(restore,outcome);
+    auto sync=[=]{
+        int result=ext->taskbar_result();restore->setEnabled(result>=0);
+        wchar_t reason[220]{};
+        if(result>0)FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,nullptr,DWORD(result),0,reason,220,nullptr);
+        outcome->setText(result<0?tr("恢复中…","Restoring…"):result?QString("%1 · %2").arg(result).arg(s(reason).trimmed()):tr("未发现恢复异常","No recovery error"));
+    };
+    sync();QTimer poll;QObject::connect(&poll,&QTimer::timeout,&dialog,sync);poll.start(800);
     grid->addRow(tr("最近的异常","Recent issue"),label(reason,"muted",true));
     v->addStretch();tip(v,tr("报告仅含上方状态、错误码和显示器数量，不含原始日志、设备名、文件路径、截图或剪贴板内容。","Only status, codes and screen count are exported. No raw logs, device names, paths, captures or clipboard content."));
     v->addWidget(button(tr("导出脱敏报告…","Export sanitized report…"),[&,report]{
@@ -230,6 +252,7 @@ inline void settings(QVBoxLayout* layout,QWidget* parent){
     tip(form,tr("低功耗降低进程调度优先级及 GIF 刷新频率。高画质使用原始帧率。","Low power reduces scheduling priority and GIF paints. High quality follows the original frame rate."));
     form->addWidget(button(tr("配置壁纸自动轮播…","Wallpaper rotation…"),[=]{rotation(parent);}));
     form=section(layout,tr("剪贴板隐私","Clipboard privacy"));
+    toggle(form,tr("严格隐私 · 跳过来源不明的内容","Strict privacy · Skip unknown sources"),"clipStrict",0);
     rules(form,tr("不记录以下应用","Ignore applications"),"clipExclude","KeePass.exe; KeePassXC.exe");
     spin(form,tr("历史记录上限","History limit"),"clipCount",80,10,500);
     spin(form,tr("过期时间","Expiration"),"clipDays",0,0,365,tr(" 天"," days"))->setSpecialValueText(tr("不按时间清除","No expiry"));
@@ -250,7 +273,12 @@ inline void settings(QVBoxLayout* layout,QWidget* parent){
     form->addWidget(status);layout->addWidget(button(tr("故障诊断中心","Diagnostics"),[=]{diagnostics(parent);}));
 }
 inline QString probe(QString file);
+#include "privacy_boxes.inc"
 inline bool fixtures(QJsonObject& report){
+    auto boxes=privateBoxes("10\t6\t40\t16\t138\n42\t6\t72\t16\t1234\n73\t6\t95\t16\t5678\n\n0\t36\t60\t47\tdemo@sample.org\n\n4\t50\t30\t59\t123456",
+        {100,60},{200,120});
+    bool masked=boxes.size()==2&&boxes.first().bounds==QRect(14,6,182,32)&&boxes.last().bounds.x()==0;
+    report["redaction_split_words_and_scaling"]=masked;if(!masked)return false;
     auto ext=backend();if(!ext)return false;
     QTemporaryDir temp;if(!temp.isValid())return false;
     auto root=temp.path();auto dir=QDir(root);
@@ -283,6 +311,18 @@ inline bool fixtures(QJsonObject& report){
         result.waitForFinished();auto value=result.result();
         report[lang==1?"ocr_zh_status":"ocr_en_status"]=value.first;
         report[lang==1?"offline_ocr_zh":"offline_ocr_en"]=value.first>0?value.second:value.first==0?"unavailable":"failed";
+    }
+    {
+        QImage page(840,164,QImage::Format_Grayscale8);page.fill(Qt::white);QPainter pen(&page);
+        QFont f("Arial");f.setPixelSize(46);pen.setFont(f);pen.setPen(Qt::black);
+        pen.drawText(32,60,"138 1234 5678");pen.drawText(32,134,"sample@example.com");pen.end();
+        auto task=QtConcurrent::run([=]{
+            wchar_t data[8192]{};int status=ext->recognize(page.constBits(),840,164,4,data,8192);
+            return qMakePair(status,privateBoxes(s(data),page.size(),page.size()));
+        });
+        task.waitForFinished();auto pair=task.result();report["local_redaction_ocr_available"]=pair.first>0;
+        report["local_redaction_ocr_count"]=pair.second.size();
+        if(pair.first>0&&pair.second.size()<2)report["local_redaction_ocr_review"]=true;
     }
     wchar_t devicesOut[16384]{};
     report["audio_device_query"]=bool(ext->devices(0,devicesOut,16384)&&ext->devices(1,devicesOut,16384));
@@ -339,24 +379,51 @@ extern "C" __declspec(dllexport) int LightBlockFolderPreview(wchar_t const* path
     popup->move(qBound(area.left(),cursor.x()-100,area.right()-popup->width()+1),qBound(area.top(),cursor.y()-popup->height(),area.bottom()-popup->height()+1));
     popup->show();list->setFocus();return 1;
 }
-extern "C" __declspec(dllexport) int LightBlockRecognize(uintptr_t handle){
+extern "C" __declspec(dllexport) int LightBlockRecognizeV2(uintptr_t handle,uint64_t ticket,int smart){
     using namespace ui;
     auto ext=plus::backend();if(!ext)return 0;
     auto image=bitmap(handle);if(image.isNull())return 0;
+    auto original=image.size();
     if(image.width()>4096||image.height()>4096)image=image.scaled(4096,4096,Qt::KeepAspectRatio,Qt::SmoothTransformation);
     image=image.convertToFormat(QImage::Format_Grayscale8);
     auto dialog=new QDialog(nullptr,Qt::Dialog|Qt::WindowStaysOnTopHint);dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(ui::tr("本地识别","Offline recognition"));dialog->resize(510,380);
     auto layout=new QVBoxLayout(dialog);auto lang=new SettingsCombo;
-    lang->addItems(ui::tr("系统语言与二维码|中文|英文|仅二维码","System language + QR|Chinese|English|QR only").split('|'));layout->addWidget(lang);
+    lang->addItems(ui::tr("系统语言与二维码|中文|英文|仅二维码|智能打码","System language + QR|Chinese|English|QR only|Smart redaction").split('|'));layout->addWidget(lang);
     auto output=new QPlainTextEdit;layout->addWidget(output,1);auto info=label("","muted",true);layout->addWidget(info);
     auto copy=button(ui::tr("复制文字","Copy text"),[=]{QApplication::clipboard()->setText(output->toPlainText());});
     layout->addWidget(copy);
+    auto choices=new QListWidget;layout->insertWidget(1,choices,1);
+    auto cover=button(ui::tr("遮挡勾选内容","Mask selected items"),[=]{
+        QVector<int> boxes;
+        for(int i=0;i<choices->count();++i){
+            auto item=choices->item(i);if(item->checkState()!=Qt::Checked)continue;
+            auto r=item->data(Qt::UserRole).toRect();boxes<<r.x()<<r.y()<<r.right()+1<<r.bottom()+1;
+        }
+        if(boxes.isEmpty()){info->setText(ui::tr("请先勾选需要遮挡的内容。","Select at least one item."));return;}
+        if(ext->redact(ticket,boxes.constData(),int(boxes.size()/4)))dialog->close();
+        else info->setText(ui::tr("画面已变化或超出标注上限，请重新识别。","The image changed or the annotation limit was reached. Scan again."));
+    },nullptr,"primary");layout->addWidget(cover);
     auto run=[=](int mode){
+        choices->clear();choices->setVisible(mode==4);cover->setVisible(mode==4);cover->setEnabled(false);
+        output->setVisible(mode!=4);copy->setVisible(mode!=4);output->clear();
         info->setText(ui::tr("正在本地识别…","Recognizing locally…"));lang->setEnabled(false);copy->setEnabled(false);
         auto task=new QFutureWatcher<QPair<int,QString>>(dialog);
         QObject::connect(task,&QFutureWatcherBase::finished,dialog,[=]{
-            auto result=task->result();task->deleteLater();output->setPlainText(result.second);lang->setEnabled(true);
+            auto result=task->result();task->deleteLater();lang->setEnabled(true);
+            if(mode==4){
+                if(result.first<=0){info->setText(ui::tr("识别不可用，请检查 Windows OCR 语言组件或缩小选区。","Check Windows OCR language packs or try a smaller capture."));return;}
+                for(auto const& match:plus::privateBoxes(result.second,image.size(),original)){
+                    auto item=new QListWidgetItem(match.caption,choices);item->setData(Qt::UserRole,match.bounds);item->setCheckState(Qt::Checked);
+                    auto thumb=image.copy(int(match.bounds.x()*double(image.width())/original.width()),int(match.bounds.y()*double(image.height())/original.height()),
+                        std::max(1,int(match.bounds.width()*double(image.width())/original.width())),std::max(1,int(match.bounds.height()*double(image.height())/original.height())));
+                    item->setIcon(QPixmap::fromImage(thumb.scaled(168,36,Qt::KeepAspectRatio,Qt::SmoothTransformation)));choices->setIconSize({168,36});
+                }
+                cover->setEnabled(choices->count()>0);
+                info->setText(choices->count()?ui::tr("识别可能遗漏或扩大范围。确认后请检查遮挡效果，Ctrl+Z 可撤销。","Review the result for missed or oversized masks. Ctrl+Z undoes the batch."):
+                    ui::tr("未匹配到手机号、邮箱或证件号。请人工核对后再分享。","No matching phone, email or ID. Check manually before sharing."));return;
+            }
+            output->setPlainText(result.second);
             copy->setEnabled(!result.second.isEmpty());
             info->setText(result.first<=0?ui::tr("Windows OCR 不可用，请在语言设置中安装对应的文字识别组件。","Install the matching Windows OCR language feature in Language settings."):
                 result.first==2?ui::tr("已使用本机默认语言包识别英文，请核对结果。","Using the installed default OCR language for English. Please check the result."):
@@ -365,10 +432,10 @@ extern "C" __declspec(dllexport) int LightBlockRecognize(uintptr_t handle){
         task->setFuture(QtConcurrent::run([=]{
             QByteArray pixels(image.width()*image.height(),Qt::Uninitialized);
             for(int y=0;y<image.height();++y)memcpy(pixels.data()+image.width()*y,image.constScanLine(y),image.width());
-            QVector<wchar_t> out(65536);
-            auto status=ext->recognize(reinterpret_cast<unsigned char const*>(pixels.constData()),image.width(),image.height(),mode,out.data(),65536);
+            QVector<wchar_t> out(mode==4?512*1024:65536);
+            auto status=ext->recognize(reinterpret_cast<unsigned char const*>(pixels.constData()),image.width(),image.height(),mode,out.data(),unsigned(out.size()));
             return qMakePair(status,s(out.constData()).trimmed());
         }));
     };
-    QObject::connect(lang,&QComboBox::activated,dialog,run);dialog->show();dialog->raise();dialog->activateWindow();run(0);return 1;
+    QObject::connect(lang,&QComboBox::activated,dialog,run);dialog->show();dialog->raise();dialog->activateWindow();lang->setCurrentIndex(smart?4:0);run(lang->currentIndex());return 1;
 }

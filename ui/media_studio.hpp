@@ -17,6 +17,90 @@ class MediaStudioPage final:public QWidget {
     QString t(char const* zh,char const* en){return ui::tr(zh,en);}
     void remember(){if(loaded_.isEmpty())return;auto d=std::make_unique<Draft>();d->source=loaded_;d->first=first_->value();d->last=last_->value();for(int n=0;n<4;++n)d->crop[n]=crop_[n]->value();d->format=format_->currentIndex();d->fps=fps_->value();d->width=gif_width_->currentIndex();d->palette=palette_->currentIndex();draft_=std::move(d);}
     void stop_preview(){if(playing_){api.preview(-1,0);playing_=false;host_->hide();play_->setText(t("播放预览","Play preview"));}}
+    void drafts(){
+        QDialog d(this);d.setWindowTitle(t("录屏草稿箱","Recording drafts"));d.resize(580,360);
+        QVBoxLayout layout(&d);
+        layout.addWidget(label(t("关闭录屏预览时自动保存。删除草稿会保留源视频。","Closing a recording preview saves your edits. Removing a draft keeps the video."),"muted",true));
+        QListWidget list;layout.addWidget(&list,1);QDir dir(s(state.data)+"/recordings");
+        for(auto const& entry:dir.entryInfoList({"recording-*.lbdraft"},QDir::Files|QDir::NoSymLinks,QDir::Time)){
+            auto source=entry.absoluteFilePath().chopped(8);
+            auto item=new QListWidgetItem(entry.lastModified().toString("yyyy-MM-dd hh:mm  ·  ")+QFileInfo(source).fileName(),&list);
+            item->setData(Qt::UserRole,source);item->setToolTip(source);
+        }
+        if(!list.count())layout.addWidget(label(t("暂时没有录屏草稿","No recording drafts yet"),"muted"));else list.setCurrentRow(0);
+        auto actions=new QHBoxLayout;layout.addLayout(actions);
+        auto edit=button(t("继续编辑","Resume"),[&]{
+            if(!list.currentItem()||!backend_)return;
+            auto path=QDir::toNativeSeparators(list.currentItem()->data(Qt::UserRole).toString());
+            if(backend_->resume(w(path)))d.accept();
+            else QMessageBox::information(&d,d.windowTitle(),t("源文件正在使用或暂不可用。","Source in use or unavailable."));
+        },nullptr,"primary");
+        connect(&list,&QListWidget::itemDoubleClicked,edit,&QPushButton::click);
+        actions->addWidget(button(t("移除草稿","Discard edits"),[&]{
+            if(!list.currentItem()||!backend_)return;
+            auto path=QDir::toNativeSeparators(list.currentItem()->data(Qt::UserRole).toString());
+            if(backend_->in_use(w(path))){QMessageBox::information(&d,d.windowTitle(),t("请先关闭预览。","Close the preview first."));return;}
+            if(QMessageBox::question(&d,d.windowTitle(),t("放弃编辑？原录屏会保留。","Discard edits and keep the video?"))==QMessageBox::Yes&&QFile::remove(path+".lbdraft"))delete list.takeItem(list.currentRow());
+        }));actions->addStretch();actions->addWidget(edit);d.exec();
+    }
+    void workspace(){
+        QDir dir(s(state.data)+"/recordings");
+        QDialog d(this);d.setWindowTitle(t("录屏工作文件","Recording workspace"));d.resize(720,440);
+        auto layout=new QVBoxLayout(&d);
+        auto list=new QTreeWidget;list->setRootIsDecorated(false);list->setSelectionMode(QAbstractItemView::SingleSelection);
+        list->setHeaderLabels({t("状态","Status"),t("文件","File"),t("大小","Size"),t("时间","Date")});
+        auto summary=label("","muted",true);layout->addWidget(summary);layout->addWidget(list,1);
+        auto hint=label(t("仅可手动清理已导出的源录屏和可重建预览。中断、使用中和未导出内容受保护。","Only exported sources and rebuildable previews can be removed here. In-use, unexported and interrupted recordings are protected."),"muted",true);
+        layout->addWidget(hint);
+        auto row=new QHBoxLayout;layout->addLayout(row);
+        auto open=new QPushButton(t("打开所选","Open selected"));auto remove=new QPushButton(t("清理所选…","Remove selected…"));
+        row->addWidget(open);row->addWidget(button(t("打开文件夹","Show folder"),[=]{QDesktopServices::openUrl(QUrl::fromLocalFile(dir.absolutePath()));}));row->addStretch();row->addWidget(remove);
+        auto classify=[&](QString file){
+            if(!backend_||!backend_->in_use||backend_->in_use(w(QDir::toNativeSeparators(file)))||file==loaded_)return 0;
+            if(QFileInfo::exists(file+".lbdraft"))return 0;
+            if(QFileInfo::exists(file+".interrupted"))return 1;
+            auto name=QFileInfo(file).fileName();
+            if(QRegularExpression(R"(^(?:import-)?preview-[0-9]+\.mp4$)").match(name).hasMatch())return 2;
+            if(QRegularExpression(R"(^recording-(?:audio-)?[0-9]+\.(mp4|mkv)$)").match(name).hasMatch()){
+                QFile f(file+".exported");
+                if(!QFileInfo(f).isSymLink()&&f.open(QIODevice::ReadOnly)&&f.read(4)=="LB1")return 3;
+            }
+            return 4;
+        };
+        auto selection=[&]{
+            auto item=list->currentItem();int kind=item?item->data(0,Qt::UserRole).toInt():0;
+            open->setEnabled(kind!=0);remove->setEnabled(kind==2||kind==3);
+        };
+        auto populate=[&]{
+            list->clear();qint64 total=0;QStringList names={t("使用中","In use"),t("可尝试恢复","Interrupted"),t("预览","Preview"),t("曾导出","Exported"),t("保留","Protected")};
+            for(auto const& f:dir.entryInfoList({"*.mp4","*.mkv","*.gif"},QDir::Files|QDir::NoSymLinks,QDir::Time)){
+                auto kind=classify(f.absoluteFilePath());total+=f.size();
+                auto item=new QTreeWidgetItem(list,{names[kind],f.fileName(),QLocale().formattedDataSize(f.size()),f.lastModified().toString("yyyy-MM-dd hh:mm")});
+                item->setData(0,Qt::UserRole,kind);item->setData(1,Qt::UserRole,f.size());item->setData(2,Qt::UserRole,f.lastModified());
+            }
+            for(int n=0;n<4;++n)list->resizeColumnToContents(n);
+            summary->setText(t("%1 项 · 共 %2","%1 files · %2 total").arg(list->topLevelItemCount()).arg(QLocale().formattedDataSize(total)));selection();
+        };
+        connect(list,&QTreeWidget::itemSelectionChanged,&d,selection);
+        connect(open,&QPushButton::clicked,&d,[&]{
+            auto item=list->currentItem();if(!item)return;
+            auto file=dir.filePath(item->text(1));if(!classify(file))return;
+            stop_preview();if(backend_->open(w(QDir::toNativeSeparators(file)))){d.accept();refresh();}
+        });
+        connect(remove,&QPushButton::clicked,&d,[&]{
+            auto item=list->currentItem();if(!item)return;
+            auto file=dir.filePath(item->text(1));
+            if(QMessageBox::question(&d,d.windowTitle(),t("永久移除工作文件 %1？请确认已保留需要的原始片段。","Permanently remove %1? Check you have saved any source footage you need.").arg(item->text(1)),QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes)return;
+            auto kind=classify(file);QFileInfo now(file);
+            bool safe=(kind==2||kind==3)&&kind==item->data(0,Qt::UserRole).toInt()&&now.isFile()&&!now.isSymLink()&&
+                !(GetFileAttributesW(w(QDir::toNativeSeparators(dir.absolutePath())))&FILE_ATTRIBUTE_REPARSE_POINT)&&
+                now.size()==item->data(1,Qt::UserRole).toLongLong()&&now.lastModified()==item->data(2,Qt::UserRole).toDateTime();
+            if(!safe||!QFile::remove(file))QMessageBox::warning(&d,d.windowTitle(),t("文件状态改变或正在使用，未清理。","File changed or is in use. Nothing removed."));
+            else if(kind==3)QFile::remove(file+".exported");
+            populate();
+        });
+        populate();d.exec();
+    }
     void recover(){
         QDir dir(s(state.data)+"/recordings");QStringList candidates;
         for(auto name:dir.entryList({"recording-*.mp4.interrupted","recording-*.mkv.interrupted"},QDir::Files|QDir::NoSymLinks,QDir::Time)){
@@ -54,7 +138,7 @@ public:
     explicit MediaStudioPage(QWidget* parent=nullptr):QWidget(parent){
         backend_=static_cast<UiStudioApi const*>(api.extension(5));if(backend_&&(backend_->version!=LB_STUDIO_UI_ABI||backend_->size!=sizeof(UiStudioApi)))backend_=nullptr;
         auto outer=new QVBoxLayout(this);outer->setContentsMargins(0,0,0,0);outer->setSpacing(14);outer->addWidget(label(t("让每个片段，刚刚好。","Make every clip just right."),"section"));outer->addWidget(label(t("时间截取 · 画面裁剪 · 视频转 GIF · 独立导出，保留原素材","Time trim · Picture crop · Video to GIF · Export a new file and preserve the source"),"muted",true));
-        auto row=new QHBoxLayout;source_=new QLineEdit;source_->setReadOnly(true);source_->setPlaceholderText(t("选择视频或 GIF 文件","Choose a video or GIF"));row->addWidget(source_,1);browse_=button(t("选择素材…","Choose media…"),[this]{choose();});row->addWidget(browse_);recover_=button(t("找回中断录屏","Recover recording"),[this]{recover();});row->addWidget(recover_);outer->addLayout(row);details_=label(t("尚未选择素材","No media selected"),"muted",true);outer->addWidget(details_);
+        auto row=new QHBoxLayout;source_=new QLineEdit;source_->setReadOnly(true);source_->setPlaceholderText(t("选择视频或 GIF 文件","Choose a video or GIF"));row->addWidget(source_,1);browse_=button(t("选择素材…","Choose media…"),[this]{choose();});row->addWidget(browse_);recover_=button(t("找回中断录屏","Recover recording"),[this]{recover();});row->addWidget(recover_);row->addWidget(button(t("草稿箱","Drafts"),[this]{drafts();}));row->addWidget(button(t("工作文件","Workspace"),[this]{workspace();}));outer->addLayout(row);details_=label(t("尚未选择素材","No media selected"),"muted",true);outer->addWidget(details_);
         host_=new QWidget;host_->setAttribute(Qt::WA_NativeWindow);host_->setStyleSheet("background:#0c1016;");host_->setMinimumHeight(220);host_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);host_->hide();outer->addWidget(host_);play_=button(t("播放预览","Play preview"),[this]{if(playing_){stop_preview();return;}if(loaded_.isEmpty())return;host_->show();api.play_file(w(loaded_),uintptr_t(host_->winId()));playing_=true;play_->setText(t("停止预览","Stop preview"));});outer->addWidget(play_,0,Qt::AlignLeft);
         form_=new QWidget;auto form=new QFormLayout(form_);form->setContentsMargins(0,0,0,0);form->setVerticalSpacing(12);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);format_=new SettingsCombo;format_->addItems({t("高画质 MP4","High quality MP4"),t("动态 GIF（最多 256 色）","Animated GIF (up to 256 colours)"),t("无损 MKV（文件较大）","Lossless MKV (larger files)")});form->addRow(t("导出格式","Export format"),format_);
         first_=new SettingsDoubleSpinBox;last_=new SettingsDoubleSpinBox;for(auto box:{first_,last_}){box->setDecimals(3);box->setRange(0,86400);box->setSuffix(t(" 秒"," s"));box->setMinimumWidth(110);}auto times=new QHBoxLayout;times->addWidget(first_);times->addWidget(label(t("至","to")));times->addWidget(last_);form->addRow(t("时间范围","Time range"),times);

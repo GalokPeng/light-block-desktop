@@ -310,17 +310,17 @@ void stress_tick(void) {
     ULONGLONG now=GetTickCount64();track_child();stress.max_children=LB_MAX(stress.max_children,child_count());
     if(now-stress.started>65000 || g_app.count<6) { ++stress.failed;player_stop(TRUE);if(!g_app.player.process&&!g_app.wallpaper.process) stress_report();return; }
     if(stress.crash) {
-        if(!stress.phase) { player_request(g_app.items[4].path,FALSE);stress.phase=1; }
+        if(!stress.phase) { player_request(g_app.items[4].path.c_str(),FALSE);stress.phase=1; }
         else if(g_app.player.ready) { wchar_t text[160];StringCchPrintfW(text,160,L"{\"child_pid\":%lu,\"ready\":true}\n",g_app.player.pid);if(stress.report) write_utf8_atomic(stress.report,text);ExitProcess(99); }
         return;
     }
     if(stress.phase==0) {
-        if(stress.step>=12) { player_test_secondary(g_app.items[5].path);stress.requested=now;stress.phase=5;return; }
+        if(stress.step>=12) { player_test_secondary(g_app.items[5].path.c_str());stress.requested=now;stress.phase=5;return; }
         static const UINT sequence[]={0,4,5,1,4,5,2,4,5,3,4,5};
         if(stress.step==6) { /* Coalesce a burst before waiting for the latest GIF. */
-            player_request(g_app.items[0].path,FALSE);player_request(g_app.items[5].path,FALSE);player_request(g_app.items[1].path,FALSE);
+            player_request(g_app.items[0].path.c_str(),FALSE);player_request(g_app.items[5].path.c_str(),FALSE);player_request(g_app.items[1].path.c_str(),FALSE);
         }
-        UINT item=sequence[stress.step];player_request(g_app.items[item].path,FALSE);stress.requested=now;stress.phase=1;
+        UINT item=sequence[stress.step];player_request(g_app.items[item].path.c_str(),FALSE);stress.requested=now;stress.phase=1;
     } else if(stress.phase==1) {
         if(g_app.player.ready && !g_app.player.closing && !g_app.player.pending) {
             ++stress.confirmed;stress.max_first_frame=LB_MAX(stress.max_first_frame,now-stress.requested);stress.hold=now;stress.phase=2;
@@ -332,11 +332,11 @@ void stress_tick(void) {
     } else if(stress.phase==4 && !g_app.player.process) { ++stress.step;stress.phase=0; }
     else if(stress.phase==5) {
         if(g_app.player.ready&&g_app.wallpaper.ready) {
-            stress.secondary_pid=g_app.wallpaper.pid;DWORD before=g_app.player.pid;player_request(g_app.items[5].path,FALSE);if(before!=g_app.player.pid) ++stress.failed;
+            stress.secondary_pid=g_app.wallpaper.pid;DWORD before=g_app.player.pid;player_request(g_app.items[5].path.c_str(),FALSE);if(before!=g_app.player.pid) ++stress.failed;
             PostMessageW(g_app.wallpaper.window,WM_LB_CONTROL,1,0);stress.phase=8;
         }
         else if(now-stress.requested>15000) { ++stress.failed;player_stop(TRUE);stress.phase=3; }
-    }else if(stress.phase==6&&!g_app.player.process) { player_request(g_app.items[4].path,FALSE);stress.phase=7; }
+    }else if(stress.phase==6&&!g_app.player.process) { player_request(g_app.items[4].path.c_str(),FALSE);stress.phase=7; }
     else if(stress.phase==7&&g_app.player.ready) {
         stress.isolated=g_app.wallpaper.ready&&g_app.wallpaper.pid==stress.secondary_pid&&!g_app.wallpaper.pending_desktop&&g_app.wallpaper.paused&&!g_app.player.paused&&g_app.wallpaper.muted&&g_app.player.muted;
         player_stop(TRUE);stress.phase=3;

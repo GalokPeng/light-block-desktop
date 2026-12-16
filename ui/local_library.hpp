@@ -114,6 +114,7 @@ class LocalLibraryView final:public QListView {
     void queue_grid(){if(grid_queued_)return;grid_queued_=true;QTimer::singleShot(0,this,[this]{grid_queued_=false;geometry_grid();prioritize_visible();});}
     bool eventFilter(QObject* object,QEvent* event)override{if(object==viewport()&&(event->type()==QEvent::Resize||event->type()==QEvent::Show))queue_grid();return QListView::eventFilter(object,event);}
 public:
+    std::function<void(QMenu&,QString)> collection_actions;
     std::function<void(int)> selected,remove,rename_item;
     std::function<void(int,bool)> compress;
     explicit LocalLibraryView(QWidget* parent=nullptr):QListView(parent){
@@ -132,6 +133,7 @@ public:
             auto path=item->path;
             QPointer<LocalLibraryView> self(this);
             QMenu menu;
+            if(collection_actions)collection_actions(menu,path);
             auto rename=menu.addAction(ui::tr("重命名…","Rename…"));
             auto compressMenu=menu.addMenu(ui::tr("压缩壁纸","Compress wallpaper"));
             auto copy=compressMenu->addAction(ui::tr("压缩为副本","Save compressed copy"));
