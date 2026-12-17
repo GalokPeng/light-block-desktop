@@ -4,7 +4,7 @@
 <p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>下载最新安装包</strong></a> · <a href="#功能展示">功能展示</a> · <a href="https://light-block-desktop.vercel.app/?lang=zh">产品官网</a> · <a href="README.en.md">English</a> · <a href="CHANGES.md">更新日志</a></p>
 
 
-**v2.3.0 正式版。** 关闭录屏预览后，从草稿箱继续剪辑。截图可在本机识别并遮挡敏感信息，壁纸合集可直接轮播。收纳规则支持预演和撤销，便签待办可关联专注计时。
+**v2.3.1 正式版。** 优化收纳框展开、滚动和图标悬停。搜索支持中文首字母，找不到结果时也能继续输入。设置可直接搜索，任务栏可按前台应用调整显隐。
 
 ## 下载与安装
 

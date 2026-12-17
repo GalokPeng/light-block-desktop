@@ -15,6 +15,7 @@ QString read(QString const& file,bool* success=nullptr) {
     auto bytes=input.read(note_limit+1);if(bytes.size()>note_limit||input.error()!=QFile::NoError) return {};QStringDecoder decode(QStringDecoder::Utf8);QString text=decode(bytes);if(decode.hasError()) return {};if(success) *success=true;return text;
 }
 std::map<QString,QPointer<QTextDocument>> documents;
+void release_idle_documents();
 QTextDocument* document(QString const& file) { auto& value=documents[file];if(!value) { value=new QTextDocument(qApp);value->setDocumentLayout(new QPlainTextDocumentLayout(value));value->setDocumentMargin(0);value->setPlainText(read(file));value->setModified(false); }return value; }
 bool write(QString const& file,QString const& body) { auto bytes=body.toUtf8();if(bytes.size()>note_limit||QFileInfo(file).size()>note_limit) return false;QSaveFile output(file);return output.open(QIODevice::WriteOnly)&&output.write(bytes)==bytes.size()&&output.commit(); }
 QString save_error() { return ui::tr("保存失败或内容超过 1 MiB。文字仍保留在编辑区，请缩短内容或检查目录权限。","Save failed or text exceeds 1 MiB. Your text remains in the editor; shorten it or check folder permissions."); }
@@ -63,7 +64,8 @@ public:
         meta.setValue(key+"y",std::clamp(double(y()-area.y())/std::max(1,area.height()-height()),0.,1.));
     }
     Note(QString file):QWidget(nullptr,Qt::Tool|Qt::FramelessWindowHint),file_(file),tint_(note_color(file)) {
-        setWindowTitle(ui::tr("轻块桌面 · 桌面便签","Light Block · Desktop note"));setAttribute(Qt::WA_TranslucentBackground);setAttribute(Qt::WA_ShowWithoutActivating);setMinimumSize(220,150);setMouseTracking(true);body_=new QPlainTextEdit(this);body_->setFrameShape(QFrame::NoFrame);body_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);body_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);body_->document()->setDocumentMargin(0);body_->setDocument(document(file_));body_->setMouseTracking(true);palette_=button("◉",[this]{QPointer<Note> self(this);auto chosen=ui::dialogs::color(tint_,this,ui::tr("便签颜色","Note color"));if(self&&chosen.isValid()) { tint_=chosen;save();scheme();notes_refresh_page(); }},this);close_=button("×",[this]{close();},this);for(auto b:{palette_,close_}) b->setStyleSheet("QPushButton {background:transparent;color:#d9ece6;border:0;border-radius:6px;padding:0;font-size:17px;} QPushButton:hover {background:#426158;}");save_.setSingleShot(true);save_.setInterval(300);connect(&save_,&QTimer::timeout,this,[this]{save();});connect(body_,&QPlainTextEdit::textChanged,this,[this]{if(!loading_) { save_.start();update(); }});QSettings meta(metadata(file_),QSettings::IniFormat);resize(std::clamp(meta.value("note/width",290).toInt(),220,1400),std::clamp(meta.value("note/height",240).toInt(),150,1400));move(meta.value("note/x",180).toInt(),meta.value("note/y",160).toInt());auto fitToScreen=[this]{if(!dragging_)fitOnDisplay();};
+        setWindowTitle(ui::tr("轻块桌面 · 桌面便签","Light Block · Desktop note"));setAttribute(Qt::WA_TranslucentBackground);setAttribute(Qt::WA_ShowWithoutActivating);setMinimumSize(220,150);setMouseTracking(true);body_=new QPlainTextEdit(this);body_->setFrameShape(QFrame::NoFrame);body_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);body_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);body_->document()->setDocumentMargin(0);body_->setDocument(document(file_));
+        connect(this,&QObject::destroyed,qApp,[]{QTimer::singleShot(0,qApp,release_idle_documents);});body_->setMouseTracking(true);palette_=button("◉",[this]{QPointer<Note> self(this);auto chosen=ui::dialogs::color(tint_,this,ui::tr("便签颜色","Note color"));if(self&&chosen.isValid()) { tint_=chosen;save();scheme();notes_refresh_page(); }},this);close_=button("×",[this]{close();},this);for(auto b:{palette_,close_}) b->setStyleSheet("QPushButton {background:transparent;color:#d9ece6;border:0;border-radius:6px;padding:0;font-size:17px;} QPushButton:hover {background:#426158;}");save_.setSingleShot(true);save_.setInterval(300);connect(&save_,&QTimer::timeout,this,[this]{save();});connect(body_,&QPlainTextEdit::textChanged,this,[this]{if(!loading_) { save_.start();update(); }});QSettings meta(metadata(file_),QSettings::IniFormat);resize(std::clamp(meta.value("note/width",290).toInt(),220,1400),std::clamp(meta.value("note/height",240).toInt(),150,1400));move(meta.value("note/x",180).toInt(),meta.value("note/y",160).toInt());auto fitToScreen=[this]{if(!dragging_)fitOnDisplay();};
         fitToScreen();
         auto recheck=[this,fitToScreen]{QTimer::singleShot(120,this,fitToScreen);};
         auto watch=[this,recheck](QScreen* screen){
@@ -138,6 +140,17 @@ struct Page {
     QComboBox *filter{},*colors{};QCheckBox *done{},*pinned{},*has_due{};QDateTimeEdit* due{};
     QPushButton *palette{},*archive{};QLabel* status{};QTimer* save{};QString selected;bool loading{},dirty{},fixture{};
 } page;
+// The editor and a pinned note can share one document. Keep it (and its undo
+// stack) until the final editor lets go. Never evict a failed/dirty save.
+void release_idle_documents(){
+    for(auto it=documents.begin();it!=documents.end();){
+        auto doc=it->second.data();
+        if(doc&&(doc->isModified()||pins.contains(it->first)||
+            (page.window&&page.body&&page.body->document()==doc))){++it;continue;}
+        it=documents.erase(it);
+        if(doc)doc->deleteLater();
+    }
+}
 QString fixture_notes_root;
 QIcon note_swatch(QColor color) {QPixmap image(32,32);image.fill(Qt::transparent);QPainter p(&image);p.setRenderHint(QPainter::Antialiasing);p.setPen(QColor("#83969e"));p.setBrush(color);p.drawRoundedRect(QRectF(2,2,28,28),6,6);p.end();image.setDevicePixelRatio(2);return QIcon(image);}
 void select_note_color(int value) {
@@ -244,7 +257,7 @@ void select_item() {
     auto item=page.list->currentItem();if(!item) return;auto next=item->data(Qt::UserRole).toString();if(next==page.selected){refresh_options();return;}
     bool valid=false;auto content=read(next,&valid);
     if(!valid||!save_page()) { QSignalBlocker block(page.list);page.list->setCurrentRow(-1);for(int n=0;n<page.list->count();++n) if(page.list->item(n)->data(Qt::UserRole).toString()==page.selected) { page.list->setCurrentRow(n);break; }if(!valid) page.status->setText(ui::tr("便签超过 1 MiB 或无法读取，原文件已保留。","The note exceeds 1 MiB or cannot be read. The original file is preserved."));return; }
-    page.loading=true;page.selected=next;page.dirty=false;QSettings meta(metadata(next),QSettings::IniFormat);page.title->setText(meta.value("note/title",content.section('\n',0,0)).toString());page.body->setDocument(document(next));page.loading=false;refresh_options();
+    page.loading=true;page.selected=next;page.dirty=false;QSettings meta(metadata(next),QSettings::IniFormat);page.title->setText(meta.value("note/title",content.section('\n',0,0)).toString());page.body->setDocument(document(next));release_idle_documents();page.loading=false;refresh_options();
 }
 bool matches_note_filter(bool archived,bool done,int filter) {return archived==(filter==-2)&&(filter<0||done==(filter==1));}
 NoteIndex scanNotes(QString root,QString query,int filter,QHash<QString,IndexedNote> prior){
@@ -292,7 +305,7 @@ void applyIndex(NoteIndex data){
     if(current){page.list->setCurrentItem(current);select_item();if(selected==page.selected)page.list->verticalScrollBar()->setValue(scroll);}
     else if(!page.selected.isEmpty()||page.title->isEnabled()){
         page.loading=true;page.selected.clear();page.title->clear();auto empty=new QTextDocument(page.body);
-        empty->setDocumentLayout(new QPlainTextDocumentLayout(empty));page.body->setDocument(empty);page.loading=false;refresh_options();
+        empty->setDocumentLayout(new QPlainTextDocumentLayout(empty));page.body->setDocument(empty);release_idle_documents();page.loading=false;refresh_options();
     }
 }
 void list_notes(){
@@ -402,12 +415,18 @@ bool notes_ui_tests(QString const& directory) {
     QImage manager_frame(manager->size(),QImage::Format_ARGB32);manager_frame.fill(state.dark?QColor("#11151c"):QColor("#f4f7f5"));manager->render(&manager_frame);report["manager_rendered"]=manager_frame.save(directory+"/cpp-notes-manager.png");
     auto previous_theme=state.dark;state.dark=!previous_theme;QEvent palette_event(QEvent::ApplicationPaletteChange);QApplication::sendEvent(manager,&palette_event);report["manager_live_theme_updates"]=page.list->styleSheet().contains(state.dark?"#192330":"#edf2f2")&&page.body->styleSheet().contains(state.dark?"#18222f":"#fbfdfc");state.dark=previous_theme;QApplication::sendEvent(manager,&palette_event);
     report["manager_fixture_does_not_create_desktop_windows"]=pins.size()==initial_pins;
+    auto idleKey=directory+"/idle-test.txt";auto dirtyKey=directory+"/dirty-test.txt";
+    document(idleKey);auto dirtyDoc=document(dirtyKey);dirtyDoc->setModified(true);
+    auto openDoc=page.body->document();release_idle_documents();
+    report["evict_idle_keep_dirty_and_active"]=!documents.contains(idleKey)&&documents.contains(dirtyKey)&&page.body->document()==openDoc;
+    dirtyDoc->setModified(false);release_idle_documents();
     QPointer<QWidget> guardedManager(manager);dialogs::color_fixture=[](QColor const&,QWidget* owner,QString const&){delete owner;return QColor("#ff1234");};page.palette->click();dialogs::color_fixture=previousPicker;report["palette_owner_destroyed_during_dialog"]=guardedManager.isNull();manager=nullptr;
     bool ok=true;for(auto value:report) ok=ok&&value.toBool();report["passed"]=ok;QSaveFile output(directory+"/notes-ui-checks.json");if(!output.open(QIODevice::WriteOnly)) return false;auto bytes=QJsonDocument(report).toJson();return output.write(bytes)==bytes.size()&&output.commit()&&ok;
 }
 QWidget* notes_page(QWidget* parent) {
     if(page.window) { notes_refresh_page();return page.window; }
     page=Page{};auto root=new NotesRoot(parent);page.window=root;root->setObjectName("notesManager");
+    QObject::connect(root,&QObject::destroyed,qApp,[]{QTimer::singleShot(0,qApp,release_idle_documents);});
     auto outer=new QVBoxLayout(root);outer->setContentsMargins(0,0,0,0);outer->setSpacing(16);
     auto title=label(ui::tr("留住想法，也完成它。","Keep your ideas. Get things done."),"section");title->setMinimumHeight(30);outer->addWidget(title);
     auto top=new QHBoxLayout;top->setSpacing(10);

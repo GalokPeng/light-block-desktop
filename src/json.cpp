@@ -4,8 +4,8 @@
 static void space(Json *j,int *p) { while(*p<j->length && strchr(" \t\r\n",j->data[*p])) ++*p; }
 static int hex(char c) { if(c>='0'&&c<='9') return c-'0';if(c>='a'&&c<='f') return c-'a'+10;if(c>='A'&&c<='F') return c-'A'+10;return -1; }
 static int token(Json *j,JsonType type,int start) {
-    if(j->count>=16384) return -1;
-    if(j->count==j->capacity) { int capacity=j->capacity?j->capacity*2:128;auto *tokens=static_cast<JsonToken*>(realloc(j->tokens,(size_t)capacity*sizeof(JsonToken)));if(!tokens) return -1;j->tokens=tokens;j->capacity=capacity; }
+    if(j->count>=j->token_limit) return -1;
+    if(j->count==j->capacity) { int capacity=j->capacity?j->capacity*2:128;if(capacity>j->token_limit)capacity=j->token_limit;auto *tokens=static_cast<JsonToken*>(realloc(j->tokens,(size_t)capacity*sizeof(JsonToken)));if(!tokens) return -1;j->tokens=tokens;j->capacity=capacity; }
     int result=j->count++;j->tokens[result]=JsonToken{type,start,0,0,0};return result;
 }
 static int value(Json *j,int *p,int depth) {
@@ -37,18 +37,22 @@ static int value(Json *j,int *p,int depth) {
     }
     j->tokens[index].end=*p;j->tokens[index].next=j->count;return index;
 }
-BOOL json_parse(Json *j,const char *data,size_t bytes) {
-    Json result;Json *output=j;j=&result;if(!data || !bytes || bytes>4*1024*1024 || memchr(data,0,bytes)) return FALSE;
+static BOOL parse_limited(Json *j,const char *data,size_t bytes,int token_limit) {
+    if(token_limit<=0||token_limit>300000)return FALSE;
+    Json result;result.token_limit=token_limit;Json *output=j;j=&result;if(!data || !bytes || bytes>4*1024*1024 || memchr(data,0,bytes)) return FALSE;
     if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,data,(int)bytes,NULL,0)) return FALSE;
     j->data=static_cast<char*>(calloc(bytes+1,1));if(!j->data) return FALSE;memcpy(j->data,data,bytes);j->length=(int)bytes;
     int p=bytes>=3 && (BYTE)data[0]==0xef && (BYTE)data[1]==0xbb && (BYTE)data[2]==0xbf?3:0;
     if(value(j,&p,0)<0) { output->error=p;return FALSE; }space(j,&p);if(p!=j->length) { output->error=p;return FALSE; }*output=std::move(result);return TRUE;
 }
-BOOL json_file(Json *j,const wchar_t *path,DWORD limit) {
+BOOL json_parse(Json *j,const char *data,size_t bytes) {
+    return parse_limited(j,data,bytes,16384);
+}
+BOOL json_file(Json *j,const wchar_t *path,DWORD limit,int token_limit) {
     lb::unique_handle file(CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));if(!file) return FALSE;
     LARGE_INTEGER size{};if(!GetFileSizeEx(file.get(),&size)||size.QuadPart<=0||size.QuadPart>LB_MIN(limit,4*1024*1024)) return FALSE;
     auto data=std::unique_ptr<char[]>(new(std::nothrow) char[size_t(size.QuadPart)]);if(!data) return FALSE;DWORD read=0;
-    return ReadFile(file.get(),data.get(),DWORD(size.QuadPart),&read,nullptr) && read==DWORD(size.QuadPart) && json_parse(j,data.get(),read);
+    return ReadFile(file.get(),data.get(),DWORD(size.QuadPart),&read,nullptr) && read==DWORD(size.QuadPart) && parse_limited(j,data.get(),read,token_limit);
 }
 void json_free(Json *j) { j->clear(); }
 int json_property(const Json *j,int object,const char *name) {

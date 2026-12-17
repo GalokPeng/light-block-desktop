@@ -118,8 +118,73 @@ class Main:public QMainWindow {
         char const* en[]={"Windows manages warmth and scheduling.","This Windows version does not provide Night light.","System policy does not expose Night light settings.","Night light is unavailable in a remote display session.","The display driver does not support Night light."};
         reason=std::clamp(reason,0,4);control->setToolTip(t(zh[reason],en[reason]));control->setAccessibleDescription(control->toolTip());return control;
     }
+    void settings_finder(QVBoxLayout* layout) {
+        auto query=new QLineEdit;query->setObjectName("settingsFinder");query->setClearButtonEnabled(true);
+        query->setPlaceholderText(t("搜索设置、桌面美化和录屏选项","Search settings, appearance and capture"));
+        query->setAccessibleName(query->placeholderText());layout->addWidget(query);
+        auto results=new QListWidget;results->setObjectName("settingMatches");results->setMaximumHeight(206);
+        results->hide();layout->addWidget(results);
+        auto empty=label(t("没有匹配的设置，试试其他关键词。","No settings match. Try another keyword."),"muted");
+        empty->hide();layout->addWidget(empty);
+        connect(query,&QLineEdit::textChanged,results,[this,results,empty](QString text){
+            results->clear();text=text.simplified();
+            if(!text.isEmpty())for(int page:{4,1,2}){
+                auto root=pages_->widget(page);if(!root)continue;
+                auto prefix=page==4?t("设置","Settings"):page==1?t("美化","Appearance"):t("截屏与录屏","Capture and recording");
+                for(auto button:root->findChildren<QToolButton*>()){
+                    auto title=dynamic_cast<SectionButton*>(button);if(!title)continue;
+                    auto card=title->parentWidget();
+                    while(card&&card!=root&&card->objectName()!="surface")card=card->parentWidget();
+                    if(!card||card==root)continue;
+                    auto path=prefix+"  /  "+title->text();
+                    auto add=[=](QString caption,QWidget* target){
+                        if(!caption.contains(text,Qt::CaseInsensitive))return;
+                        auto entry=new QListWidgetItem(caption,results);
+                        entry->setData(Qt::UserRole,page);
+                        entry->setData(Qt::UserRole+1,QVariant::fromValue(static_cast<QObject*>(title)));
+                        entry->setData(Qt::UserRole+2,QVariant::fromValue(static_cast<QObject*>(target)));
+                    };
+                    if(title->text().contains(text,Qt::CaseInsensitive)){add(path,title);continue;}
+                    QSet<QString> seen;
+                    for(auto widget:card->findChildren<QWidget*>()){
+                        QString name;
+                        if(auto row=dynamic_cast<SettingsRow*>(widget))name=row->name->text();
+                        else if(auto b=qobject_cast<QPushButton*>(widget))name=b->text();
+                        else if(auto l=qobject_cast<QLabel*>(widget);l&&l->objectName()=="section")name=l->text();
+                        if(name.isEmpty()||seen.contains(name)||!name.contains(text,Qt::CaseInsensitive))continue;
+                        seen.insert(name);add(path+"  /  "+name,widget);
+                    }
+                }
+            }
+            empty->setVisible(!text.isEmpty()&&!results->count());
+            results->setVisible(results->count()>0);
+            if(results->count())results->setCurrentRow(0);
+        });
+        auto jump=[this,query](QListWidgetItem* item){
+            if(!item)return;
+            int page=item->data(Qt::UserRole).toInt();
+            QPointer<QToolButton> title=qobject_cast<QToolButton*>(item->data(Qt::UserRole+1).value<QObject*>());
+            QPointer<QWidget> target=qobject_cast<QWidget*>(item->data(Qt::UserRole+2).value<QObject*>());
+            if(!title||!target)return;
+            query->clear();navigate(page);
+            if(page_!=page||!title||!target)return;
+            title->setChecked(true);
+            QTimer::singleShot(0,title,[this,page,title,target]{
+                auto area=qobject_cast<QScrollArea*>(pages_->widget(page));
+                if(!area||!title||!target||page_!=page)return;
+                auto widget=target->isVisibleTo(area)?target.data():title.data();
+                area->ensureWidgetVisible(widget,12,65);
+                if(auto row=dynamic_cast<SettingsRow*>(widget))widget=row->value;
+                if(widget->focusPolicy()!=Qt::NoFocus)widget->setFocus(Qt::ShortcutFocusReason);
+            });
+        };
+        connect(results,&QListWidget::itemClicked,query,jump);
+        connect(results,&QListWidget::itemActivated,query,jump);
+        connect(query,&QLineEdit::returnPressed,results,[results,jump]{jump(results->currentItem());});
+    }
     QWidget* settings_page(std::initializer_list<int> groups) {
         auto body=new QWidget;auto layout=new QVBoxLayout(body);layout->setContentsMargins(0,0,6,0);layout->setSpacing(12);
+        if(*groups.begin()==0)settings_finder(layout);
         char const* zh[]={"播放与系统","桌面收纳","原生任务栏","鼠标与指针","截屏与录屏","工具偏好"};char const* en[]={"Playback and system","Desktop organizer","Native taskbar","Pointer","Capture and recording","Tool preferences"};
         if(std::find(groups.begin(),groups.end(),4)!=groups.end()){auto actions=new QHBoxLayout;actions->addWidget(button(t("开始截屏 / 录屏","Capture / record"),[]{api.action(701);},nullptr,"primary"));actions->addWidget(button(t("媒体工作台","Media studio"),[this]{show_tool_page(710);}));actions->addWidget(button(t("编辑剪贴板图片","Edit clipboard image"),[]{api.action(711);}));layout->addLayout(actions);layout->addWidget(label(t("框选后标注、贴图、滚动长截图或录屏；视频预览中拖动两端逐帧裁剪。","Select a region to annotate, pin, scroll-capture or record. Drag trim handles in the video preview to edit frame by frame."),"muted",true));}
         if(*groups.begin()==1){
@@ -138,15 +203,18 @@ class Main:public QMainWindow {
                 if(control) { control->setEnabled(!d.disabled);control->setAccessibleName(s(d.label));control->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Fixed);fields_[id]=control;values_[id]=d.value;form->addWidget(new SettingsRow(s(d.label),control)); }
             }
             if(section==1)plus::organizer(form);
+            if(section==2){
+                plus::rules(form,t("前台时保持显示","Always show for"),"barReveal","app.exe");
+                plus::rules(form,t("前台时优先隐藏","Prefer hiding for"),"barHide","game.exe");
+                plus::tip(form,t("自动隐藏开启时生效。用分号分隔程序名。显示优先，隐藏时仍可移到屏幕底边唤出。","When auto-hide is on, separate app names with semicolons. Show takes priority. The bottom edge still reveals the bar."));
+            }
             if(section==0) form->addWidget(new SettingsRow(t("系统护眼模式","System night light"),night_light_button()));v->addWidget(fields);connect(title,&QToolButton::toggled,fields,[fields,title](bool open){title->setArrowType(open?Qt::DownArrow:Qt::RightArrow);fields->setVisible(open);});if(section>=1&&section<=3)title->setChecked(false);layout->addWidget(card);
         }
         if(std::find(groups.begin(),groups.end(),4)!=groups.end())plus::recording(layout);
         if(std::find(groups.begin(),groups.end(),0)!=groups.end())plus::settings(layout,this);
         if(std::find(groups.begin(),groups.end(),1)!=groups.end()){auto card=new QFrame;card->setObjectName("surface");card->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Maximum);auto v=new QVBoxLayout(card);v->setContentsMargins(18,14,18,17);auto title=new SectionButton;title->setText(t("分组管理","Group management"));title->setChecked(false);title->setAccessibleName(title->text());title->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);title->setArrowType(Qt::RightArrow);title->setCheckable(true);v->addWidget(title);group_settings_=new GroupSettings;v->addWidget(group_settings_);group_settings_->hide();connect(title,&QToolButton::toggled,group_settings_,[this,title](bool open){title->setArrowType(open?Qt::DownArrow:Qt::RightArrow);group_settings_->setVisible(open);if(open)group_settings_->refresh();});layout->addWidget(card);}
         if(std::find(groups.begin(),groups.end(),0)!=groups.end()){
-            auto card=new QFrame;card->setObjectName("surface");auto box=new QVBoxLayout(card);
-            auto backupCard=new QFrame;backupCard->setObjectName("surface");auto backupBox=new QVBoxLayout(backupCard);
-            backupBox->addWidget(label(t("备份与恢复","Backup and recovery")));
+            auto backupBox=plus::section(layout,t("备份与恢复","Backup and recovery"));
             backupBox->addWidget(label(t("每日自动备份到本机，保留最近 3 份。备份含设置、收纳分组和便签原文，不含剪贴板和媒体文件，请妥善保管。","The last three daily backups stay on this PC. They contain settings, groups and unencrypted notes. Clipboard history and media are excluded."),"muted",true));
             auto last=label(backup::statusText(),"muted",true);backupBox->addWidget(last);
             auto check=new QTimer(last);connect(check,&QTimer::timeout,last,[last,check]{last->setText(backup::statusText());if(backup::backupState.load())check->stop();});check->start(2000);
@@ -154,11 +222,10 @@ class Main:public QMainWindow {
             actions->addWidget(button(t("导出备份…","Export…"),[this]{if(flush_pending()){api.action(715);backup::export_profile(this);}}));
             actions->addWidget(button(t("导入备份…","Import…"),[this]{if(flush_pending()){api.action(715);backup::import_profile(this);}}));
             actions->addWidget(button(t("备份目录","Backups folder"),[]{auto folder=s(state.data)+"/backups";if(QDir().mkpath(folder))QDesktopServices::openUrl(QUrl::fromLocalFile(folder));}));
-            actions->addStretch();backupBox->addLayout(actions);layout->addWidget(backupCard);
-            auto restoreCard=new QFrame;restoreCard->setObjectName("surface");auto restoreBox=new QVBoxLayout(restoreCard);
+            actions->addStretch();backupBox->addLayout(actions);
+            auto restoreBox=plus::section(layout,t("恢复系统桌面","Restore system desktop"));
             restoreBox->addWidget(new SettingsRow(t("收纳、任务栏、指针和壁纸","Organizer, taskbar, cursors and wallpaper"),button(t("一键恢复桌面…","Restore desktop…"),[this]{api.action(714);})));
-            layout->addWidget(restoreCard);
-            box->addWidget(label(t("存储空间","Storage")));box->addWidget(new storage::Panel);layout->addWidget(card);
+            plus::section(layout,t("存储空间","Storage"))->addWidget(new storage::Panel);
         }
         layout->addWidget(label(t("更改自动保存并生效。","Changes save and apply automatically."),"muted"));layout->addStretch();return scroll(body);
     }

@@ -14,12 +14,25 @@
 #include <regex>
 bool player_result_runtime_test(wchar_t const* source);
 
+#include <future>
 namespace lb::recording {
 namespace {
 struct Edits { RECT crop{};std::filesystem::path overlay; };
 struct MediaInfo { int width{},height{};int64_t duration{};double fps{24};bool audio{}; };
 struct EditSnapshot {RECT crop{};std::vector<capture::Annotation> items;};
+struct Checkpoint {
+    std::filesystem::path source;
+    int source_width{},source_height{};
+    Timeline range;
+    Edits edits;
+    std::vector<capture::Annotation> annotations;
+    int choice_format{},choice_resolution{},choice_fps{},choice_quality{};
+    bool choice_gif_fast{};
+};
 struct Session {
+    std::shared_ptr<Checkpoint> last_checkpoint;
+    std::future<bool> autosave;
+    ULONGLONG next_check{},last_write{};
     bool draft{},draft_saved{},draft_saving{},draft_failed{};
     HWND frame{},controls{},host{},timeline{},format{},resolution{},fps{},quality{},save{},copy{},close{},label{},editor{},overlay_window{};
     RECT region{},monitor_bounds{};HMONITOR monitor{};bool display_changed{},controls_excluded{};Timeline range;Settings settings{};
@@ -44,6 +57,34 @@ struct Session {
     UiRecordingState last_ui{};bool ui_valid{},restore_frame_after_edit{};
 };
 #include "recording_draft.inc"
+// Save at most once per sampling interval. Playhead-only updates are less
+// frequent. The worker never touches live controls or annotation history.
+static void checkpoint(Session& v,ULONGLONG now){
+    if(v.autosave.valid()){
+        if(v.autosave.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+        if(!v.autosave.get()){
+            v.last_checkpoint.reset();v.next_check=now+10000;
+            log_line(L"Recording checkpoint failed, retry scheduled");
+            ::set_status(L"录屏草稿暂未保存，稍后重试",L"Draft not saved yet. Retrying shortly.");
+        }
+    }
+    if(!v.draft||v.close_requested||v.phase!=3||v.ui_dragging||v.crop_drag||v.editor||
+       (v.imported&&!v.draft_saved)||now<v.next_check||v.range.frames<=0)return;
+    v.next_check=now+1500;
+    auto p=v.last_checkpoint.get();
+    if(p&&v.range.first==p->range.first&&v.range.last==p->range.last&&
+       (v.range.position==p->range.position||now-v.last_write<10000)&&
+       EqualRect(&v.edits.crop,&p->edits.crop)&&v.choice_format==p->choice_format&&
+       v.choice_resolution==p->choice_resolution&&v.choice_fps==p->choice_fps&&
+       v.choice_quality==p->choice_quality&&v.choice_gif_fast==p->choice_gif_fast&&
+       v.annotations==p->annotations)return;
+    try{
+        auto next=std::make_shared<Checkpoint>(Checkpoint{v.source,v.source_width,v.source_height,
+            v.range,v.edits,v.annotations,v.choice_format,v.choice_resolution,v.choice_fps,v.choice_quality,v.choice_gif_fast});
+        v.autosave=std::async(std::launch::async,[next]{return drafts::transfer(*next,false);});
+        v.last_checkpoint=std::move(next);v.last_write=now;
+    }catch(...){v.next_check=now+10000;log_line(L"Could not start recording checkpoint");}
+}
 std::unique_ptr<Session> session;
 std::vector<std::unique_ptr<Session>> results;
 Session* find_session(Session* value){if(session.get()==value)return value;for(auto& result:results)if(result.get()==value)return value;return nullptr;}
@@ -811,6 +852,8 @@ void open_media(HWND owner,wchar_t const* resume) {
         if(FAILED(current.error))current.audio_error=media_failure(current.error,current.directory/(L"probe-"+std::to_wstring(current.began)+L".log"));});
 }
 void tick_one(Session& state) {
+    if(state.autosave.valid()||(!state.close_requested&&state.phase==3))checkpoint(state,GetTickCount64());
+    if(state.close_requested&&state.autosave.valid())return;
     auto identity=&state;scope_exit refresh([identity]{if(auto owner=find_session(identity);owner&&!owner->close_requested)update_controls(*owner);});
     if(state.close_requested)state.encoder_probe.cancel=true;
     if(state.probe_thread.joinable()){
@@ -1055,6 +1098,17 @@ bool export_test(std::wstring const& directory) {
         Session saved;saved.source=source;saved.source_width=800;saved.source_height=450;saved.range.reset(1000,24);
         saved.range.first=4;saved.range.last=19;saved.range.position=10;saved.edits.crop={10,12,600,300};
         capture::Annotation a;a.tool=capture::Tool::text;a.style.bold=true;a.text=L"继续编辑";a.points={{30,50}};saved.annotations={a};
+        saved.draft=true;saved.phase=3;checkpoint(saved,1000);
+        if(!saved.autosave.valid())return false;
+        saved.autosave.wait();checkpoint(saved,2600);
+        if(saved.autosave.valid()||!saved.last_checkpoint)return false;
+        saved.range.position=11;checkpoint(saved,4200);if(saved.autosave.valid())return false;
+        saved.range.first=5;checkpoint(saved,5800);
+        if(!saved.autosave.valid())return false;
+        saved.autosave.wait();checkpoint(saved,5900);
+        Session recovered;recovered.source=source;recovered.source_width=800;recovered.source_height=450;recovered.range.reset(1000,24);
+        if(!drafts::transfer(recovered,true)||recovered.range.first!=5||recovered.range.position!=11||recovered.annotations!=saved.annotations)return false;
+        saved.range.first=4;saved.range.position=10;
         // Exercise the same asynchronous close path as an actual preview.
         if(session||!results.empty())return false;
         session=std::make_unique<Session>();auto& preview=*session;preview.draft=true;preview.close_requested=true;preview.phase=3;

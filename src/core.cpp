@@ -69,7 +69,7 @@ void error_box(HWND owner, const wchar_t *action, HRESULT hr) {
     log_line(L"%s: 0x%08lX",action,(unsigned long)hr);
     MessageBoxW(owner,message,tr(L"轻块桌面",L"Light Block Desktop"),MB_OK|MB_ICONWARNING);
 }
-BOOL write_utf8_atomic(const wchar_t *path, const wchar_t *text) {
+BOOL write_utf8_atomic(const wchar_t *path, const wchar_t *text, bool retry_busy_replace) {
     wchar_t temp[LB_PATH]; if(FAILED(StringCchPrintfW(temp,LB_PATH,L"%s.tmp",path))) return FALSE;
     int bytes=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text,-1,NULL,0,NULL,NULL);
     if(bytes<1) return FALSE;
@@ -79,8 +79,25 @@ BOOL write_utf8_atomic(const wchar_t *path, const wchar_t *text) {
     DWORD written=0; BOOL ok=FALSE;
     if(file!=INVALID_HANDLE_VALUE) { ok=WriteFile(file,utf8,(DWORD)bytes-1,&written,NULL) && written==(DWORD)bytes-1; if(ok) ok=FlushFileBuffers(file); CloseHandle(file); }
     free(utf8);
-    if(ok) ok=MoveFileExW(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
-    if(!ok) DeleteFileW(temp);
+    if(ok){
+        constexpr DWORD flags=MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;
+        ok=MoveFileExW(temp,path,flags);
+        if(!ok&&retry_busy_replace){
+            // A just-written destination can still be open without delete
+            // sharing. Retry the rename only, never rewrite or remove the old file.
+            DWORD error=GetLastError();
+            if(error==ERROR_ACCESS_DENIED||error==ERROR_SHARING_VIOLATION||error==ERROR_LOCK_VIOLATION){
+                DWORD attributes=GetFileAttributesW(path);
+                if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_REPARSE_POINT))){
+                    Sleep(1);
+                    ok=MoveFileExW(temp,path,flags);
+                    if(!ok)error=GetLastError();
+                }
+                if(!ok)SetLastError(error);
+            }
+        }
+    }
+    if(!ok){DWORD error=GetLastError();DeleteFileW(temp);SetLastError(error);}
     return ok;
 }
 wchar_t *read_utf8_file(const wchar_t *path,DWORD limit) {

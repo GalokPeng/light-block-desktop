@@ -29,6 +29,7 @@ struct RootListing {
     std::vector<Entry> files;
 };
 std::vector<RootListing> scan_roots(std::vector<std::wstring> const& roots,std::atomic_bool const* cancelled=nullptr);
+bool flush_changes();
 class Model {
     std::filesystem::path directory_;
     struct Step { std::vector<Entry> prior;bool removed{}; };
@@ -44,6 +45,12 @@ public:
     bool load();
     uint64_t revision{};
     bool save();
+    bool write_snapshot() const;
+    Model snapshot() const {
+        Model copy(directory_);copy.entries=entries;copy.groups=groups;copy.revision=revision;
+        return copy;
+    }
+    bool (*defer)(Model&){};
     bool apply_scan(std::vector<RootListing> const& roots,bool defer_new,bool protect_empty_roots);
     void initialize_groups();
     bool synchronize(std::vector<std::wstring> const& roots,bool defer_new,bool protect_empty_roots=false);

@@ -35,6 +35,8 @@ class Surface final : public QWidget,public QAbstractNativeEventFilter {
     HPOWERNOTIFY display_notify_{};
     HMODULE wts_{};
     bool paused_{},auto_paused_{},sound_{},locked_{},display_off_{},closing_{},ready_queued_{};
+    qint64 covered_at_{-1},resume_position_{},restart_at_{-1};
+    bool sleeping_{},test_sleep_{},resumed_{};
     QSize frame_size_;
     qint64 reported_position_{-1},reported_duration_{-1};
     UiMediaRect geometry_{};
@@ -45,7 +47,7 @@ class Surface final : public QWidget,public QAbstractNativeEventFilter {
     }
     void state() {reply(state_message,(paused_?1:0)|(sound_?0:2));}
     void playback() {
-        if(closing_) return;
+        if(closing_||sleeping_) return;
         if(paused_||auto_paused_) player_.pause();else player_.play();
     }
     void tracks() {
@@ -88,6 +90,26 @@ class Surface final : public QWidget,public QAbstractNativeEventFilter {
         show();ShowWindow(handle_,SW_SHOWNOACTIVATE);move_surface(true);layout_video();
         result_->ready=1;reply(ready_message);state();
     }
+    void idle(bool covered,qint64 now){
+        if(!result_->ready||closing_)return;
+        auto_paused_=covered;
+        if(covered){
+            if(covered_at_<0){covered_at_=now;playback();}
+            if(!sleeping_&&now-covered_at_>=90000){
+                resume_position_=player_.position();sleeping_=true;restart_at_=-1;
+                player_.stop();player_.setSource(QUrl());
+                log(QStringLiteral("Wallpaper decoder suspended"));
+            }
+        }else if(covered_at_>=0){
+            covered_at_=-1;
+            if(sleeping_){
+                sleeping_=false;restart_at_=elapsed_.elapsed();
+                player_.setSource(QUrl::fromLocalFile(QString::fromWCharArray(request_.path)));
+            }else playback();
+        }
+        if(restart_at_>=0&&elapsed_.elapsed()-restart_at_>14000)
+            fail(HRESULT_FROM_WIN32(ERROR_TIMEOUT),QStringLiteral("Wallpaper resume timed out"));
+    }
     void watch() {
         if(request_.parent&&WaitForSingleObject(HANDLE(request_.parent),0)!=WAIT_TIMEOUT) {close();return;}
         if(!move_surface()) {fail(HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE),QStringLiteral("Qt media parent disappeared"));return;}
@@ -95,7 +117,13 @@ class Surface final : public QWidget,public QAbstractNativeEventFilter {
             SYSTEM_POWER_STATUS power{};bool battery=request_.settings.battery_pause&&GetSystemPowerStatus(&power)&&power.ACLineStatus==0;
             bool paused=locked_||display_off_||battery||
                 (request_.fullscreen&&request_.fullscreen(uintptr_t(handle_),request_.settings.monitor));
-            if(result_->ready&&paused!=auto_paused_) {auto_paused_=paused;playback();}
+            idle(paused,elapsed_.elapsed());
+        }else if(test_sleep_&&result_->ready){
+            auto ms=elapsed_.elapsed();
+            if(ms<1100)idle(true,0);
+            else if(ms<1750)idle(true,91000);
+            else idle(false,92000);
+            if(ms>request_.probe_milliseconds&&!resumed_){fail(E_FAIL,QStringLiteral("Sleep probe did not resume"));return;}
         }
         if(request_.embed&&result_->ready) {
             auto position=player_.position(),duration=player_.duration();
@@ -146,11 +174,17 @@ public:
         if(request_.desktop||request_.embed) {setWindowFlags(Qt::FramelessWindowHint|Qt::Tool|Qt::WindowDoesNotAcceptFocus);setAttribute(Qt::WA_TransparentForMouseEvents);}
         else setWindowFlags(Qt::Window);
         setStyleSheet(QStringLiteral("background: black;"));resize(900,540);
+        test_sleep_=request_.probe_milliseconds>0&&!request_.desktop&&qEnvironmentVariableIntValue("LIGHTBLOCK_MEDIA_SLEEP_PROBE")==1;
         video_=new QVideoWidget(this);video_->setAttribute(Qt::WA_TransparentForMouseEvents);video_->setGeometry(rect());player_.setVideoOutput(video_);player_.setLoops(QMediaPlayer::Infinite);
         QObject::connect(&player_,&QMediaPlayer::tracksChanged,this,[this]{tracks();});
         QObject::connect(&player_,&QMediaPlayer::errorOccurred,this,[this](QMediaPlayer::Error,QString const& text){fail(E_FAIL,QStringLiteral("Qt FFmpeg decode failure: ")+text);});
-        QObject::connect(&player_,&QMediaPlayer::mediaStatusChanged,this,[this](QMediaPlayer::MediaStatus status){if(status==QMediaPlayer::LoadedMedia&&!player_.hasVideo()) fail(MF_E_INVALIDMEDIATYPE,QStringLiteral("Media has no video track"));});
-        QObject::connect(video_->videoSink(),&QVideoSink::videoFrameChanged,this,[this](QVideoFrame const& frame){if(closing_||!frame.isValid()) return;++result_->frames;if(frame_size_!=frame.size()) {frame_size_=frame.size();layout_video();}if(!result_->ready&&!ready_queued_) {ready_queued_=true;QTimer::singleShot(0,this,[this]{first_frame();});}});
+        QObject::connect(&player_,&QMediaPlayer::mediaStatusChanged,this,[this](QMediaPlayer::MediaStatus status){if(status!=QMediaPlayer::LoadedMedia||closing_||sleeping_)return;
+            if(!player_.hasVideo()){fail(MF_E_INVALIDMEDIATYPE,QStringLiteral("Media has no video track"));return;}
+            if(restart_at_>=0){
+                if(player_.isSeekable())player_.setPosition(resume_position_);
+                tracks();playback();if(paused_||auto_paused_)restart_at_=-1;
+            }});
+        QObject::connect(video_->videoSink(),&QVideoSink::videoFrameChanged,this,[this](QVideoFrame const& frame){if(closing_||sleeping_||!frame.isValid()) return;if(restart_at_>=0){restart_at_=-1;resumed_=true;log(QStringLiteral("Wallpaper decoder resumed"));}++result_->frames;if(frame_size_!=frame.size()) {frame_size_=frame.size();layout_video();}if(!result_->ready&&!ready_queued_) {ready_queued_=true;QTimer::singleShot(0,this,[this]{first_frame();});}});
         handle_=HWND(winId());reply(hello_message,LPARAM(handle_));
         if(request_.embed) {
             DWORD owner_pid{},host_pid{};GetWindowThreadProcessId(HWND(request_.owner),&owner_pid);GetWindowThreadProcessId(HWND(request_.embed),&host_pid);

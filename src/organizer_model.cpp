@@ -77,7 +77,9 @@ std::wstring Model::classify(std::wstring const& path,bool directory,bool system
 }
 bool Model::load() {
     auto file=directory_/L"organizer.json";std::error_code error;if(!std::filesystem::exists(file,error)) { if(error) return false;initialize_groups();return true; }
-    Json json;if(!json_file(&json,file.c_str(),4*1024*1024)||json_integer(&json,json_property(&json,0,"schema"),0)!=1) return false;
+    // A v1 profile can contain 10,000 entries with up to 25 tokens each.
+    // Increase only this local reader's budget. Other JSON inputs keep the lower limit.
+    Json json;if(!json_file(&json,file.c_str(),4*1024*1024,280000)||json_integer(&json,json_property(&json,0,"schema"),0)!=1) return false;
     int group_array=json_property(&json,0,"groups"),entry_array=json_property(&json,0,"entries");if(group_array<0||entry_array<0||json.tokens[group_array].type!=JSON_ARRAY||json.tokens[entry_array].type!=JSON_ARRAY) return false;
     std::vector<Group> next_groups;std::vector<Entry> next_entries;std::set<std::wstring> ids,paths;
     for(int n=group_array+1;n<json.tokens[group_array].next;n=json.tokens[n].next) {
@@ -102,11 +104,35 @@ bool Model::load() {
 }
 bool Model::save() {
     ++revision;
+    return defer?defer(*this):write_snapshot();
+}
+bool Model::write_snapshot() const {
     std::wstring text=L"{\"schema\":1,\"groups\":[";bool first=true;
     for(auto const& group:groups) { if(!first) text+=L",";first=false;text+=L"{\"id\":"+quote(group.id)+L",\"name\":"+quote(group.name)+L",\"patterns\":"+quote(group.patterns)+L",\"color\":"+std::to_wstring(group.color)+L",\"automatic\":"+(group.automatic?L"true":L"false")+L"}"; }
     text+=L"],\"entries\":[";first=true;
-    for(auto const& entry:entries) { if(!first) text+=L",";first=false;text+=L"{\"path\":"+quote(entry.path)+L",\"name\":"+quote(entry.name)+L",\"group\":"+quote(entry.group)+(entry.pin?L",\"pin\":"+std::to_wstring(entry.pin):L"")+L",\"system\":"+(entry.system?L"true":L"false")+L",\"loose\":"+(entry.loose?L"true":L"false")+L",\"external\":"+(entry.external?L"true":L"false")+L",\"custom_name\":"+(entry.custom_name?L"true":L"false")+L",\"manual_loose\":"+(entry.manual_loose?L"true":L"false")+L",\"positioned\":"+(entry.positioned?L"true":L"false")+L",\"x\":"+std::to_wstring(entry.position.x)+L",\"y\":"+std::to_wstring(entry.position.y)+L"}"; }
-    text+=L"]}\n";return write_utf8_atomic((directory_/L"organizer.json").c_str(),text.c_str())!=FALSE;
+    for(auto const& e:entries){
+        if(!first)text+=L",";first=false;
+        text+=L"{\"path\":"+quote(e.path)+L",\"name\":"+quote(e.name)+L",\"group\":"+quote(e.group);
+        if(e.pin)text+=L",\"pin\":"+std::to_wstring(e.pin);
+        if(e.system)text+=L",\"system\":true";
+        if(e.loose)text+=L",\"loose\":true";
+        if(e.external)text+=L",\"external\":true";
+        if(e.custom_name)text+=L",\"custom_name\":true";
+        if(e.manual_loose)text+=L",\"manual_loose\":true";
+        if(e.positioned)text+=L",\"positioned\":true";
+        if(e.position.x||e.position.y)text+=L",\"x\":"+std::to_wstring(e.position.x)+L",\"y\":"+std::to_wstring(e.position.y);
+        text+=L"}";
+    }
+    text+=L"]";
+    text+=L"}\n";
+    // Never replace a valid profile with one that cannot be loaded next time.
+    constexpr size_t limit=4*1024*1024;
+    if(text.size()>limit)return false;
+    if(text.size()>limit/3){
+        auto bytes=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0,nullptr,nullptr);
+        if(bytes<=0||size_t(bytes)>limit)return false;
+    }
+    return write_utf8_atomic((directory_/L"organizer.json").c_str(),text.c_str(),true)!=FALSE;
 }
 std::vector<RootListing> scan_roots(std::vector<std::wstring> const& roots,std::atomic_bool const* cancelled) {
     std::vector<RootListing> result;
@@ -320,7 +346,27 @@ static bool workflow_tests(std::filesystem::path const& dir){
     if(!loaded.restore_entry(path)||loaded.entries.size()!=10||!loaded.undo()||loaded.entries.size()!=11)return false;
     return std::filesystem::exists(path);
 }
+static bool large_profile_tests(std::filesystem::path root){
+    std::error_code error;std::filesystem::create_directories(root,error);if(error)return false;
+    // Old v1 snapshots encode all flags, even false ones. Exercise the old
+    // 16,384-token boundary as well as compact persistence.
+    std::wstring old=L"{\"schema\":1,\"groups\":[{\"id\":\"documents\",\"name\":\"Docs\"}],\"entries\":[";
+    for(int i=0;i<1200;++i){
+        if(i)old+=L",";
+        old+=L"{\"path\":\"C:\\\\test"+std::to_wstring(i)+L".txt\",\"name\":\"test\",\"group\":\"documents\",\"system\":false,\"loose\":false,\"external\":false,\"custom_name\":false,\"manual_loose\":false,\"positioned\":false,\"x\":0,\"y\":0}";
+    }
+    old+=L"]}";
+    if(!write_utf8_atomic((root/L"organizer.json").c_str(),old.c_str()))return false;
+    Model m(root);
+    if(!m.load()||m.entries.size()!=1200)return false;
+    m.entries[0].pin=1;m.entries[2].loose=true;
+    if(!m.save())return false;
+    Model reopened(root);
+    return reopened.load()&&reopened.entries.size()==1200&&reopened.entries[0].pin==1&&
+        reopened.entries[2].loose&&reopened.entries.back().path==m.entries.back().path;
+}
 bool model_tests(std::wstring const& directory) {
+    if(!large_profile_tests(std::filesystem::path(directory)/L"large-profile"))return false;
     std::error_code error;std::filesystem::create_directories(directory,error);if(error) return false;Model model(directory);model.initialize_groups();
     if(!workflow_tests(std::filesystem::path(directory)/L"workflow"))return false;
     if(model.classify(L"C:\\a.PDF",false)!=L"documents"||model.classify(L"C:\\a",true)!=L"folders") return false;

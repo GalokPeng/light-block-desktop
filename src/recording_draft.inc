@@ -22,7 +22,7 @@ struct Data {
         if(n<2&&(tool==1||tool==2||tool==3||tool==4||tool==9))throw 1;
     }
 };
-bool transfer(Session& v,bool reading)try{
+template<class Snapshot> bool transfer(Snapshot& v,bool reading)try{
     auto file=v.source;file+=L".lbdraft";
     WIN32_FILE_ATTRIBUTE_DATA attr{};
     if(!GetFileAttributesExW(v.source.c_str(),GetFileExInfoStandard,&attr))return false;

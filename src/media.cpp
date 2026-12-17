@@ -15,7 +15,8 @@ class Notify final : public IMFMediaEngineNotify {
     std::atomic<ULONG> refs_{1};
     HWND window_;
 public:
-    explicit Notify(HWND window) noexcept : window_(window) {}
+    LPARAM generation;
+    Notify(HWND window,LPARAM token) noexcept : window_(window),generation(token) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void **out) noexcept override {
         if(!out) return E_POINTER;*out=nullptr;
         if(IsEqualIID(id,IID_IUnknown)||IsEqualIID(id,IID_IMFMediaEngineNotify)) { *out=static_cast<IMFMediaEngineNotify*>(this);AddRef();return S_OK; }return E_NOINTERFACE;
@@ -24,7 +25,7 @@ public:
     ULONG STDMETHODCALLTYPE Release() noexcept override { ULONG value=--refs_;if(!value) delete this;return value; }
     HRESULT STDMETHODCALLTYPE EventNotify(DWORD event,DWORD_PTR p1,DWORD) noexcept override {
         if(event==MF_MEDIA_ENGINE_EVENT_NOTIFYSTABLESTATE) { SetEvent(reinterpret_cast<HANDLE>(p1));return S_OK; }
-        PostMessageW(window_,WM_LB_VIDEO,event,static_cast<LPARAM>(p1));return S_OK;
+        PostMessageW(window_,WM_LB_VIDEO,event,generation);return S_OK;
     }
 };
 
@@ -76,7 +77,10 @@ struct Worker {
     HRESULT error;
     UINT frames,changes; uint32_t last_hash;
     ULONGLONG began,frame_due{};
-    bool hidden_probe{},resizing_video{};
+    bool hidden_probe{},resizing_video{},sleeping{},sleep_probe{},resumed{};
+    ULONGLONG covered_since{},waking{};
+    double resume_position{};
+    LPARAM generation{};
     const wchar_t *path,*report;
 };
 static Worker s_worker;
@@ -153,13 +157,13 @@ static void video_resize(Worker *w) {
 static HRESULT video_open(Worker *w) {
     using StartupFn=HRESULT (WINAPI*)(ULONG,DWORD);
     using AttributesFn=HRESULT (WINAPI*)(IMFAttributes**,UINT32);
-    w->mf_library=LoadLibraryExW(L"mfplat.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!w->mf_library)w->mf_library=LoadLibraryExW(L"mfplat.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!w->mf_library) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     auto startup=reinterpret_cast<StartupFn>(GetProcAddress(w->mf_library,"MFStartup"));
     auto create_attributes=reinterpret_cast<AttributesFn>(GetProcAddress(w->mf_library,"MFCreateAttributes"));
     if(!startup||!create_attributes) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-    HRESULT hr=startup(MF_VERSION,MFSTARTUP_FULL);if(FAILED(hr)) return hr;w->mf_started=TRUE;
-    w->notify.attach(new(std::nothrow) Notify(w->window));if(!w->notify) return E_OUTOFMEMORY;
+    HRESULT hr=w->mf_started?S_OK:startup(MF_VERSION,MFSTARTUP_FULL);if(FAILED(hr)) return hr;w->mf_started=TRUE;
+    w->notify.attach(new(std::nothrow) Notify(w->window,++w->generation));if(!w->notify) return E_OUTOFMEMORY;
     winrt::com_ptr<IMFAttributes> attributes;winrt::com_ptr<IMFMediaEngineClassFactory> factory;
     hr=create_attributes(attributes.put(),4);if(FAILED(hr)) return hr;
     hr=attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK,w->notify.get());if(FAILED(hr)) return hr;
@@ -173,6 +177,7 @@ static HRESULT video_open(Worker *w) {
     hr=w->engine->SetSource(source);return SUCCEEDED(hr)?w->engine->Load():hr;
 }
 static void playback_pause(Worker *w) {
+    if(w->sleeping)return;
     BOOL paused=w->paused || w->auto_paused;
     if(w->engine) { if(paused) w->engine->Pause();else w->engine->Play(); }
     else if(w->image.count>1) { if(paused) KillTimer(w->window,1);else {w->frame_due=lb::next_frame_due(GetTickCount64(),w->image.delay);SetTimer(w->window,1,w->image.delay,NULL);} }
@@ -190,13 +195,60 @@ static void report(Worker *w) {
     StringCchPrintfW(text,1500,L"{\n  \"ready\": %s,\n  \"kind\": %d,\n  \"error\": %lu,\n  \"image_frames\": %u,\n  \"image_changes\": %u,\n  \"video_frames\": %llu,\n  \"video_dropped\": %llu,\n  \"working_set\": %llu,\n  \"private_bytes\": %llu,\n  \"elapsed_ms\": %llu\n}\n",w->ready?L"true":L"false",w->kind,(DWORD)w->error,w->frames,w->changes,rendered,dropped,(unsigned long long)memory.WorkingSetSize,(unsigned long long)memory.PrivateUsage,GetTickCount64()-w->began);
     write_utf8_atomic(w->report,text);
 }
+// Long idle is distinct from a normal pause. Preserve the GIF canvas
+// and its disposal state. Discard buffers that can be recreated on demand.
+static void idle_worker(Worker* w,BOOL covered,ULONGLONG now){
+    if(!w->ready||(!w->engine&&!w->sleeping&&w->image.count<=1))return;
+    auto fail=[&](HRESULT hr){
+        w->error=hr;
+        if(w->owner)PostMessageW(w->owner,WM_LB_ERROR,w->token,LPARAM(hr));
+        PostMessageW(w->window,WM_CLOSE,0,0);
+    };
+    w->auto_paused=covered;
+    if(covered){
+        if(!w->covered_since){w->covered_since=now;playback_pause(w);}
+        if(!w->sleeping&&now-w->covered_since>=90000){
+            w->sleeping=true;w->waking=0;
+            if(w->engine){
+                w->resume_position=w->engine->GetCurrentTime();
+                ++w->generation;
+                w->engine->Shutdown();w->engine_ex=nullptr;w->engine=nullptr;w->notify=nullptr;
+            }else{
+                auto& image=w->image;
+                image.scratch.reset();image.scratch_capacity=0;
+                if(image.disposal!=3){image.backup.reset();image.backup_capacity=0;}
+                image.decoder=nullptr;
+            }
+            log_line(L"Wallpaper decoder suspended");
+        }
+    }else if(w->covered_since){
+        w->covered_since=0;
+        if(!w->sleeping){playback_pause(w);return;}
+        w->sleeping=false;
+        if(w->kind==MEDIA_VIDEO){
+            w->waking=GetTickCount64();
+            auto hr=video_open(w);if(FAILED(hr)){fail(hr);return;}
+            w->engine->SetMuted(w->muted);
+        }else{
+            auto& image=w->image;
+            auto hr=image.factory->CreateDecoderFromFilename(w->path,nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,image.decoder.put());
+            if(FAILED(hr)){fail(hr);return;}
+            UINT count{};
+            if(FAILED(image.decoder->GetFrameCount(&count))||count!=image.count){
+                if(FAILED(hr=image_open(&image,w->path))){fail(hr);return;}
+            }
+            playback_pause(w);w->resumed=true;log_line(L"GIF decoder resumed");
+        }
+    }
+    if(w->waking&&GetTickCount64()-w->waking>14000)fail(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+}
 static LRESULT CALLBACK worker_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     Worker *w=&s_worker;
     switch(message) {
     case WM_ERASEBKGND:return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;HDC dc=BeginPaint(window,&ps);RECT r;GetClientRect(window,&r);
-        if(w->kind==MEDIA_VIDEO && w->engine_ex) w->engine_ex->UpdateVideoStream(NULL,NULL,NULL);
+        if(w->kind==MEDIA_VIDEO){if(w->engine_ex)w->engine_ex->UpdateVideoStream(NULL,NULL,NULL);}
         else { FillRect(dc,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));image_draw(dc,&w->image,r,w->desktop?g_app.settings.fit:1); }
         EndPaint(window,&ps);
         if(w->kind!=MEDIA_VIDEO && w->image.pixels) ready(w);
@@ -208,7 +260,13 @@ static LRESULT CALLBACK worker_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
         if(wp==PBT_POWERSETTINGCHANGE&&lp) {auto setting=reinterpret_cast<POWERBROADCAST_SETTING*>(lp);if(IsEqualGUID(setting->PowerSetting,display_state)&&setting->DataLength>=sizeof(DWORD)) {DWORD state{};memcpy(&state,setting->Data,sizeof state);w->display_off=state==0;PostMessageW(window,WM_TIMER,2,0);}}
         return TRUE;
     case WM_LB_VIDEO:
-        if(wp==MF_MEDIA_ENGINE_EVENT_CANPLAY) { video_resize(w);if(!w->paused && !w->auto_paused) w->engine->Play(); }
+        if(lp!=w->generation||!w->engine)return 0;
+        if(wp==MF_MEDIA_ENGINE_EVENT_CANPLAY) {
+            if(w->waking){
+                w->waking=0;w->resumed=true;log_line(L"Video decoder resumed");
+                if(std::isfinite(w->resume_position)&&w->resume_position>0)w->engine->SetCurrentTime(w->resume_position);
+            }
+            video_resize(w);if(!w->paused && !w->auto_paused) w->engine->Play(); }
         else if(wp==MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY || wp==MF_MEDIA_ENGINE_EVENT_PLAYING) { video_resize(w);ready(w); }
         else if(wp==MF_MEDIA_ENGINE_EVENT_SEEKED&&w->embed&&w->engine) {
             double seconds=w->engine->GetCurrentTime();
@@ -249,14 +307,16 @@ static LRESULT CALLBACK worker_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
                 if(!IsWindow(GetParent(window))||!refresh_desktop_geometry(w)) { w->error=HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);PostMessageW(window,WM_CLOSE,0,0);return 0; }
                 SYSTEM_POWER_STATUS power={};BOOL on_battery=g_app.settings.battery_pause && GetSystemPowerStatus(&power) && power.ACLineStatus==0;
                 BOOL paused=obscured(w->monitor)||w->locked||w->display_off||(g_app.settings.fullscreen_pause && fullscreen_on(w->monitor,window)) || on_battery;
-                if(w->ready&&paused!=w->auto_paused) { w->auto_paused=paused;playback_pause(w); }
+                idle_worker(w,paused,GetTickCount64());
+            }else if(w->sleep_probe&&w->ready){
+                auto ms=GetTickCount64()-w->began;idle_worker(w,ms<1900,ms<1100?1:92000);
             }
             if(!w->ready && GetTickCount64()-w->began>14000) { w->error=HRESULT_FROM_WIN32(ERROR_TIMEOUT);PostMessageW(window,WM_CLOSE,0,0); }
         } else if(wp==3) PostMessageW(window,WM_CLOSE,0,0);
         return 0;
     case WM_LB_CONTROL:
         if(wp==1) { w->paused=!w->paused;playback_pause(w); }
-        else if(wp==2 && w->engine) { w->muted=!w->muted;w->engine->SetMuted(w->muted); }
+        else if(wp==2 && w->kind==MEDIA_VIDEO) { w->muted=!w->muted;if(w->engine)w->engine->SetMuted(w->muted); }
         else if(wp==3 && w->engine) { double duration=w->engine->GetDuration();if(std::isfinite(duration)&&duration>0) w->engine->SetCurrentTime(std::clamp(double(lp)/1000.,0.,duration)); }
         else if(wp==4) { load_config();worker_power();video_resize(w);InvalidateRect(window,nullptr,FALSE); }
         else if(wp==5) { w->paused=lp!=0;playback_pause(w); }
@@ -335,6 +395,8 @@ int worker_main(int argc,wchar_t **argv) {
         if(w->display_notify) UnregisterPowerSettingNotification(w->display_notify);
         if(w->wts_library) {using Fn=BOOL(WINAPI*)(HWND);auto fn=reinterpret_cast<Fn>(GetProcAddress(w->wts_library,"WTSUnRegisterSessionNotification"));if(fn) fn(w->window);FreeLibrary(w->wts_library);}
     });
+    wchar_t probe[2]{};
+    w->sleep_probe=w->report&&!w->desktop&&GetEnvironmentVariableW(L"LIGHTBLOCK_MEDIA_SLEEP_PROBE",probe,2)==1&&probe[0]==L'1';
     if(w->desktop)worker_power();
     w->kind=media_kind(w->path);
     if(qt_media&&w->kind==MEDIA_VIDEO) return qt_media_main(w);
@@ -373,5 +435,6 @@ int worker_main(int argc,wchar_t **argv) {
         if(w->kind!=MEDIA_VIDEO) {w->frame_due=lb::next_frame_due(GetTickCount64(),w->image.delay);image_frame(w);}
     }
     MSG msg;while(GetMessageW(&msg,NULL,0,0)>0) { TranslateMessage(&msg);DispatchMessageW(&msg); }
+    if(w->sleep_probe&&!w->resumed)w->error=E_FAIL;
     report(w);return FAILED(w->error)?4:0;
 }

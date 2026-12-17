@@ -77,7 +77,7 @@ inline QVBoxLayout* section(QVBoxLayout* layout,QString heading){
     title->setArrowType(Qt::RightArrow);title->setCheckable(true);v->addWidget(title);
     auto body=new QWidget;auto form=new QVBoxLayout(body);form->setContentsMargins(0,8,0,0);form->setSpacing(4);v->addWidget(body);
     QObject::connect(title,&QToolButton::toggled,body,[=](bool on){title->setArrowType(on?Qt::DownArrow:Qt::RightArrow);body->setVisible(on);});
-    body->hide();layout->addWidget(card);return form;
+    title->setChecked(false);layout->addWidget(card);return form;
 }
 inline void organizer(QVBoxLayout* form){
     auto duration=new SettingsCombo;
@@ -270,7 +270,7 @@ inline void settings(QVBoxLayout* layout,QWidget* parent){
         QObject::connect(task,&QFutureWatcher<qint64>::finished,status,[=]{status->setText(tr("已释放 %1 MiB","Freed %1 MiB").arg(task->result()/1048576.,0,'f',1));task->deleteLater();});
         task->setFuture(QtConcurrent::run([=]{return clean(root,read(root),group);}));
     }));
-    form->addWidget(status);layout->addWidget(button(tr("故障诊断中心","Diagnostics"),[=]{diagnostics(parent);}));
+    form->addWidget(status);section(layout,tr("诊断与修复","Diagnostics and repair"))->addWidget(button(tr("故障诊断中心","Diagnostics"),[=]{diagnostics(parent);}));
 }
 inline QString probe(QString file);
 #include "privacy_boxes.inc"

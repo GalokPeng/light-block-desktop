@@ -47,6 +47,39 @@ bool snapshots(QString const& directory) {
     }
     QJsonArray memory_samples;auto memory_sample=[&](QString phase){PROCESS_MEMORY_COUNTERS_EX usage{};usage.cb=sizeof usage;bool measured=K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage),sizeof usage)!=FALSE;memory_samples.append(QJsonObject{{"phase",phase},{"measured",measured},{"private_bytes",double(usage.PrivateUsage)},{"working_set_bytes",double(usage.WorkingSetSize)},{"gdi_objects",int(GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS))},{"user_objects",int(GetGuiResources(GetCurrentProcess(),GR_USEROBJECTS))},{"widgets",QApplication::allWidgets().size()}});};memory_sample("main_initial");
     bool ok=true;QJsonObject report;report["width"]=width();report["height"]=height();report["python_runtime"]=false;report["fixture_layout_visible"]=isVisible();report["fixture_offscreen"]=testAttribute(Qt::WA_DontShowOnScreen);report["isolated_fixtures_inherit_main_theme"]=!styleSheet().isEmpty()&&qApp->styleSheet().contains(styleSheet());
+    {
+        auto root=pages_->widget(4);int count=0;
+        bool initial=true;
+        for(auto button:root->findChildren<QToolButton*>())if(auto section=dynamic_cast<SectionButton*>(button)){
+            auto body=section->parentWidget()->layout()->itemAt(1)->widget();
+            initial&=body&&section->isChecked()==(count<2)&&body->isHidden()==(count>=2);
+            if(body&&count>=2){
+                section->click();initial&=section->isChecked()&&!body->isHidden();
+                section->click();initial&=!section->isChecked()&&body->isHidden();
+            }
+            ++count;
+        }
+        report["settings_section_count"]=count;
+        report["only_first_two_open"]=initial&&count>=6;
+        auto finder=root->findChild<QLineEdit*>("settingsFinder");
+        auto matches=root->findChild<QListWidget*>("settingMatches");
+        bool search=finder&&matches;
+        if(search){
+            navigate(4);finder->setText("zzzz-empty-888");search=!matches->count();
+            finder->setText(t("存储空间","Storage"));search&=matches->count()>0;
+            QPointer<QToolButton> title;
+            if(matches->count())title=qobject_cast<QToolButton*>(matches->item(0)->data(Qt::UserRole+1).value<QObject*>());
+            finder->returnPressed();qApp->processEvents();
+            search&=title&&title->isChecked()&&finder->text().isEmpty();
+            if(title)title->setChecked(false);
+            finder->setText(t("前台时优先隐藏","Prefer hiding for"));
+            search&=matches->count()>0;finder->returnPressed();qApp->processEvents();
+            search&=page_==1;finder->clear();
+            for(auto b:pages_->widget(1)->findChildren<QToolButton*>())if(dynamic_cast<SectionButton*>(b))b->setChecked(false);
+            for(int i:{1,4})if(auto area=qobject_cast<QScrollArea*>(pages_->widget(i)))area->verticalScrollBar()->setValue(0);
+        }
+        report["settings_find_and_jump"]=search;ok=ok&&initial&&count>=6&&search;
+    }
     report["toggle_blocked_refresh_reversal_idle_settle"]=Toggle::fixture_tests();ok=report["toggle_blocked_refresh_reversal_idle_settle"].toBool()&&ok;
     for(int page=0;page<6;++page) { navigate(page);root_->layout()->activate();qApp->processEvents();QImage frame(size(),QImage::Format_ARGB32);frame.fill(Qt::transparent);render(&frame);ok=frame.save(directory+QString("/cpp-page-%1.png").arg(page))&&ok; }
     if(QFileInfo(s(state.data)).fileName().startsWith("lb-gallery-fixture-")&&qEnvironmentVariableIsSet("LB_TEST_GALLERY")){

@@ -419,7 +419,7 @@ static bool prepare_shutdown(void) {
 }
 static bool exit_checkpoint(bool closing) {
     // Flush debounced settings and every note before shutting down any owner.
-    if(lb::frontend::prepare_exit(closing)&&notes_flush()&&save_config()) return true;
+    if(lb::frontend::prepare_exit(closing)&&notes_flush()&&lb::organizer::flush_changes()&&save_config()) return true;
     lb::frontend::update_exit_failed();
     set_status(L"设置或便签未能保存，已取消退出。请检查数据目录后重试。",L"Settings or notes could not be saved. Exit was cancelled; check the data folder and retry.");
     log_line(L"shutdown checkpoint failed; application kept running");return false;
@@ -521,11 +521,13 @@ static void command(int id) {
         lb::prefs::stop_rotation();player_restore_wallpaper();settings_refresh();set_status(L"正在恢复桌面，请稍候",L"Restoring desktop…");break;
     }
     case 720:if(!fixture_mode)lb::taskbar::retry_restore();break;
-    case 715:save_config();break;
+    case 715:lb::organizer::flush_changes();save_config();break;
     case 717:case 718:case 719:{
+        auto showApps=lb::prefs::text("barReveal"),hideApps=lb::prefs::text("barHide");
         int prior=lb::prefs::seconds();auto exclude=lb::prefs::text("exclude");
         auto clips=lb::prefs::number("clipCount",80,10,500);int days=lb::prefs::number("clipDays",0,0,365);
         lb::prefs::reload();
+        if(!fixture_mode&&g_app.settings.taskbar_enabled&&(showApps!=lb::prefs::text("barReveal")||hideApps!=lb::prefs::text("barHide")))lb::taskbar::configure();
         if(prior!=lb::prefs::seconds()||exclude!=lb::prefs::text("exclude"))lb::organizer::timing_changed();
         if(days!=lb::prefs::number("clipDays",0,0,365)||clips!=lb::prefs::number("clipCount",80,10,500))lb::clipboard::retention_changed();
         if(g_app.wallpaper.window)PostMessageW(g_app.wallpaper.window,WM_LB_CONTROL,4,0);

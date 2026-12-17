@@ -1,3 +1,14 @@
+# v2.3.1 · 桌面收纳与搜索优化 / Smoother desktop organization and search
+
+- 优化收纳框展开、收起、滚动和图标悬停，减少图标较多时的重复绘制。修复大量图标的收纳配置在重启后可能读取失败的问题。
+- 修复搜索时输入框消失、无结果时显示空白的问题。支持按文件名、分组名和中文首字母查找，方向键可在结果中移动。
+- 设置页支持搜索并跳转到美化、截屏与录屏选项。开启任务栏自动隐藏后，可指定哪些前台应用保持显示任务栏、哪些优先隐藏。
+- 优化动态壁纸长时间暂停后的资源释放与恢复、在线壁纸缩略图重试和便签内存管理。编辑录屏时定期保存草稿进度。
+- Reduced redraws when expanding, collapsing, scrolling or hovering over desktop icons. Fixed an issue that could prevent large organizer profiles from loading after a restart.
+- The search field stays visible and shows an empty state when nothing matches. Search by file name, group or pinyin initials and use the arrow keys to navigate results.
+- Search settings to jump to appearance, screenshot and recording options. Set per-app visibility preferences for the auto-hiding taskbar.
+- Improved resource use and playback recovery after long wallpaper pauses, online thumbnail retries and memory use in Notes. Recording edits now save periodically to drafts.
+
 # v2.3.0 · 录屏草稿、截图打码与桌面整理 / Recording drafts, screenshot redaction and desktop organization
 
 - 关闭录屏预览后，可从「截屏 → 媒体工作台 → 草稿箱」继续编辑，保留时间范围、画面裁剪、标注和播放位置。草稿依赖原录屏。新增磁盘空间预警，优化计时、进度跳转和置顶预览。

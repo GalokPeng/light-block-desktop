@@ -125,7 +125,7 @@ MediaKind media_kind(const wchar_t *path);
 void log_line(const wchar_t *format, ...);
 void set_status(const wchar_t *zh, const wchar_t *en);
 void error_box(HWND owner, const wchar_t *action, HRESULT hr);
-BOOL write_utf8_atomic(const wchar_t *path, const wchar_t *text);
+BOOL write_utf8_atomic(const wchar_t *path, const wchar_t *text, bool retry_busy_replace=false);
 wchar_t *read_utf8_file(const wchar_t *path,DWORD limit);
 BOOL save_config(void);
 void load_config(void);

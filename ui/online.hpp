@@ -60,7 +60,23 @@ class OnlinePage:public QWidget {
     QStackedWidget *browse_{},*preview_stack_{};OnlinePoster *poster_{},*inspector_cover_{};QWidget* video_{};
     QLabel *title_{},*meta_{},*attribution_{},*popularity_{},*links_{},*hint_{},*message_{},*status_{},*result_count_{},*empty_{};
     QPushButton *preview_{},*download_{},*import_{},*refresh_button_{};QProgressBar* progress_{};QList<QPushButton*> filters_;
-    QNetworkAccessManager* network_{};QHash<QNetworkReply*,std::shared_ptr<CoverRequest>> requests_;QCache<int,QImage> covers_{32};QQueue<int> cover_queue_;QSet<int> cover_pending_,cover_failed_;QTimer cover_pump_;
+    QNetworkAccessManager* network_{};QHash<QNetworkReply*,std::shared_ptr<CoverRequest>> requests_;QCache<int,QImage> covers_{32};QQueue<int> cover_queue_;QSet<int> cover_pending_,cover_failed_;QTimer cover_pump_,retry_timer_;
+    QPushButton* retry_cover_{};
+    int retry_round_{};
+    void schedule_covers(){
+        if(fixture_||!isVisible()||cover_failed_.isEmpty()||retry_timer_.isActive())return;
+        constexpr int backoff[]={3000,12000,45000,120000};
+        retry_timer_.start(backoff[std::min(retry_round_,3)]);
+    }
+    void retry_covers(bool selected_only){
+        if(selected_only)cover_failed_.remove(selected_);
+        else {cover_failed_.clear();retry_round_=std::min(3,retry_round_+1);}
+        if(cover_failed_.isEmpty())retry_timer_.stop();
+        retry_cover_->hide();
+        if(selected_>=0)cover(selected_);
+        // Painting queues only visible rows. Do not download offscreen tiles.
+        view_->viewport()->update();
+    }
     UiState snapshot_{};uint32_t serial_{};int selected_{-1},kind_{},inflight_{};quint64 generation_{},cover_epoch_{};
     int preview_intent_{-1};quint64 preview_generation_{};uint32_t preview_serial_{};bool preview_mode_{},waiting_{},media_playing_{},fixture_{},last_dark_{};QString preview_error_;
     QString title(QJsonObject const& item)const{return item["title"].toObject()[state.english?"en":"zh"].toString();}
@@ -96,7 +112,9 @@ class OnlinePage:public QWidget {
     void pump_covers(){if(fixture_||!isVisible())return;while(inflight_<max_cover_jobs&&!cover_queue_.isEmpty()){int index=cover_queue_.dequeue();++inflight_;QString cached=cover_path(entries_[index].toObject());QFileInfo info(cached);if(info.isFile()&&info.size()>0&&info.size()<=max_cover_bytes)decode_cover(index,{},cover_epoch_,cached,false);else fetch_cover(std::make_shared<CoverRequest>(CoverRequest{index,0,cover_epoch_,QUrl(entries_[index].toObject()["thumbnail_url"].toString()),{},false}));}}
     void finish_cover(int index,quint64 epoch,QImage image) {
         if(epoch!=cover_epoch_)return;inflight_=std::max(0,inflight_-1);cover_pending_.remove(index);
-        if(image.isNull())cover_failed_.insert(index);else covers_.insert(index,new QImage(std::move(image)));view_->viewport()->update();
+        if(image.isNull()){cover_failed_.insert(index);schedule_covers();}
+        else{covers_.insert(index,new QImage(std::move(image)));if(cover_failed_.isEmpty())retry_round_=0;}
+        retry_cover_->setVisible(cover_failed_.contains(selected_));view_->viewport()->update();
         if(index==selected_){auto image=cover(index);inspector_cover_->display(image,kind_name(entries_[index].toObject()["kind"].toString()));if(!media_playing_)poster_->display(image,ui::tr("封面暂不可用","Cover unavailable"));}pump_covers();
     }
     void decode_cover(int index,QByteArray bytes,quint64 epoch,QString file,bool save) {
@@ -118,7 +136,7 @@ class OnlinePage:public QWidget {
             if(job->rejected||error!=QNetworkReply::NoError||status!=200||job->bytes.isEmpty()){finish_cover(job->index,job->epoch,{});return;}decode_cover(job->index,std::move(job->bytes),job->epoch,cover_path(entries_[job->index].toObject()),true);
         });
     }
-    void pause_covers(){++cover_epoch_;cover_pump_.stop();cover_queue_.clear();cover_pending_.clear();inflight_=0;auto replies=requests_.keys();requests_.clear();for(auto reply:replies){disconnect(reply,nullptr,this,nullptr);reply->abort();reply->deleteLater();}}
+    void pause_covers(){retry_timer_.stop();++cover_epoch_;cover_pump_.stop();cover_queue_.clear();cover_pending_.clear();inflight_=0;auto replies=requests_.keys();requests_.clear();for(auto reply:replies){disconnect(reply,nullptr,this,nullptr);reply->abort();reply->deleteLater();}}
     void refresh_catalog(){
         if(fixture_)return;
         if(snapshot_.download_busy||!queue().isEmpty()){status_->setText(ui::tr("请先结束当前下载，再刷新目录。","Finish the current download before refreshing the catalog."));return;}
@@ -133,7 +151,7 @@ class OnlinePage:public QWidget {
             *bytes+=reply->readAll();bool ok=reply->error()==QNetworkReply::NoError&&reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()==200&&!bytes->isEmpty()&&bytes->size()<=2*1024*1024;reply->deleteLater();refresh_button_->setEnabled(true);
             if(ok){QString directory=s(state.data)+"/online";ok=QDir().mkpath(directory);QTemporaryFile temporary(directory+"/catalog-download-XXXXXX.json");ok=ok&&temporary.open();if(ok){ok=temporary.write(*bytes)==bytes->size()&&temporary.flush();auto path=temporary.fileName();temporary.close();if(ok)ok=catalog_api->install(w(path))!=0;}}
             if(!ok){status_->setText(ui::tr("目录刷新失败，继续使用已验证的本地目录。","Refresh failed. The verified local catalog is still available."));return;}
-            close_preview();pause_covers();selected_=-1;covers_.clear();cover_failed_.clear();load_catalog();QStringList kinds{"image","gif","video"};for(int n=0;n<3;++n){int count=0;for(auto item:entries_)if(item.toObject()["kind"]==kinds[n])++count;filters_[n]->setText(kind_name(kinds[n])+"  "+QString::number(count));}filter_entries();status_->setText(ui::tr("在线目录已更新。","Online catalog updated."));
+            close_preview();pause_covers();selected_=-1;retry_cover_->hide();retry_round_=0;covers_.clear();cover_failed_.clear();load_catalog();QStringList kinds{"image","gif","video"};for(int n=0;n<3;++n){int count=0;for(auto item:entries_)if(item.toObject()["kind"]==kinds[n])++count;filters_[n]->setText(kind_name(kinds[n])+"  "+QString::number(count));}filter_entries();status_->setText(ui::tr("在线目录已更新。","Online catalog updated."));
         });
     }
     void load_catalog(){auto catalog_api=api.extension?static_cast<UiCatalogApi const*>(api.extension(6)):nullptr;QString path=catalog_api&&catalog_api->version==LB_ONLINE_CATALOG_ABI&&catalog_api->size==sizeof(UiCatalogApi)?s(catalog_api->path()):QString{};QFile catalog(path.isEmpty()?s(state.directory)+"/assets/online-wallpapers-v2.json":path);if(catalog.open(QIODevice::ReadOnly)&&catalog.size()<=2*1024*1024){auto object=QJsonDocument::fromJson(catalog.readAll()).object();if(object["schema_version"].toInt()==4&&object["entries"].toArray().size()<=120)entries_=object["entries"].toArray();}}
@@ -144,7 +162,7 @@ class OnlinePage:public QWidget {
         if(!rows.isEmpty()){int row=rows.indexOf(keep);view_->setCurrentIndex(model_->index(row<0?0:row));}else update_details();
     }
     void selected(QModelIndex const& current) {
-        close_preview();selected_=current.isValid()?current.data(Qt::UserRole).toInt():-1;preview_error_.clear();if(selected_>=0){auto image=cover(selected_);auto kind=kind_name(entries_[selected_].toObject()["kind"].toString());poster_->display(image,kind);inspector_cover_->display(image,kind);}update_details();
+        close_preview();selected_=current.isValid()?current.data(Qt::UserRole).toInt():-1;retry_cover_->setVisible(cover_failed_.contains(selected_));preview_error_.clear();if(selected_>=0){auto image=cover(selected_);auto kind=kind_name(entries_[selected_].toObject()["kind"].toString());poster_->display(image,kind);inspector_cover_->display(image,kind);}update_details();
     }
     struct PendingDownloads {
         QList<int> waiting;
@@ -263,7 +281,7 @@ class OnlinePage:public QWidget {
         hint_->setText(!fixture_&&!queue().isEmpty()?ui::tr("排队中 %1 项 · 最多重试两次","%1 queued · up to two retries").arg(queue().size()):ui::tr("动态预览静音播放 10 秒，离开即停。原文件支持校验和断点续传。","Muted 10s previews stop when you leave. Downloads resume where supported and are verified."));
     }
 protected:
-    void showEvent(QShowEvent* event)override {QWidget::showEvent(event);view_->viewport()->update();if(selected_>=0)inspector_cover_->display(cover(selected_),kind_name(entries_[selected_].toObject()["kind"].toString()));update_details();}
+    void showEvent(QShowEvent* event)override {QWidget::showEvent(event);if(!cover_failed_.isEmpty()){retry_round_=0;retry_covers(false);}view_->viewport()->update();if(selected_>=0)inspector_cover_->display(cover(selected_),kind_name(entries_[selected_].toObject()["kind"].toString()));update_details();}
     void hideEvent(QHideEvent* event)override {suspend();QWidget::hideEvent(event);}
 public:
     void location_menu(QPoint point) {
@@ -299,7 +317,12 @@ public:
         view_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view_,&QWidget::customContextMenuRequested,this,&OnlinePage::location_menu);
         browse_=new QStackedWidget;browse_->addWidget(view_);preview_stack_=new QStackedWidget;poster_=new OnlinePoster;preview_stack_->addWidget(poster_);video_=new QWidget;video_->setAttribute(Qt::WA_NativeWindow);video_->setStyleSheet("background:#0c1016;");preview_stack_->addWidget(video_);browse_->addWidget(preview_stack_);left->addWidget(browse_,1);empty_=label(ui::tr("没有匹配的壁纸，试试其他关键词。","No matching wallpapers. Try another keyword."),"muted",true);empty_->hide();left->addWidget(empty_);status_=label(ui::tr("精选直链 · 图片与视频由原始来源提供","Curated links · Images and videos come from their original sources"),"muted",true);left->addWidget(status_);layout->addLayout(left,1);
-        auto panel=new QFrame;panel->setObjectName("panel");panel->setFixedWidth(282);auto right=new QVBoxLayout(panel);right->setContentsMargins(16,18,16,16);right->setSpacing(10);title_=label({},"section",true);title_->setTextFormat(Qt::PlainText);right->addWidget(title_);inspector_cover_=new OnlinePoster;inspector_cover_->setFixedHeight(166);right->addWidget(inspector_cover_);preview_=button(ui::tr("开始预览","Start preview"),[this]{toggle_preview();});right->addWidget(preview_);
+        auto panel=new QFrame;panel->setObjectName("panel");panel->setFixedWidth(282);auto right=new QVBoxLayout(panel);right->setContentsMargins(16,18,16,16);right->setSpacing(10);title_=label({},"section",true);title_->setTextFormat(Qt::PlainText);right->addWidget(title_);inspector_cover_=new OnlinePoster;inspector_cover_->setFixedHeight(166);right->addWidget(inspector_cover_);
+        retry_timer_.setSingleShot(true);
+        connect(&retry_timer_,&QTimer::timeout,this,[this]{if(isVisible())retry_covers(false);});
+        retry_cover_=button(ui::tr("重新加载封面","Retry cover"),[this]{retry_covers(true);});
+        retry_cover_->hide();right->addWidget(retry_cover_);
+        preview_=button(ui::tr("开始预览","Start preview"),[this]{toggle_preview();});right->addWidget(preview_);
         meta_=label({},"muted",true);attribution_=label({},"muted",true);attribution_->setTextFormat(Qt::PlainText);popularity_=label({},"muted",true);right->addWidget(meta_);right->addWidget(attribution_);right->addWidget(popularity_);links_=new QLabel;links_->setWordWrap(true);links_->setOpenExternalLinks(false);connect(links_,&QLabel::linkActivated,this,[](QString const& link){QUrl url(link);if(url.scheme()=="https"&&url.userInfo().isEmpty())QDesktopServices::openUrl(url);});right->addWidget(links_);hint_=label({},"muted",true);right->addWidget(hint_);right->addStretch();message_=label({},"muted",true);right->addWidget(message_);progress_=new QProgressBar;progress_->setRange(0,100);progress_->hide();right->addWidget(progress_);
         download_=button(ui::tr("下载原文件","Download original"),[this]{enqueue();},nullptr,"primary");right->addWidget(download_);
         import_=button(ui::tr("应用到桌面  →","Apply to desktop  →"),[this]{apply_selection();},nullptr,"secondary");right->addWidget(import_);layout->addWidget(panel);
@@ -323,6 +346,12 @@ public:
         for(int n=0;n<8;++n){QImage cover(480,270,QImage::Format_RGB32);QPainter p(&cover);QLinearGradient gradient(0,0,480,270);gradient.setColorAt(0,QColor::fromHsv((n*41+190)%360,130,95));gradient.setColorAt(1,QColor::fromHsv((n*41+225)%360,110,210));p.fillRect(cover.rect(),gradient);p.setPen(QColor("#d5e9e0"));p.setFont(QFont("Segoe UI",16));p.drawText(cover.rect(),Qt::AlignCenter,QString("LOCAL FIXTURE %1").arg(n+1));p.end();fixture.covers_.insert(n,new QImage(cover));}
         fixture.show();qApp->processEvents();QDir().mkpath(directory);auto render=[&](QString name){QImage image(fixture.size(),QImage::Format_ARGB32_Premultiplied);image.fill(Qt::transparent);fixture.render(&image);return image.save(directory+"/"+name+".png");};
         for(int n=0;n<8;++n){qApp->processEvents();fixture.view_->doItemsLayout();}QRect row0=fixture.view_->visualRect(fixture.model_->index(0)),row2=fixture.view_->visualRect(fixture.model_->index(2)),row3=fixture.view_->visualRect(fixture.model_->index(3));bool threeColumns=row0.top()==row2.top()&&row3.top()>row0.top()&&row2.right()<fixture.view_->viewport()->width();bool ok=render("online-card-grid")&&threeColumns;fixture.toggle_preview();qApp->processEvents();bool inline_image=fixture.browse_->currentIndex()==1&&fixture.poster_->has_image();ok=render("online-image-preview")&&ok;fixture.close_preview();fixture.kind_=2;fixture.filters_[2]->setChecked(true);fixture.filter_entries();fixture.toggle_preview();UiState completed{};completed.download_serial=fixture.serial_+1;completed.download_index=fixture.selected_;completed.download_preview=1;int initial=fixture.selected_;fixture.selected(fixture.model_->index(1));fixture.selected(fixture.model_->index(0));fixture.refresh(completed);bool stale=!fixture.preview_mode_&&!fixture.media_playing_&&fixture.selected_==initial;fixture.toggle_preview();completed.download_serial++;fixture.refresh(completed);bool dynamic=fixture.media_playing_&&fixture.preview_stack_->currentIndex()==1;fixture.suspend();bool stopped=!fixture.media_playing_&&!fixture.preview_mode_;fixture.kind_=0;fixture.filters_[0]->setChecked(true);fixture.filter_entries();fixture.search_->setText("fixture-tag");bool tags=fixture.model_->rowCount()==4;fixture.search_->setText("landscape");bool bilingual=fixture.model_->rowCount()==4;bool empty=fixture.selection_test();ok=ok&&inline_image&&stale&&dynamic&&stopped&&tags&&bilingual&&empty&&fixture.requests_.isEmpty();
+        fixture.cover_failed_.insert(0);fixture.cover_failed_.insert(1);
+        auto selected=fixture.selected_;fixture.selected_=0;
+        fixture.retry_covers(true);
+        ok=ok&&!fixture.cover_failed_.contains(0)&&fixture.cover_failed_.contains(1);
+        fixture.retry_covers(false);ok=ok&&fixture.cover_failed_.isEmpty();
+        fixture.selected_=selected;
         static QStringList calls;calls.clear();auto oldPreview=api.preview;auto oldOnline=api.online;api.preview=[](int index,uintptr_t){calls<<QString("preview:%1").arg(index);};api.online=[](int index,int action){calls<<QString("online:%1:%2").arg(index).arg(action);};fixture.fixture_=false;fixture.selected_=0;fixture.waiting_=false;fixture.media_playing_=fixture.preview_mode_=true;fixture.apply_selection();fixture.fixture_=true;api.preview=oldPreview;api.online=oldOnline;bool applyOrder=calls==QStringList{"preview:-1","online:0:3"}&&!fixture.media_playing_&&!fixture.preview_mode_;ok=ok&&applyOrder;
         UiState downloading{};downloading.download_busy=1;downloading.download_index=0;downloading.download_stage=1;downloading.download_total=1200000;downloading.download_elapsed=2;
         fixture.refresh(downloading);bool connection=fixture.progress_->maximum()==0&&fixture.message_->text().contains("2");

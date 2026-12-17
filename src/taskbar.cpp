@@ -1,4 +1,5 @@
 #include "taskbar.hpp"
+#include "preferences.hpp"
 #include "taskbar_recovery.hpp"
 #include "taskbar_policy.hpp"
 #include "desktop_layer.hpp"
@@ -250,6 +251,34 @@ struct Visibility {
     }
     ~Visibility() { restore(); }
 };
+enum class BarRule {automatic,show,hide};
+BarRule app_rule(std::wstring const& file,std::wstring const& show,std::wstring const& hide){
+    if(file.empty())return BarRule::automatic;
+    if(lb::prefs::matches(file,show))return BarRule::show;
+    return lb::prefs::matches(file,hide)?BarRule::hide:BarRule::automatic;
+}
+struct AppPolicy {
+    LONG sequence{-1};DWORD pid{};std::wstring show,hide;
+    BarRule cached{BarRule::automatic};
+    BarRule current(LONG update,HWND active,HWND bar){
+        if(sequence!=update){
+            sequence=update;lb::prefs::reload();pid=0;
+            show=lb::prefs::text("barReveal");hide=lb::prefs::text("barHide");
+        }
+        if((show.empty()&&hide.empty())||!active||active==bar||!IsWindowVisible(active)||IsIconic(active)||
+            lb::desktop_layer::is_surface(active)||MonitorFromWindow(active,MONITOR_DEFAULTTONULL)!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL))
+            return BarRule::automatic;
+        DWORD next=window_pid(active);
+        if(!next)return BarRule::automatic;
+        if(pid!=next){
+            pid=next;cached=BarRule::automatic;
+            unique_handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+            wchar_t path[LB_PATH];DWORD n=LB_PATH;
+            if(process&&QueryFullProcessImageNameW(process.get(),0,path,&n))cached=app_rule(path,show,hide);
+        }
+        return cached;
+    }
+};
 struct Coverage { RECT strip;HWND bar;bool covered{}; };
 BOOL CALLBACK covered_window(HWND window,LPARAM value) {
     auto &coverage=*reinterpret_cast<Coverage*>(value);if(window==coverage.bar || !IsWindowVisible(window)||IsIconic(window)) return TRUE;
@@ -371,6 +400,9 @@ bool visibility_tests() {
     int previous=adjustments;step(105001,bar);return writes==102&&adjustments==previous+1; // Reconcile a late cached-size window without another system write.
 }
 bool fullscreen_tests(){
+    if(app_rule(L"C:\\app\\reader.exe",L"OTHER.exe; Reader.exe",L"*.exe")!=BarRule::show||
+       app_rule(L"game.exe",L"",L"game*.exe")!=BarRule::hide||
+       app_rule(L"",L"*",L"*")!=BarRule::automatic)return false;
     RECT full{0,0,1920,1080},work{0,0,1920,1032};
     if(!work_area_frame(work,true,work,full)||!work_area_frame(work,false,work,full)||!work_area_frame(full,false,full,work))return false;
     if(work_area_frame({100,100,1000,1032},false,work,full)||work_area_frame({0,0,960,1032},false,work,full)||work_area_frame(full,true,work,full)||work_area_frame({1920,0,3840,1032},true,work,full))return false;
@@ -475,7 +507,7 @@ int helper_main(int argc,wchar_t **argv) {
     auto control=static_cast<Control*>(MapViewOfFile(mapping.get(),FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(Control)));if(!control) return ERROR_INVALID_PARAMETER;scope_exit unmap([&]{UnmapViewOfFile(control);});
     FILETIME created{},exit{},kernel{},user{};if(!GetProcessTimes(parent.get(),&created,&exit,&kernel,&user) || control->parent_created!=((ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime)) return ERROR_INVALID_PARAMETER;
     com_apartment apartment(COINIT_APARTMENTTHREADED);if(FAILED(apartment.result())) return ERROR_NOT_SUPPORTED;
-    LayoutSession session;Visibility visibility;ShellEpoch epoch;LayoutStatus last_layout{};LayoutHeartbeat beat;
+    AppPolicy policy;LayoutSession session;Visibility visibility;ShellEpoch epoch;LayoutStatus last_layout{};LayoutHeartbeat beat;
     while(WaitForSingleObject(parent.get(),120)==WAIT_TIMEOUT && InterlockedCompareExchange(&control->enabled,0,0)) {
         MSG message;while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) { TranslateMessage(&message);DispatchMessageW(&message); }
         LONG before=InterlockedCompareExchange(&control->sequence,0,0);if(before&1) continue;Control wanted=*control;MemoryBarrier();if(before!=InterlockedCompareExchange(&control->sequence,0,0)) continue;
@@ -506,7 +538,11 @@ int helper_main(int argc,wchar_t **argv) {
         if(status.host_width>0&&status.group_left>=0&&status.group_right>status.group_left&&status.group_right<=status.host_width) {
             double scale=double(bounds.right-bounds.left)/status.host_width;strip.left=bounds.left+LONG(std::lround(status.group_left*scale));strip.right=bounds.left+LONG(std::lround(status.group_right*scale));
         }
-        Coverage coverage{strip,bar};EnumWindows(covered_window,reinterpret_cast<LPARAM>(&coverage));POINT cursor{};GetCursorPos(&cursor);
+        auto rule=policy.current(wanted.sequence,visibility.foreground,bar);
+        if(rule==BarRule::show){visibility.update(bounds,false,true,focus_changed);continue;}
+        Coverage coverage{strip,bar,rule==BarRule::hide};
+        if(!coverage.covered)EnumWindows(covered_window,reinterpret_cast<LPARAM>(&coverage));
+        POINT cursor{};GetCursorPos(&cursor);
         bool edge=bottom_edge(cursor,screen);RECT hover=strip;InflateRect(&hover,5,6);bool hovering=PtInRect(&hover,cursor)!=FALSE;
         // Sample the OS's bounded mouse history only in the strip. A quick
         // bottom-edge gesture can otherwise fall entirely between 120 ms ticks.
