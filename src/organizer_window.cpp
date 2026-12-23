@@ -38,7 +38,12 @@ struct Tile {
         return group ? identity==group_id : identity==path;
     }
 };
-struct Loose { HWND window{};std::wstring path,icon_key;POINT position{},pressed{};bool dragging{},hint{true},hint_hover{},hint_pressed{}; };
+struct DropBatch {
+    std::atomic_bool cancel{},done{};
+    std::wstring group;
+    std::vector<Entry> prepared;
+};
+struct Loose { ULONGLONG hintUntil=GetTickCount64()+10000;size_t index{};size_t extra{}; HWND window{};std::wstring path,icon_key;POINT position{},pressed{};bool dragging{},hint{true},hint_hover{},hint_pressed{}; };
 struct ArrivalAnchor {
     POINT point{};ULONGLONG captured{};bool valid{};
     void capture(POINT p,ULONGLONG now){point=p;captured=now;valid=true;}
@@ -275,6 +280,7 @@ struct ShelfWriter {
 } shelf_writer;
 struct FrameSample {int height;double finish,cost;};
 struct Shelf {
+    std::shared_ptr<DropBatch> batch;
     std::vector<FrameSample>* probe{};
     std::set<std::wstring> selected,box_initial;
     bool boxing{},suppress_open{};
@@ -1103,6 +1109,8 @@ void apply_listing(std::vector<RootListing> const& listing) {
             if(placed){arrival_anchor.valid=false;if(!shelf.model->save())shelf.model->entries=std::move(entries);}
         }
         rebuild_loose();schedule_collect();reflow();
+    }else if(shelf.model->over_capacity){
+        set_status(L"超过收纳上限（含系统入口共 16384 项），已保留原配置，请减少桌面项目。",L"Organizer limit reached (16384 including system items). Profile preserved. Reduce desktop items.");
     }else if(shelf.window) SetTimer(shelf.window,2,5000,nullptr);
 }
 std::shared_ptr<DirectoryScan> begin_scan(std::vector<std::wstring> const& roots){
@@ -1398,10 +1406,20 @@ LRESULT CALLBACK edit_keys(HWND window,UINT message,WPARAM wp,LPARAM lp,UINT_PTR
 void rebuild_loose() {
     if(interaction_busy()){if(shelf.window)SetTimer(shelf.window,5,200,nullptr);return;}
     std::unordered_map<std::wstring,Entry const*> pending;
-    for(auto const& entry:shelf.model->entries)if(entry.loose)pending.emplace(entry.path,&entry);
+
     RECT work=monitor_work();
     if(IsRectEmpty(&work))return;
     int loose_width=std::max(scaled(184),cell_size()),loose_height=row_size()+scaled(30);
+    int rows=std::max(1,(int(work.bottom-work.top)-scaled(12))/(loose_height+scaled(8)));
+    int cols=std::max(1,(int(work.right-work.left)-scaled(18))/(loose_width+scaled(8)));
+    size_t limit=std::min(24,rows*cols),extra=0;
+    bool layoutChanged=false;
+    for(auto& entry:shelf.model->entries)if(entry.loose){
+        bool overflow=pending.size()>=limit;
+        if(overflow!=entry.overflow){entry.overflow=overflow;layoutChanged=true;}
+        if(overflow)++extra;else pending.emplace(entry.path,&entry);
+    }
+    if(layoutChanged)++shelf.model->revision;
     std::erase_if(shelf.loose,[&](auto const& item){
         auto found=pending.find(item->path);
         if(found==pending.end()){
@@ -1418,6 +1436,7 @@ void rebuild_loose() {
                 if(size.right!=loose_width||size.bottom!=loose_height||bounds.left!=x||bounds.top!=y)
                     SetWindowPos(item->window,nullptr,x,y,loose_width,loose_height,SWP_NOZORDER|SWP_NOACTIVATE);
             }
+            item->index=size_t(found->second-shelf.model->entries.data());item->extra=0;
             if(!found->second->manual_loose&&g_app.settings.organizer_auto_collect)item->hint=true;
             InvalidateRect(item->window,nullptr,FALSE);
         }
@@ -1425,9 +1444,15 @@ void rebuild_loose() {
     });
     size_t count=shelf.loose.size();
     for(auto const& entry:shelf.model->entries)if(entry.loose&&pending.contains(entry.path)){
-        auto item=std::make_unique<Loose>();item->path=entry.path;int rows=std::max(1,int(work.bottom-work.top)/(loose_height+scaled(8)));item->position={work.left+scaled(18)+int(count/size_t(rows))*(loose_width+scaled(8)),work.top+scaled(12)+int(count%size_t(rows))*(loose_height+scaled(8))};if(entry.positioned){MONITORINFO info{sizeof info};if(GetMonitorInfoW(MonitorFromPoint(entry.position,MONITOR_DEFAULTTONEAREST),&info))item->position={std::clamp(entry.position.x,info.rcWork.left,std::max(info.rcWork.left,info.rcWork.right-loose_width)),std::clamp(entry.position.y,info.rcWork.top,std::max(info.rcWork.top,info.rcWork.bottom-loose_height))};}++count;
-        item->window=CreateWindowExW((floating_preview()?WS_EX_APPWINDOW:WS_EX_TOOLWINDOW)|WS_EX_LAYERED,L"LightBlockDesktopNative.LooseIcon",entry.name.c_str(),WS_POPUP,item->position.x,item->position.y,loose_width,loose_height,floating_preview()?nullptr:GetShellWindow(),nullptr,g_app.instance,item.get());if(item->window) { lb::desktop_layer::mark(item->window);SetLayeredWindowAttributes(item->window,0,255,LWA_ALPHA);lb::window_shape::own_frame(item->window);lb::window_shape::clip(item->window,scaled(18));if(floating_preview()&&!shelf.fixture)SetWindowPos(item->window,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);else lb::desktop_layer::place(item->window,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|(shelf.fixture?0:SWP_SHOWWINDOW));SetTimer(item->window,1,g_app.settings.organizer_auto_collect&&!entry.manual_loose?1000:10000,nullptr);shelf.loose.push_back(std::move(item)); }
+        auto item=std::make_unique<Loose>();item->path=entry.path;item->index=size_t(&entry-shelf.model->entries.data());item->position={work.left+scaled(18)+int(count/size_t(rows))*(loose_width+scaled(8)),work.top+scaled(12)+int(count%size_t(rows))*(loose_height+scaled(8))};if(entry.positioned){MONITORINFO info{sizeof info};if(GetMonitorInfoW(MonitorFromPoint(entry.position,MONITOR_DEFAULTTONEAREST),&info))item->position={std::clamp(entry.position.x,info.rcWork.left,std::max(info.rcWork.left,info.rcWork.right-loose_width)),std::clamp(entry.position.y,info.rcWork.top,std::max(info.rcWork.top,info.rcWork.bottom-loose_height))};}++count;
+        item->window=CreateWindowExW((floating_preview()?WS_EX_APPWINDOW:WS_EX_TOOLWINDOW)|WS_EX_LAYERED,L"LightBlockDesktopNative.LooseIcon",entry.name.c_str(),WS_POPUP,item->position.x,item->position.y,loose_width,loose_height,floating_preview()?nullptr:GetShellWindow(),nullptr,g_app.instance,item.get());if(item->window) { lb::desktop_layer::mark(item->window);SetLayeredWindowAttributes(item->window,0,255,LWA_ALPHA);lb::window_shape::own_frame(item->window);lb::window_shape::clip(item->window,scaled(18));if(floating_preview()&&!shelf.fixture)SetWindowPos(item->window,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);else lb::desktop_layer::place(item->window,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|(shelf.fixture?0:SWP_SHOWWINDOW));shelf.loose.push_back(std::move(item)); }
+        if(item){ // Window creation failed. Keep the entry reachable in the organizer.
+            shelf.model->entries[item->index].overflow=true;++shelf.model->revision;
+        }
     }
+    if(!shelf.loose.empty()){
+        shelf.loose.back()->extra=extra;SetTimer(shelf.window,17,1000,nullptr);
+    }else KillTimer(shelf.window,17);
 }
 RECT hint_bounds(HWND window){RECT bounds{};GetClientRect(window,&bounds);return {scaled(5),row_size(),bounds.right-scaled(5),bounds.bottom-scaled(3)};}
 bool hit_hint(HWND window,Loose const& item,POINT point){auto bounds=hint_bounds(window);return item.hint&&PtInRect(&bounds,point);}
@@ -1440,18 +1465,20 @@ LRESULT CALLBACK loose_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     case WM_SIZE:lb::window_shape::clip(window,scaled(18));return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;HDC dc=BeginPaint(window,&ps);RECT bounds{};GetClientRect(window,&bounds);unique_gdi<HBRUSH> brush(CreateSolidBrush(g_app.settings.organizer_color));FillRect(dc,&bounds,brush.get());
-        auto entry=std::find_if(shelf.model->entries.begin(),shelf.model->entries.end(),[&](auto const& e){return e.path==item->path;});
+        auto& entries=shelf.model->entries;
+        auto entry=item->index<entries.size()&&entries[item->index].path==item->path?entries.begin()+item->index:entries.end();
         if(entry!=shelf.model->entries.end()){item->icon_key=icon_key(*entry);RECT cell{0,0,bounds.right,row_size()};draw_entry(dc,*entry,cell,false,g_app.settings.organizer_color,false,icon_for(*entry,metrics().icon));}
         if(item->hint){
             bool automatic=entry!=shelf.model->entries.end()&&!entry->manual_loose&&g_app.settings.organizer_auto_collect&&!lb::prefs::excluded(entry->path);auto bubble=hint_bounds(window);
             rounded(dc,bubble,scaled(12),mixed(g_app.settings.organizer_color,RGB(166,228,202),item->hint_pressed?150:item->hint_hover?180:210),g_app.settings.organizer_color);
-            int seconds=lb::prefs::seconds();
+            int seconds=automatic?int(std::max<int64_t>(0,std::chrono::ceil<std::chrono::seconds>(entry->due-std::chrono::steady_clock::now()).count())):0;
             auto countdown=std::to_wstring(seconds)+tr(L" 秒后自动收纳",L" s to collect");
             auto label=item->hint_hover?tr(L"点击直接收纳",L"Click to collect now"):automatic?(seconds==60?tr(L"1 分钟后自动收纳",L"Auto-collect after 1 min"):countdown.c_str()):tr(L"右键放入收纳",L"Right-click to collect");
+            auto more=tr(L"收纳盒内另有 ",L"Also in organizer · ")+std::to_wstring(item->extra)+tr(L" 项",L"");
+            if(item->extra&&!item->hint_hover)label=more.c_str();
             draw_text(dc,label,bubble,shelf.small,foreground(g_app.settings.organizer_color),DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
         }EndPaint(window,&ps);return 0;
     }
-    case WM_TIMER:{KillTimer(window,1);auto entry=std::find_if(shelf.model->entries.begin(),shelf.model->entries.end(),[&](auto const& e){return e.path==item->path;});if(entry!=shelf.model->entries.end()&&!entry->manual_loose&&g_app.settings.organizer_auto_collect){item->hint=true;schedule_collect();}else{item->hint=false;}InvalidateRect(window,nullptr,FALSE);return 0;}
     case WM_LBUTTONDBLCLK:if(!hit_hint(window,*item,POINT{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}))ShellExecuteW(window,L"open",item->path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);return 0;
     case WM_LBUTTONDOWN:if(hit_hint(window,*item,POINT{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)})){item->hint_pressed=true;SetCapture(window);InvalidateRect(window,nullptr,FALSE);}else{GetCursorPos(&item->pressed);item->dragging=true;SetCapture(window);}return 0;
     case WM_MOUSEMOVE:{bool hover=hit_hint(window,*item,POINT{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});if(hover!=item->hint_hover){item->hint_hover=hover;auto bubble=hint_bounds(window);InvalidateRect(window,&bubble,FALSE);}TRACKMOUSEEVENT track{sizeof track,TME_LEAVE,window,0};TrackMouseEvent(&track);if(item->dragging) { POINT point;GetCursorPos(&point);RECT rect{};GetWindowRect(window,&rect);SetWindowPos(window,nullptr,rect.left+point.x-item->pressed.x,rect.top+point.y-item->pressed.y,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);item->pressed=point; }return 0;}
@@ -1681,17 +1708,54 @@ LRESULT CALLBACK shelf_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         if(shelf.boxing)InvalidateRect(window,nullptr,FALSE);else invalidate_tile(shelf.pressed_tile);
         shelf.boxing=false;shelf.box_initial.clear();shelf.pressed_tile=-1;bool changed=shelf.drag_groups;shelf.dragging=false;shelf.drag_group.clear();shelf.drag_entry.clear();shelf.drag_started=false;shelf.drag_groups=false;if(changed){shelf.group=shelf.drag_origin;shelf.expanded=shelf.drag_expanded;reflow();}schedule_collect();return 0;}
     case WM_CONTEXTMENU: { stop_scroll();POINT point;GetCursorPos(&point);POINT local=point;ScreenToClient(window,&local);context_menu(point,hit(local));return 0; }
-    case WM_DROPFILES:{HDROP drop=reinterpret_cast<HDROP>(wp);scope_exit finish([&]{DragFinish(drop);});POINT point{};DragQueryPoint(drop,&point);std::wstring group=shelf.group;int target=hit(point);if(target>=0&&shelf.tiles[size_t(target)].group)group=shelf.model->groups[shelf.tiles[size_t(target)].index].id;if(group.empty())group=L"other";UINT count=DragQueryFileW(drop,0xffffffff,nullptr,0);if(count>10000)return 0;std::vector<std::wstring> paths;for(UINT n=0;n<count;++n){UINT length=DragQueryFileW(drop,n,nullptr,0);if(!length||length>=LB_PATH)return 0;std::wstring path(length+1,L'\0');DragQueryFileW(drop,n,path.data(),length+1);path.resize(length);paths.push_back(std::move(path));}if(model_result(shelf.model->add_paths(paths,group))){rebuild_loose();schedule_collect();reflow();}return 0;}
+    case WM_DROPFILES:{HDROP drop=reinterpret_cast<HDROP>(wp);scope_exit finish([&]{DragFinish(drop);});POINT point{};DragQueryPoint(drop,&point);std::wstring group=shelf.group;int target=hit(point);if(target>=0&&shelf.tiles[size_t(target)].group)group=shelf.model->groups[shelf.tiles[size_t(target)].index].id;if(group.empty())group=L"other";UINT count=DragQueryFileW(drop,0xffffffff,nullptr,0);if(!count||count>entry_limit||shelf.batch){
+            set_status(L"请等待上一批处理完成，单批最多 16384 项。",L"Wait for the current batch. Limit 16384 items.");return 0;
+        }std::vector<std::wstring> paths;for(UINT n=0;n<count;++n){UINT length=DragQueryFileW(drop,n,nullptr,0);if(!length||length>=LB_PATH)return 0;std::wstring path(length+1,L'\0');DragQueryFileW(drop,n,path.data(),length+1);path.resize(length);paths.push_back(std::move(path));}
+        auto batch=std::make_shared<DropBatch>();batch->group=group;
+        if(!SetTimer(window,16,30,nullptr)){model_result(false);return 0;}
+        try{
+            std::thread([batch,files=std::move(paths)]{
+                try{batch->prepared=Model::prepare_drop(files,&batch->cancel);}catch(...){}
+                batch->done=true;
+            }).detach();
+        }catch(...){KillTimer(window,16);model_result(false);return 0;}
+        shelf.batch=batch;
+        set_status(L"正在检查拖入的文件，按 Esc 取消",L"Checking dropped files. Esc to cancel.");return 0;}
     case WM_COMMAND:
         if(LOWORD(wp)==1&&HIWORD(wp)==EN_CHANGE&&HWND(lp)==shelf.search)filter_changed();
         else if(LOWORD(wp)==2&&HIWORD(wp)==EN_KILLFOCUS&&HWND(lp)==shelf.editor)commit_title();
         return 0;
-    case WM_KEYDOWN:if(wp=='Z'&&GetKeyState(VK_CONTROL)<0&&shelf.model&&shelf.model->can_undo()){
+    case WM_KEYDOWN:if(wp==VK_ESCAPE&&shelf.batch){shelf.batch->cancel=true;return 0;}if(wp=='Z'&&GetKeyState(VK_CONTROL)<0&&shelf.model&&shelf.model->can_undo()){
         if(model_result(shelf.model->undo()))PostMessageW(window,WM_APP+95,0,0);return 0;
     }if(wp==VK_ESCAPE) { if(GetCapture()==window){ReleaseCapture();return 0;}shelf.moving=false;escape_search(); }return 0;
     case WM_MOUSEWHEEL:wheel(window,GET_WHEEL_DELTA_WPARAM(wp));return 0;
     case frame_message:advance_frame(window);return 0;
     case WM_TIMER:
+        if(wp==16){
+            if(shelf.batch&&(!shelf.batch->done||interaction_busy()))return 0;
+            KillTimer(window,16);
+            if(auto batch=std::exchange(shelf.batch,{})){
+                if(batch->cancel)set_status(L"已取消拖入",L"Drop cancelled.");
+                else if(shelf.model&&model_result(shelf.model->commit_drop(std::move(batch->prepared),batch->group))){
+                    rebuild_loose();schedule_collect();reflow();set_status(L"已加入收纳",L"Added to organizer.");
+                }
+            }
+            return 0;
+        }
+        if(wp==17){
+            bool active=false;
+            if(shelf.model)for(auto& item:shelf.loose){
+                auto& entries=shelf.model->entries;
+                if(item->index>=entries.size()||entries[item->index].path!=item->path)continue;
+                auto& entry=entries[item->index];
+                bool autoHint=g_app.settings.organizer_auto_collect&&!entry.manual_loose&&!lb::prefs::excluded(entry.path);
+                bool hint=autoHint||item->extra||GetTickCount64()<item->hintUntil;
+                bool changed=item->hint!=hint;item->hint=hint;active|=hint&&!item->extra;
+                if(changed||autoHint){auto rect=hint_bounds(item->window);InvalidateRect(item->window,&rect,FALSE);}
+            }
+            if(!active)KillTimer(window,17);
+            return 0;
+        }
         if(wp==15){
             if(!shelf.model||interaction_busy()||shelf.editor)return 0;
             if(!shelf_writer.pump(*shelf.model,false)){
@@ -1734,7 +1798,7 @@ LRESULT CALLBACK shelf_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         }
         if(wp==1){KillTimer(window,1);advance_frame(window);}
         else if(wp==2) { KillTimer(window,2);shelf.change_started=0;synchronize(); }
-        else if(wp==3) { KillTimer(window,3);if(interaction_busy()||native_dialog_open()){SetTimer(window,3,500,nullptr);return 0;}if(g_app.settings.organizer_auto_collect){auto now=std::chrono::steady_clock::now();bool due=std::any_of(shelf.model->entries.begin(),shelf.model->entries.end(),[&](auto const& entry){return entry.loose&&!entry.manual_loose&&entry.due<=now;});if(shelf.model->collect_due(now)){rebuild_loose();reflow();}else if(due){SetTimer(window,3,2000,nullptr);return 0;}}schedule_collect(); }
+        else if(wp==3) { KillTimer(window,3);if(interaction_busy()||native_dialog_open()){SetTimer(window,3,500,nullptr);return 0;}if(g_app.settings.organizer_auto_collect){auto now=std::chrono::steady_clock::now();bool due=std::any_of(shelf.model->entries.begin(),shelf.model->entries.end(),[&](auto const& entry){return entry.loose&&!entry.manual_loose&&entry.due<=now&&!lb::prefs::excluded(entry.path);});if(shelf.model->collect_due(now)){rebuild_loose();reflow();}else if(due){SetTimer(window,3,2000,nullptr);return 0;}}schedule_collect(); }
         else if(wp==9)finish_scan();
         else if(wp==8){
             if(finish_file_rename()&&shelf.stopping&&shutdown()&&g_app.settings.organizer_enabled) configure();
@@ -1796,7 +1860,10 @@ bool show_shelf(RECT work,std::vector<RootListing> const* initial=nullptr) {
     if(shelf.preview){auto root=std::filesystem::path(g_app.data)/L"sample-desktop";std::error_code error;for(auto name:{L"Documents",L"Pictures",L"Projects",L"Music",L"Videos",L"Notes",L"Archive"}){std::filesystem::create_directories(root/name,error);if(error)return false;}shelf.roots={root.wstring()};}
     bool protect=GetTickCount64()<shelf.protect_empty_until;
     bool loaded=initial?shelf.model->apply_scan(*initial,false,protect):shelf.model->synchronize(shelf.roots,false,protect);
-    if(!loaded)return false;
+    if(!loaded){
+        if(shelf.model->over_capacity)set_status(L"收纳超过 16384 项，已保留原桌面。",L"Over 16384 entries. Kept original desktop.");
+        return false;
+    }
     shelf.dpi=GetDpiForSystem();shelf_fonts();
     WNDCLASSW cls{};cls.hInstance=g_app.instance;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.lpfnWndProc=shelf_proc;cls.lpszClassName=L"LightBlockDesktopNative.Organizer";RegisterClassW(&cls);cls.style=CS_DBLCLKS;cls.lpfnWndProc=loose_proc;cls.lpszClassName=L"LightBlockDesktopNative.LooseIcon";RegisterClassW(&cls);
     RECT bounds=layout_bounds(work,base_height());
@@ -1912,6 +1979,7 @@ bool flush_changes(){
     return false;
 }
 bool shutdown() {
+    if(shelf.batch){shelf.batch->cancel=true;shelf.batch.reset();}
     if(shelf.startup_scan){shelf.startup_scan->cancelled=true;shelf.startup_scan.reset();}
     shelf.retry_pending=false;
     commit_title();if(!finish_file_rename()){shelf.stopping=true;return false;}
@@ -1926,7 +1994,10 @@ bool shutdown() {
 void timing_changed(){
     if(!shelf.window||!shelf.model)return;
     auto due=std::chrono::steady_clock::now()+std::chrono::seconds(lb::prefs::seconds());
-    for(auto& entry:shelf.model->entries)if(entry.loose&&!entry.manual_loose)entry.due=due;
+    bool changed=false;
+    for(auto& entry:shelf.model->entries)if(entry.loose&&!entry.manual_loose){entry.due=due;changed=true;}
+    if(changed)model_result(shelf.model->save());
+    if(shelf.window&&!shelf.loose.empty())SetTimer(shelf.window,17,1000,nullptr);
     for(auto& item:shelf.loose)if(item->window)InvalidateRect(item->window,nullptr,FALSE);
     schedule_collect();
 }
@@ -1966,6 +2037,27 @@ Model* editable_model(bool reload) {
     if(reload||!settings_model){auto next=std::make_unique<Model>(g_app.data);if(!next->load())return nullptr;settings_model=std::move(next);}return settings_model.get();
 }
 }
+// One owner for the shelf and its persisted order, even during deferred saves.
+bool workspace_order(std::wstring& prior,std::wstring const* desired) try{
+    if(!flush_changes())return false;
+    auto m=editable_model(true);if(!m)return false;
+    prior.clear();
+    for(auto const& group:m->groups){if(!prior.empty())prior+=L'\n';prior+=group.id;}
+    if(!desired||prior==*desired)return true;
+    if(m==shelf.model.get()&&(shelf.batch||shelf.rename||interaction_busy()))return false;
+    auto next=m->snapshot();auto list=L"\n"+*desired+L"\n";
+    auto key=[&](Group const& g){return list.find(L"\n"+g.id+L"\n");};
+    std::stable_sort(next.groups.begin(),next.groups.end(),[&](auto const& a,auto const& b){return key(a)<key(b);});
+    ++next.revision;
+    auto groups=next.groups;
+    if(!next.write_snapshot())return false;
+    m->groups.swap(groups);m->revision=next.revision;
+    if(m==shelf.model.get()&&m->defer){
+        // Keep the committed rollback snapshot in sync without a second disk write.
+        shelf_writer.committed=std::move(next);shelf_writer.failures=0;
+    }
+    return true;
+}catch(...){return false;}
 int rule_operation(int mode,wchar_t* out,unsigned capacity)try{
     static Model::Plan preview;static uint64_t last{};static Model* owner{};
     if(!shelf.model||!shelf.window)return -1;
@@ -2000,7 +2092,7 @@ int settings_group_action(int action,wchar_t const* identifier,wchar_t const* ar
         else if(action==5||action==6){
             bool system=action==6;DWORD attributes=system?0:GetFileAttributesW(arg.c_str());if((system&&(arg==L"shell:MyComputerFolder"||arg==L"shell:RecycleBinFolder"||arg==L"ms-settings:"))||(!system&&attributes!=INVALID_FILE_ATTRIBUTES&&!PathIsRelativeW(arg.c_str()))) {
                 auto entry=std::find_if(model->entries.begin(),model->entries.end(),[&](auto const& e){return !_wcsicmp(e.path.c_str(),arg.c_str());});
-                if(entry!=model->entries.end()){ok=model->collect(entry->path,id);}else if(model->entries.size()<10000){Entry item;item.path=arg;item.name=system?(arg==L"shell:MyComputerFolder"?tr(L"此电脑",L"This PC"):arg==L"shell:RecycleBinFolder"?tr(L"回收站",L"Recycle Bin"):tr(L"Windows 设置",L"Windows settings")):PathFindFileNameW(arg.c_str());item.group=id;item.system=system;item.external=true;item.directory=!system&&(attributes&FILE_ATTRIBUTE_DIRECTORY);model->entries.push_back(std::move(item));ok=true;}
+                if(entry!=model->entries.end()){ok=model->collect(entry->path,id);}else if(model->entries.size()<entry_limit){Entry item;item.path=arg;item.name=system?(arg==L"shell:MyComputerFolder"?tr(L"此电脑",L"This PC"):arg==L"shell:RecycleBinFolder"?tr(L"回收站",L"Recycle Bin"):tr(L"Windows 设置",L"Windows settings")):PathFindFileNameW(arg.c_str());item.group=id;item.system=system;item.external=true;item.directory=!system&&(attributes&FILE_ATTRIBUTE_DIRECTORY);model->entries.push_back(std::move(item));ok=true;}
             }
         }
     }
@@ -2021,6 +2113,7 @@ bool message(UINT msg,WPARAM wp,LPARAM lp) {
         }
     }
     else {
+        if(shelf.batch){shelf.batch->cancel=true;shelf.batch.reset();}
         if(shelf.startup_scan){shelf.startup_scan->cancelled=true;shelf.startup_scan.reset();}
         if(shelf.stop) SetEvent(shelf.stop.get());
         // This helper may belong to an earlier off -> on transition. Its result
@@ -2334,6 +2427,23 @@ bool arrival_tests(std::wstring const& directory){
     shelf_proc(window,WM_TIMER,3,0);if(!find()->loose)return false;
     g_app.settings.organizer_auto_collect=1;schedule_collect();shelf_proc(window,WM_TIMER,3,0);
     RECT after{};GetWindowRect(window,&after);if(find()->loose||!shelf.loose.empty()||after.right-after.left<=before.right-before.left)return false;
+    // Same hidden shelf and real layered child windows. A burst must stay bounded.
+    for(int n:{1,50,500}){
+        auto beforeCount=shelf.model->entries.size();
+        DWORD handles=GetGuiResources(GetCurrentProcess(),GR_USEROBJECTS);
+        for(int i=0;i<n;++i){
+            Entry e;e.group=L"other";e.name=L"demo"+std::to_wstring(i);e.path=L"C:\\fixtures\\"+e.name;
+            e.loose=true;e.due=std::chrono::steady_clock::now()+std::chrono::seconds(10);shelf.model->entries.push_back(std::move(e));
+        }
+        ++shelf.model->revision;rebuild_loose();
+        auto active=shelf.loose.size();
+        auto count=shelf.model->view(0,L"").size();
+        log_line(L"isolated arrival burst=%d windows=%llu user_delta=%lu gdi=%lu",n,uint64_t(active),GetGuiResources(GetCurrentProcess(),GR_USEROBJECTS)-handles,GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS));
+        if(!active||active>24||count+active!=shelf.model->entries.size()||shelf.loose.back()->extra!=n-active)return false;
+        shelf_proc(window,WM_TIMER,17,0);
+        shelf.model->entries.resize(beforeCount);++shelf.model->revision;rebuild_loose();
+        if(!shelf.loose.empty())return false;
+    }
     animate(true);SetWindowTextW(shelf.search,L"New document");reflow();paint(window);
     auto found_tile=std::find_if(shelf.tiles.begin(),shelf.tiles.end(),[&](auto const& t){return t.identity==file.wstring();});
     if(found_tile==shelf.tiles.end())return false;
@@ -2487,6 +2597,13 @@ bool interaction_tests(std::wstring const& directory) {
     HWND window=CreateWindowExW(0,L"STATIC",L"Organizer isolated test",WS_POPUP,0,0,500,300,nullptr,nullptr,g_app.instance,nullptr);if(!window){shelf.fixture=old_fixture;shelf.model=std::move(old_model);return false;}
     scope_exit restore([&]{shelf.fixture=old_fixture;popup_menu=old_popup;for(auto const& item:shelf.loose)if(IsWindow(item->window))DestroyWindow(item->window);shelf.loose.clear();if(shelf.editor)DestroyWindow(shelf.editor);shelf.editor=nullptr;shelf.window=nullptr;shelf.search=nullptr;DestroyWindow(window);shelf.model=std::move(old_model);shelf.roots=std::move(old_roots);shelf.menu=shelf.dragging=shelf.drag_groups=shelf.drag_started=false;shelf.drag_group.clear();shelf.drag_entry.clear();shelf.tiles.clear();shelf.stopping=old_stopping;shelf.generation=old_generation;g_app.settings=old_settings;});
     std::error_code error;std::filesystem::create_directories(directory,error);if(error)return false;shelf.window=window;shelf.stopping=false;shelf.roots.clear();g_app.settings.organizer_auto_collect=1;shelf.model=std::make_unique<Model>(directory);shelf.model->initialize_groups();Entry entry;entry.path=(std::filesystem::path(directory)/L"untouched.txt").wstring();entry.name=L"untouched";entry.group=L"documents";entry.loose=true;entry.due={};shelf.model->entries.push_back(entry);if(!write_utf8_atomic(entry.path.c_str(),L"original")||!shelf.model->save())return false;
+    {
+        auto first=shelf.model->groups[0].id,second=shelf.model->groups[1].id;
+        std::wstring prior,unused;auto desired=second+L"\n"+first;
+        if(!workspace_order(prior,&desired)||shelf.model->groups.front().id!=second)return false;
+        Model reloaded(directory);if(!reloaded.load()||reloaded.groups.front().id!=second)return false;
+        if(!workspace_order(unused,&prior)||shelf.model->groups.front().id!=first)return false;
+    }
     auto loose=std::make_unique<Loose>();loose->path=entry.path;loose->window=CreateWindowExW(0,L"STATIC",L"Hidden loose fixture",WS_POPUP,0,0,80,90,nullptr,nullptr,g_app.instance,nullptr);if(!loose->window)return false;SetWindowLongPtrW(loose->window,GWLP_USERDATA,LPARAM(loose.get()));shelf.loose.push_back(std::move(loose));
     // Both timers must defer while any gesture/editor owns stable Entry identity.
     for(int mode=0;mode<5;++mode){shelf.menu=mode==0;shelf.dragging=mode==1;shelf.loose[0]->dragging=mode==2;shelf.drag_group=mode==3?L"documents":L"";shelf.editor=mode==4?window:nullptr;shelf_proc(window,WM_TIMER,3,0);shelf_proc(window,WM_TIMER,2,0);if(shelf.model->entries.size()!=1||!shelf.model->entries[0].loose||shelf.loose.empty())return false;}

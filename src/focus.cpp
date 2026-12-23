@@ -1,4 +1,5 @@
 #include "focus.hpp"
+#include "shelf_screens.hpp"
 #include "sqlite.hpp"
 #include "organizer.hpp"
 #include "focus_ui_api.h"
@@ -15,7 +16,7 @@ struct State {
 int px(int value) { return MulDiv(value,int(g_app.dpi),96); }
 int64_t now() { FILETIME time{};GetSystemTimeAsFileTime(&time);return int64_t((uint64_t(time.dwHighDateTime)<<32)|time.dwLowDateTime)/10000; }
 void open() {
-    if(state.db) return;state.db=std::make_unique<sql::Database>(std::filesystem::path(g_app.data)/L"focus.db");state.db->exec("CREATE TABLE IF NOT EXISTS focus_state(id INTEGER PRIMARY KEY CHECK(id=1),stage INTEGER NOT NULL,deadline INTEGER NOT NULL,rest INTEGER NOT NULL,pause INTEGER NOT NULL,saved_path TEXT NOT NULL,saved_pause INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,path TEXT NOT NULL,fit INTEGER NOT NULL,monitor INTEGER NOT NULL,enabled INTEGER NOT NULL,alignment INTEGER NOT NULL,view INTEGER NOT NULL,size INTEGER NOT NULL,opacity INTEGER NOT NULL,glass INTEGER NOT NULL,color INTEGER NOT NULL,icon INTEGER NOT NULL,group_order TEXT NOT NULL);");
+    if(state.db) return;state.db=std::make_unique<sql::Database>(std::filesystem::path(g_app.data)/L"focus.db");state.db->exec("CREATE TABLE IF NOT EXISTS focus_state(id INTEGER PRIMARY KEY CHECK(id=1),stage INTEGER NOT NULL,deadline INTEGER NOT NULL,rest INTEGER NOT NULL,pause INTEGER NOT NULL,saved_path TEXT NOT NULL,saved_pause INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,path TEXT NOT NULL,fit INTEGER NOT NULL,monitor INTEGER NOT NULL,enabled INTEGER NOT NULL,alignment INTEGER NOT NULL,view INTEGER NOT NULL,size INTEGER NOT NULL,opacity INTEGER NOT NULL,glass INTEGER NOT NULL,color INTEGER NOT NULL,icon INTEGER NOT NULL,group_order TEXT NOT NULL);CREATE TABLE IF NOT EXISTS workspace_layout(id INTEGER PRIMARY KEY,screen INTEGER,custom INTEGER,x INTEGER,y INTEGER,opacity INTEGER,rx INTEGER,ry INTEGER);CREATE TRIGGER IF NOT EXISTS remove_layout AFTER DELETE ON workspaces BEGIN DELETE FROM workspace_layout WHERE id=old.id; END;");
     state.db->exec("CREATE TABLE IF NOT EXISTS focus_options(id INTEGER PRIMARY KEY CHECK(id=1),minutes INTEGER NOT NULL,session INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS focus_sessions(id INTEGER PRIMARY KEY,started INTEGER NOT NULL,ended INTEGER NOT NULL DEFAULT 0,duration INTEGER NOT NULL DEFAULT 0,completed INTEGER NOT NULL DEFAULT 0);");
 }
 void persist() { open();sql::Statement save(*state.db,"INSERT OR REPLACE INTO focus_state VALUES(1,?,?,?,?,?,?)");save.bind(1,state.timer.stage);save.bind(2,state.timer.deadline);save.bind(3,state.timer.rest_minutes);save.bind(4,state.pause);save.bind(5,state.saved_path);save.bind(6,state.saved_pause);save.next();sql::Statement options(*state.db,"INSERT OR REPLACE INTO focus_options VALUES(1,?,?)");options.bind(1,state.minutes);options.bind(2,state.session);options.next(); }
@@ -38,16 +39,46 @@ void profiles() {
 }
 void save_workspace(wchar_t const* supplied=nullptr) {
     wchar_t name[161];if(supplied)StringCchCopyW(name,161,supplied);else GetWindowTextW(state.name,name,161);if(!*name) throw std::runtime_error("Enter a workspace name");open();sql::Statement count(*state.db,"SELECT COUNT(*) FROM workspaces WHERE name<>?");count.bind(1,std::wstring(name));count.next();if(count.integer(0)>=50) throw std::runtime_error("Workspace limit reached");
-    auto const& s=g_app.settings;organizer::Model model(g_app.data);model.load();std::wstring order;for(auto const& group:model.groups) { if(!order.empty()) order+=L'\n';order+=group.id; }
-    sql::Statement save(*state.db,"INSERT OR REPLACE INTO workspaces(name,path,fit,monitor,enabled,alignment,view,size,opacity,glass,color,icon,group_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");save.bind(1,std::wstring(name));save.bind(2,std::wstring(s.active_path));save.bind(3,s.fit);save.bind(4,s.monitor);save.bind(5,s.organizer_enabled);save.bind(6,s.organizer_alignment);save.bind(7,s.organizer_view);save.bind(8,s.organizer_icon_size);save.bind(9,s.organizer_opacity);save.bind(10,s.organizer_glass);save.bind(11,int64_t(s.organizer_color));save.bind(12,int64_t(s.icon_color));save.bind(13,order);save.next();profiles();
+    auto const& s=g_app.settings;std::wstring order;
+    if(!organizer::workspace_order(order))throw std::runtime_error("Cannot read organizer groups");
+    sql::Transaction txn(*state.db);
+    sql::Statement save(*state.db,"INSERT OR REPLACE INTO workspaces(name,path,fit,monitor,enabled,alignment,view,size,opacity,glass,color,icon,group_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");save.bind(1,std::wstring(name));save.bind(2,std::wstring(s.active_path));save.bind(3,s.fit);save.bind(4,s.monitor);save.bind(5,s.organizer_enabled);save.bind(6,s.organizer_alignment);save.bind(7,s.organizer_view);save.bind(8,s.organizer_icon_size);save.bind(9,s.organizer_opacity);save.bind(10,s.organizer_glass);save.bind(11,int64_t(s.organizer_color));save.bind(12,int64_t(s.icon_color));save.bind(13,order);save.next();
+    int rx=-1,ry=-1;
+    for(auto p:s.screen_positions)if(p.screen&&p.screen==s.organizer_screen){rx=p.x;ry=p.y;break;}
+    sql::Statement extra(*state.db,"INSERT OR REPLACE INTO workspace_layout SELECT id,?,?,?,?,?,?,? FROM workspaces WHERE name=?");
+    extra.bind(1,s.organizer_screen);extra.bind(2,s.organizer_custom_position);extra.bind(3,s.organizer_x);extra.bind(4,s.organizer_y);
+    extra.bind(5,s.icon_opacity);extra.bind(6,rx);extra.bind(7,ry);extra.bind(8,std::wstring(name));extra.next();
+    state.db->exec("DELETE FROM workspace_layout WHERE id NOT IN(SELECT id FROM workspaces)");txn.commit();profiles();
 }
 int64_t selected() { auto n=int(SendMessageW(state.names,CB_GETCURSEL,0,0));return n>=0&&size_t(n)<state.profiles.size()?state.profiles[size_t(n)].first:0; }
 void apply_workspace(int64_t id=0) {
     if(!id)id=selected();if(!id) return;sql::Statement row(*state.db,"SELECT path,fit,monitor,enabled,alignment,view,size,opacity,glass,color,icon,group_order FROM workspaces WHERE id=?");row.bind(1,id);if(!row.next()) return;auto path=row.text(0);if(!path.empty()&&(media_kind(path.c_str())==MEDIA_UNKNOWN||GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES)) throw std::runtime_error("Workspace wallpaper was moved or removed");
-    Settings previous=g_app.settings;auto &s=g_app.settings;s.fit=int(std::clamp<int64_t>(row.integer(1),0,3));s.monitor=int(std::clamp<int64_t>(row.integer(2),0,16));s.organizer_enabled=row.integer(3)!=0;s.organizer_alignment=int(std::clamp<int64_t>(row.integer(4),0,2));s.organizer_view=int(std::clamp<int64_t>(row.integer(5),0,2));s.organizer_icon_size=int(std::clamp<int64_t>(row.integer(6),0,2));s.organizer_opacity=int(std::clamp<int64_t>(row.integer(7),30,255));s.organizer_glass=row.integer(8)!=0;s.organizer_color=COLORREF(row.integer(9)&0xffffff);s.icon_color=COLORREF(row.integer(10)&0xffffff);s.organizer_custom_position=0;
-    if(!save_config()) { g_app.settings=previous;throw std::runtime_error("Could not save workspace settings"); }
-    auto order=row.text(11);organizer::Model model(g_app.data);if(model.load()) { std::vector<organizer::Group> groups;size_t offset=0;while(offset<order.size()) { size_t end=order.find(L'\n',offset);if(end==std::wstring::npos) end=order.size();auto id=order.substr(offset,end-offset);auto found=std::find_if(model.groups.begin(),model.groups.end(),[&](auto const& group){return group.id==id;});if(found!=model.groups.end()) { groups.push_back(*found);model.groups.erase(found); }offset=end+1; }groups.insert(groups.end(),model.groups.begin(),model.groups.end());model.groups=std::move(groups);model.save(); }
-    organizer::configure();settings_close();if(!path.empty()) player_request(path.c_str(),TRUE);else player_refresh_settings();
+    Settings previous=g_app.settings;Settings s=previous;s.fit=int(std::clamp<int64_t>(row.integer(1),0,3));s.monitor=int(std::clamp<int64_t>(row.integer(2),0,16));s.organizer_enabled=row.integer(3)!=0;s.organizer_alignment=int(std::clamp<int64_t>(row.integer(4),0,2));s.organizer_view=int(std::clamp<int64_t>(row.integer(5),0,2));s.organizer_icon_size=int(std::clamp<int64_t>(row.integer(6),0,2));s.organizer_opacity=int(std::clamp<int64_t>(row.integer(7),30,255));s.organizer_glass=row.integer(8)!=0;s.organizer_color=COLORREF(row.integer(9)&0xffffff);s.icon_color=COLORREF(row.integer(10)&0xffffff);s.organizer_views[s.organizer_alignment]=s.organizer_view;
+    sql::Statement extra(*state.db,"SELECT screen,custom,x,y,opacity,rx,ry FROM workspace_layout WHERE id=?");extra.bind(1,id);
+    if(extra.next()){
+        s.organizer_screen=int(extra.integer(0));s.organizer_custom_position=extra.integer(1)!=0;
+        s.organizer_x=int(extra.integer(2));s.organizer_y=int(extra.integer(3));s.icon_opacity=int(std::clamp<int64_t>(extra.integer(4),0,255));
+        auto& slots=s.screen_positions;
+        auto last=std::remove_if(std::begin(slots),std::end(slots),[&](auto p){return p.screen==s.organizer_screen;});
+        std::fill(last,std::end(slots),ShelfPosition{});
+        if(s.organizer_screen&&extra.integer(5)>=0){
+            std::move_backward(std::begin(slots),std::end(slots)-1,std::end(slots));
+            slots[0]={s.organizer_screen,int(extra.integer(5)),int(extra.integer(6))};
+        }
+    }
+    auto order=row.text(11);std::wstring prior;
+    if(!organizer::workspace_order(prior,&order))throw std::runtime_error("Organizer unavailable. Workspace not applied.");
+    g_app.settings=s;screens::cached()={};
+    bool saved=save_config();
+    if(!saved||(!organizer::configure()&&s.organizer_enabled)){
+        g_app.settings=previous;screens::cached()={};std::wstring unused;
+        bool groups=organizer::workspace_order(unused,&prior);
+        bool restored=!saved||save_config();
+        if(saved&&!organizer::configure()&&previous.organizer_enabled)restored=false;
+        if(!groups||!restored)throw std::runtime_error("Could not fully restore organizer settings. Check disk access and retry.");
+        throw std::runtime_error("Workspace not applied. Previous layout restored.");
+    }
+    settings_close();if(!path.empty()) player_request(path.c_str(),TRUE);else player_refresh_settings();
 }
 HWND control(wchar_t const* cls,wchar_t const* text,DWORD style,int id) { auto child=CreateWindowExW(0,cls,text,WS_CHILD|WS_VISIBLE|style,0,0,1,1,state.window,reinterpret_cast<HMENU>(INT_PTR(id)),g_app.instance,nullptr);SendMessageW(child,WM_SETFONT,WPARAM(g_app.font),TRUE);return child; }
 void position() {

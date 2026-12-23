@@ -129,7 +129,7 @@ static void paint(HWND window) {
         int bottom=r.bottom-px(122);
         button(dc,RECT{left,bottom,left+px(140),bottom+px(44)},500,tr(L"▶  预览",L"▶  Preview"),TRUE,FALSE);
         button(dc,RECT{left+px(152),bottom,left+px(304),bottom+px(44)},501,tr(L"应用到桌面",L"Play on desktop"),FALSE,FALSE);
-        button(dc,RECT{left+px(316),bottom,left+px(396),bottom+px(44)},502,tr(L"停止",L"Stop"),FALSE,FALSE);
+        button(dc,RECT{left+px(316),bottom,left+px(396),bottom+px(44)},502,tr(L"暂停/继续",L"Play/pause"),FALSE,FALSE);
         button(dc,RECT{right-px(168),bottom,right-px(92),bottom+px(44)},503,g_app.paused?tr(L"继续",L"Resume"):tr(L"暂停",L"Pause"),FALSE,FALSE);
         button(dc,RECT{right-px(80),bottom,right,bottom+px(44)},504,g_app.muted?tr(L"静音",L"Muted"):tr(L"有声",L"Audio"),FALSE,FALSE);
         draw_text(dc,g_app.status,RECT{left,r.bottom-px(61),right,r.bottom-px(19)},g_app.small,muted(),DT_LEFT|DT_VCENTER|DT_WORDBREAK);
@@ -187,7 +187,15 @@ static void remove_tick(void) {
     if(!released)return;
     for(UINT n=0;n<g_app.count;++n)if(!_wcsicmp(g_app.items[n].path.c_str(),removing)){
         if(g_app.items[n].builtin>=0){auto previous=hidden_builtins;hidden_builtins|=1u<<g_app.items[n].builtin;if(!save_library()){hidden_builtins=previous;finish();set_status(L"无法保存图库，已保留原条目",L"Could not save the library. The entry was retained.");return;}erase_item(n);finish();set_status(L"已隐藏内置壁纸，可从图库菜单恢复",L"Bundled wallpaper hidden. Restore it from the library menu.");return;}
-        if(DeleteFileW(removing)||GetLastError()==ERROR_FILE_NOT_FOUND){erase_item(n);finish();set_status(L"已删除图库副本，原文件保持不变",L"Library copy removed. Your original file is unchanged.");}return;
+        if(DeleteFileW(removing)||GetLastError()==ERROR_FILE_NOT_FOUND){
+            // Only a user-confirmed deletion can retire metadata. Rescans, hidden
+            // bundled entries and conversion replacements have separate lifetimes.
+            std::wstring path(removing);erase_item(n);finish();
+            int result=lb::frontend::forget_wallpaper(path.c_str());
+            if(!result)set_status(L"副本已删除，合集或轮播引用未能清理，请检查写入权限。",L"Copy removed. Check write permissions for collections and rotation.");
+            else if(result==2)set_status(L"副本已删除，空的轮播列表已暂停。请重新选择壁纸。",L"Copy removed. Empty playlists paused until you select wallpapers.");
+            else set_status(L"已删除图库副本，原文件保持不变",L"Library copy removed. Your original file is unchanged.");
+        }return;
     }
     finish();
 }
@@ -485,8 +493,10 @@ static void command(int id) {
     case 105:settings_show(0);break;
     case 500: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path.c_str(),removing)) player_request(g_app.items[g_app.selected].path.c_str(),FALSE);break; }
     case 501: { if(g_app.selected<g_app.count&&_wcsicmp(g_app.items[g_app.selected].path.c_str(),removing)) player_request(g_app.items[g_app.selected].path.c_str(),TRUE);break; }
-    case 502:lb::prefs::stop_rotation();player_stop(TRUE);g_app.settings.active_path[0]=0;save_config();break;
-    case 505:lb::prefs::stop_rotation();player_restore_wallpaper();break;
+    case 502:player_pause_desktop(!g_app.wallpaper.paused);break;
+    case 505:
+        if(!lb::prefs::stop_rotation()){set_status(L"轮播设置无法保存，恢复已取消。",L"Could not disable rotation. Restore cancelled.");break;}
+        player_restore_wallpaper();break;
     case 507:if(desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);break;
     case 506:settings_wallpaper_sound(!g_app.settings.wallpaper_sound);if(desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);break;
     case 503:if(player_active().ready) { player_active().paused=!player_active().paused;g_app.paused=player_active().paused;player_control(1); }break;
@@ -514,14 +524,15 @@ static void command(int id) {
     case 713:schedule_capture(true);break;
     case 714:{
         if(!lb::frontend::prepare_exit(false)||!notes_flush())break;
-        if(MessageBoxW(g_app.window,tr(L"将关闭桌面收纳、任务栏美化、指针与粒子，停止动态壁纸并尝试恢复原壁纸。分组、便签和文件都会保留。继续吗？",L"Turn off organizer, taskbar styling, cursors and particles, stop playback and try to restore the original wallpaper? Groups, notes and files will be kept."),tr(L"一键恢复桌面",L"Restore desktop"),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)break;
+        if(MessageBoxW(g_app.window,tr(L"将关闭桌面收纳、任务栏美化、指针与粒子，停用轮播、停止动态壁纸并尝试恢复原壁纸。分组、便签和文件都会保留。继续吗？",L"Turn off organizer, taskbar styling, cursors and particles, disable rotation, stop playback and try to restore the original wallpaper? Groups, notes and files will be kept."),tr(L"一键恢复桌面",L"Restore desktop"),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)break;
+        if(!lb::prefs::stop_rotation()){set_status(L"轮播设置无法保存，恢复已取消。",L"Could not disable rotation. Restore cancelled.");break;}
         auto before=g_app.settings;g_app.settings=restored_desktop(before);
-        if(!save_config()){g_app.settings=before;set_status(L"未能保存，恢复已取消",L"Could not save settings. Restore cancelled.");break;}
+        if(!save_config()){g_app.settings=before;set_status(L"已停用轮播，其他设置保存失败。",L"Rotation disabled. Could not save other settings.");break;}
         lb::organizer::configure();lb::taskbar::configure();lb::pointer::configure();lb::particles::configure();
-        lb::prefs::stop_rotation();player_restore_wallpaper();settings_refresh();set_status(L"正在恢复桌面，请稍候",L"Restoring desktop…");break;
+        player_restore_wallpaper();settings_refresh();set_status(L"正在恢复桌面，请稍候",L"Restoring desktop…");break;
     }
     case 720:if(!fixture_mode)lb::taskbar::retry_restore();break;
-    case 715:lb::organizer::flush_changes();save_config();break;
+    case 715:if(!notes_flush()||!lb::organizer::flush_changes()||!save_config())set_status(L"配置尚未保存",L"Profile not saved");break;
     case 717:case 718:case 719:{
         auto showApps=lb::prefs::text("barReveal"),hideApps=lb::prefs::text("barHide");
         int prior=lb::prefs::seconds();auto exclude=lb::prefs::text("exclude");
@@ -656,7 +667,7 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
         DragFinish((HDROP)wp);return 0; }
     case WM_LB_TRAY: {
         UINT event=LOWORD(lp);if(event==NIN_SELECT || event==NIN_KEYSELECT || event==WM_LBUTTONUP) show_main();
-        else if(event==WM_CONTEXTMENU || event==WM_RBUTTONUP) { HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,901,tr(L"打开设置",L"Open settings"));AppendMenuW(menu,MF_STRING,700,tr(L"新建便签",L"New note"));AppendMenuW(menu,MF_STRING,712,lb::recording::active()?tr(L"结束录屏",L"Stop recording"):tr(L"开始录屏",L"Start recording"));AppendMenuW(menu,MF_STRING,502,tr(L"停止壁纸",L"Stop wallpaper"));AppendMenuW(menu,MF_STRING,505,tr(L"恢复系统壁纸",L"Restore original wallpaper"));AppendMenuW(menu,MF_SEPARATOR,0,NULL);AppendMenuW(menu,MF_STRING,714,tr(L"一键恢复桌面…",L"Restore desktop…"));AppendMenuW(menu,MF_STRING,900,tr(L"退出轻块桌面",L"Quit Light Block Desktop"));POINT p;GetCursorPos(&p);SetForegroundWindow(window);int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,NULL);DestroyMenu(menu);if(id) command(id);PostMessageW(window,WM_NULL,0,0); }return 0;
+        else if(event==WM_CONTEXTMENU || event==WM_RBUTTONUP) { HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,901,tr(L"打开设置",L"Open settings"));AppendMenuW(menu,MF_STRING,700,tr(L"新建便签",L"New note"));AppendMenuW(menu,MF_STRING,712,lb::recording::active()?tr(L"结束录屏",L"Stop recording"):tr(L"开始录屏",L"Start recording"));AppendMenuW(menu,MF_STRING|(g_app.wallpaper.window&&!g_app.wallpaper.closing?0:MF_GRAYED),502,g_app.wallpaper.paused?tr(L"继续动态壁纸",L"Resume live wallpaper"):tr(L"暂停动态壁纸",L"Pause live wallpaper"));AppendMenuW(menu,MF_STRING,505,tr(L"恢复系统壁纸并停用轮播",L"Restore wallpaper and disable rotation"));AppendMenuW(menu,MF_SEPARATOR,0,NULL);AppendMenuW(menu,MF_STRING,714,tr(L"一键恢复桌面…",L"Restore desktop…"));AppendMenuW(menu,MF_STRING,900,tr(L"退出轻块桌面",L"Quit Light Block Desktop"));POINT p;GetCursorPos(&p);SetForegroundWindow(window);int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,NULL);DestroyMenu(menu);if(id) command(id);PostMessageW(window,WM_NULL,0,0); }return 0;
     }
     case WM_QUERYENDSESSION:return app_session_end(-1);
     case WM_ENDSESSION:return app_session_end(wp?1:0);

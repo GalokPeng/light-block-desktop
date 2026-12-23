@@ -1,4 +1,5 @@
 #include <map>
+#include "organizer_limits.hpp"
 #pragma once
 #include "lb.h"
 #include <chrono>
@@ -17,7 +18,7 @@ struct Entry {
     uint64_t modified{};
     bool system{},loose{},external{};
     std::chrono::steady_clock::time_point due{};
-    bool directory{};
+    bool directory{},overflow{};
     bool custom_name{},manual_loose{},positioned{};
     POINT position{};
     int pin{};
@@ -30,6 +31,7 @@ struct RootListing {
 };
 std::vector<RootListing> scan_roots(std::vector<std::wstring> const& roots,std::atomic_bool const* cancelled=nullptr);
 bool flush_changes();
+bool workspace_order(std::wstring& prior,std::wstring const* desired=nullptr);
 class Model {
     std::filesystem::path directory_;
     struct Step { std::vector<Entry> prior;bool removed{}; };
@@ -63,6 +65,9 @@ public:
     bool rename_entry(std::wstring const& path,std::wstring const& name);
     bool restore_entry(std::wstring const& path);
     bool position_entry(std::wstring const& path,POINT position);
+    bool over_capacity{};
+    static std::vector<Entry> prepare_drop(std::vector<std::wstring> const&,std::atomic_bool const* cancel=nullptr);
+    bool commit_drop(std::vector<Entry>,std::wstring const& group);
     bool add_paths(std::vector<std::wstring> const& paths,std::wstring const& group);
     bool remove_group(std::wstring const& id);
     bool move_group(size_t from,size_t to);

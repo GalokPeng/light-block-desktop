@@ -2,7 +2,7 @@
 
 [简体中文](usage.zh-CN.md) · [README](../README.en.md)
 
-> **v2.0.0** — Current stable release. v1.0.0 remains available as an archived download.
+> [Browse the latest guide](https://light-block-desktop.vercel.app/en/guide/)
 
 Light Block Desktop supports Windows 10 / 11 x64 and combines wallpapers, screen capture, recording, desktop organization, native taskbar styling and local tools. Settings, notes and downloaded wallpapers stay on your computer; online wallpapers and updates use network access when requested.
 
@@ -18,7 +18,7 @@ The lower-left update button checks for new releases and displays download progr
 
 ## Upgrades and data
 
-v2.0.0 uses the original installation identity. It imports v1.0.0 settings, local wallpapers, notes, groups and supported local history into `data/profile-v2`. A read-only installation uses `%LOCALAPPDATA%/StillWallpaper/profile-v2`. About opens the active data directory.
+v2.0.0 uses the original installation identity. It imports v1.0.0 settings, local wallpapers, notes, groups and supported local history into `data/profile-v2`. A read-only installation uses `%LOCALAPPDATA%/StillWallpaper/profile-v2`. Open the active data directory from Settings → Storage and cleanup.
 
 Original data remains untouched. Migration creates a `legacy-backup` and a completion report, then atomically commits the new profile. Failure does not silently start an empty replacement. Subsequent launches reuse the new profile. Missing media is reported; old operation journals are retained in the backup rather than executed in the new version.
 
@@ -32,13 +32,13 @@ Importing a local image, GIF or video preserves a full-quality copy under the ac
 
 Static wallpapers use the Windows wallpaper interface, with preparation and system calls outside the settings thread. GIF and video playback run in supervised child processes, and switching cleans up the previous player. Hardware decoding depends on the format, driver and installed Windows components; not every format is guaranteed to use it.
 
-Video sound is off by default. Change Wallpaper sound in Settings → Playback and system, Toggle audio, or the installed desktop context-menu entry. Enabling requires confirmation; the confirmed preference is saved for desktop playback without changing the independent preview channel. Full-screen pause, battery pause and restoration at startup are enabled by default. Stop, pause and original-wallpaper restoration are available in the inspector.
+Video sound is off by default. Change Wallpaper sound in Settings → Playback and system, Toggle audio, or the installed desktop context-menu entry. Enabling requires confirmation; the confirmed preference is saved for desktop playback without changing the independent preview channel. Full-screen pause, battery pause and restoration at startup are enabled by default. Pause playback in the inspector, or restore the system wallpaper to stop rotation.
 
 Right-click an imported item to delete its library copy while keeping the file you originally imported. A file in use must first be released; failures show a message. Hiding a bundled sample only removes its library entry, not the packaged asset.
 
 ### Online wallpapers
 
-The online page has Images, GIF and Videos filters. The bundled selection contains 20 images, 10 GIFs and 20 videos, each originally at least 1920 × 1080 and no larger than 20 MB. Search bilingual titles and catalog tags, and inspect authorship, licensing, source links and publicly available popularity evidence. Each asset retains its own license conditions.
+The online page has Images, GIF and Videos filters. See the library for current counts. Each original is at least 1920 × 1080 and no larger than 20 MB. Search bilingual titles and catalog tags, and inspect authorship, licensing, source links and publicly available popularity evidence. Each asset retains its own license conditions.
 
 Select a card and Start preview to watch within the page; Stop preview returns to the grid. Covers are loaded on demand with bounded concurrency and caches. Motion preview first downloads and verifies the source, so it can depend on source-network availability. A regular download preserves original bytes and shows progress and downloaded status; verified preview data can be reused. Downloaded content can be imported or applied to the desktop.
 
@@ -62,7 +62,9 @@ Enable tool shortcuts separately in Settings → Tool preferences; they are off 
 
 The compact toolbar exposes the current tool's parameters: rectangle/ellipse, fill, solid/dashed outlines, width, radius, arrows, lines, pen, highlighter, text, numbering and mosaic. Option fields are selection-only. Text is entered on the canvas, can be dragged and re-edited by double-clicking, with font, size and color in the subtoolbar. Wheel adjustments affect annotations, not the capture rectangle.
 
-Copy, save or pin the finished image at its original position. Use `Ctrl+wheel` to zoom a pin, right-click to edit with the same controls, and double-click to close it. Scroll capture samples the selected area and matches overlap, with an accumulated thumbnail beside it. After switching pages, choose **Capture next**: matching content is joined at its overlap, or the full page is appended if there is no overlap. Undo removes the last addition. **Finish** creates a pin even if nothing scrolled; unmatched automatic samples are not forcibly appended, so use Capture next to explicitly include a new page. Long pins use the wheel to scroll, `Ctrl+wheel` to zoom, `Shift+wheel` for opacity, and navigation keys to browse. Copy and save preserve the complete image.
+Copy, save or pin the finished image at its original position. Roll the wheel to zoom a pin around the pointer. Hold `Ctrl` and scroll to adjust opacity in 5% steps from 25% to 100%. Right-click to restore full opacity or edit in place. Double-click to close the pin. When editing a regular pin, scroll to resize annotations and use `Shift+wheel` to zoom.
+
+Scroll capture samples the selected area and matches overlap, with an accumulated thumbnail beside it. After switching pages, choose **Capture next**: matching content is joined at its overlap, or the full page is appended if there is no overlap. Undo removes the last addition. **Finish** creates a pin even if nothing scrolled; unmatched automatic samples are not forcibly appended, so use Capture next to explicitly include a new page. Long pins also use the wheel to zoom and `Ctrl+wheel` for opacity. Use `Shift+wheel`, the up and down arrows, Page Up, Page Down, Home or End to scroll through the image. Copy and save preserve the complete image.
 
 Record from a selected region. Its boundary stays visible while recording; stop through the toolbar or the recording-session `Ctrl+Alt+R` shortcut. The result first appears as a pinned preview for trimming, cropping, annotation and export. Drag timeline endpoints, or use `Tab`/`Shift+Tab` to select either endpoint and the playhead. Arrow keys move one frame and `Shift+arrow` moves ten frames.
 
@@ -84,7 +86,7 @@ An unresponsive audio driver times out the task while preserving recorded files.
 
 ## Troubleshooting and development
 
-Open the active profile from About. The current log is `native.log`; migrated records remain separate from v1.0.0 originals. Review file paths before sharing logs. A missing old wallpaper or a blocked network source is separate from losing configuration data.
+Open the active profile from Settings → Storage and cleanup. The current log is `native.log`; migrated records remain separate from v1.0.0 originals. Review file paths before sharing logs. A missing old wallpaper or a blocked network source is separate from losing configuration data.
 
 There is no universal memory-use figure: resolution, frame rate, decoding backend and display count all matter. Old Python measurements do not describe the current runtime; measure a specific workload on the target machine.
 

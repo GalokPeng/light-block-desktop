@@ -22,8 +22,14 @@ struct Data {
         if(n<2&&(tool==1||tool==2||tool==3||tool==4||tool==9))throw 1;
     }
 };
-template<class Snapshot> bool transfer(Snapshot& v,bool reading)try{
+template<class Snapshot> bool transfer(Snapshot& v,bool reading,bool recovery=false)try{
     auto file=v.source;file+=L".lbdraft";
+    auto rescue=v.source;rescue+=L".recovery.lbdraft";
+    if(recovery)file=rescue;
+    if(reading&&!recovery){
+        std::error_code ec;auto newer=std::filesystem::last_write_time(rescue,ec);
+        if(!ec){auto normal=std::filesystem::last_write_time(file,ec);if(ec||newer>=normal)file=rescue;}
+    }
     WIN32_FILE_ATTRIBUTE_DATA attr{};
     if(!GetFileAttributesExW(v.source.c_str(),GetFileExInfoStandard,&attr))return false;
     Data d;d.reading=reading;
@@ -52,7 +58,10 @@ template<class Snapshot> bool transfer(Snapshot& v,bool reading)try{
     auto tmp=file;tmp+=L".tmp";
     unique_handle handle(CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));if(!handle)return false;
     DWORD written{};bool ok=WriteFile(handle.get(),d.bytes.data(),DWORD(d.bytes.size()),&written,nullptr)&&written==d.bytes.size()&&FlushFileBuffers(handle.get());
-    handle.reset();if(ok&&MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;
+    handle.reset();if(ok&&MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+        if(!recovery)DeleteFileW(rescue.c_str());
+        return true;
+    }
     DeleteFileW(tmp.c_str());return false;
 }catch(...){return false;}
 }

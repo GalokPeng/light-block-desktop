@@ -1,5 +1,8 @@
 name: Quality checks
 on:
+  schedule:
+    - cron: '27 2 * * 1'
+  workflow_dispatch:
   pull_request:
     branches: [main, cpp-preview]
 permissions:
@@ -37,8 +40,18 @@ jobs:
           key: ${{ steps.recorder-cache.outputs.cache-primary-key }}
       - name: Native and Qt regressions
         shell: pwsh
-        run: ./tools/test.ps1 -SkipBuild -VideoProbeBackend qt-ffmpeg
-      - run: node --test tests/test_website_downloads.mjs tests/test_website_theme.mjs tests/test_preview_download.mjs
+        run: |
+          ./tools/test.ps1 -SkipBuild -VideoProbeBackend qt-ffmpeg
+          ./tools/test_organizer.ps1
+          ./tools/test_wallpaper_library.ps1
+      - name: Sample media and organizer performance
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          ./tools/test_organizer.ps1 -MeasureMotion
+          ./tools/test_performance.ps1 -SkipBuild
+          ./tools/test_soak.ps1 -Seconds 600
+      - run: node --test tests/test_guide.mjs tests/test_website_downloads.mjs tests/test_website_theme.mjs tests/test_preview_download.mjs
       - name: Verify curated wallpaper metadata
         run: python tools/check_wallpaper_catalog.py
       - name: Preserve test evidence
@@ -47,6 +60,10 @@ jobs:
         with:
           name: cpp-test-evidence
           include-hidden-files: true
-          path: .local/test-*/
+          path: |
+            .local/test-*/
+            .local/wallpaper-*/**/ui-checks.json
+            .local/performance-*/samples.json
+            .local/soak-*/summary.json
           if-no-files-found: warn
           retention-days: 14

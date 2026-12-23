@@ -1,4 +1,6 @@
 #include "plus_api.h"
+#include "preferences.hpp"
+#include "clipboard.hpp"
 #include "media_process.hpp"
 #include "runtime_identity.hpp"
 #include "network.h"
@@ -100,9 +102,18 @@ int store_update()try{
     return 0;
 }catch(...){return -1;}
 int status(){
-    return (g_app.wallpaper.window&&IsWindow(g_app.wallpaper.window)?1:0)|
+    auto& active=player_active();
+    int media=active.ready&&!active.closing&&active.process?128:0;
+    if(media&&media_kind(active.pending_path)==MEDIA_VIDEO)media|=256;
+    if(media && &active==&g_app.wallpaper)media|=512;
+    return media|(lb::prefs::number("rotation",0,0,3)<<11)|(g_app.wallpaper.paused?1024:0)|(g_app.wallpaper.window&&IsWindow(g_app.wallpaper.window)?1:0)|
         (FindWindowW(L"Shell_TrayWnd",nullptr)?2:0)|(g_app.settings.organizer_enabled?4:0)|
         (g_app.settings.taskbar_enabled?8:0)|(g_app.settings.clipboard_enabled?16:0)|(lb::organizer::has_session()?32:0)|(lb::taskbar::has_session()?64:0);
 }
 }
-UiPlusApi const* plus_api(){static UiPlusApi const api{LB_PLUS_ABI,sizeof(UiPlusApi),runtime,devices,recognize,status,store_update,finish_conversion,import_report,retire_conversion,lb::taskbar::restore_status,appearance_settings,[]()->wchar_t const*{return g_app.settings.active_path;},lb::organizer::rule_operation,capture_redact};return &api;}
+UiPlusApi const* plus_api(){static UiPlusApi const api{LB_PLUS_ABI,sizeof(UiPlusApi),runtime,devices,recognize,status,store_update,finish_conversion,import_report,retire_conversion,lb::taskbar::restore_status,appearance_settings,[]()->wchar_t const*{return g_app.settings.active_path;},lb::organizer::rule_operation,
+    lb::prefs::validate,[]()->int{
+        if(!notes_flush())return 1;
+        if(!lb::organizer::flush_changes())return 2;
+        return save_config()?0:3;
+    },lb::clipboard::usage,capture_redact,online_transfer_active};return &api;}

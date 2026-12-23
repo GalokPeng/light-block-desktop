@@ -29,6 +29,7 @@ bool update_tests(wchar_t const* directory);
 void update_exit_failed();
 bool prepare_exit(bool closing);
 bool capture_hidden();
+int forget_wallpaper(wchar_t const* path);
 }
 int settings_describe(int id,UiSetting* out);
 int settings_change(int id,int value);

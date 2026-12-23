@@ -9,6 +9,9 @@ static BOOL CALLBACK find_worker(HWND window,LPARAM result) {
 HWND desktop_parent(void) {
     HWND progman=FindWindowW(L"Progman",NULL),worker=NULL;
     if(!progman) return NULL;
+    // Reuse an existing shell host before asking Explorer to create one.
+    EnumWindows(find_worker,(LPARAM)&worker);
+    if(worker)return worker;
     DWORD_PTR ignored;
     SendMessageTimeoutW(progman,0x052c,0xd,0,SMTO_ABORTIFHUNG,700,&ignored);
     SendMessageTimeoutW(progman,0x052c,0xd,1,SMTO_ABORTIFHUNG,700,&ignored);

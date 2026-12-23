@@ -37,8 +37,8 @@ static int value(Json *j,int *p,int depth) {
     }
     j->tokens[index].end=*p;j->tokens[index].next=j->count;return index;
 }
-static BOOL parse_limited(Json *j,const char *data,size_t bytes,int token_limit) {
-    if(token_limit<=0||token_limit>300000)return FALSE;
+BOOL json_parse_limited(Json *j,const char *data,size_t bytes,int token_limit) {
+    if(token_limit<=0||token_limit>450000)return FALSE;
     Json result;result.token_limit=token_limit;Json *output=j;j=&result;if(!data || !bytes || bytes>4*1024*1024 || memchr(data,0,bytes)) return FALSE;
     if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,data,(int)bytes,NULL,0)) return FALSE;
     j->data=static_cast<char*>(calloc(bytes+1,1));if(!j->data) return FALSE;memcpy(j->data,data,bytes);j->length=(int)bytes;
@@ -46,13 +46,13 @@ static BOOL parse_limited(Json *j,const char *data,size_t bytes,int token_limit)
     if(value(j,&p,0)<0) { output->error=p;return FALSE; }space(j,&p);if(p!=j->length) { output->error=p;return FALSE; }*output=std::move(result);return TRUE;
 }
 BOOL json_parse(Json *j,const char *data,size_t bytes) {
-    return parse_limited(j,data,bytes,16384);
+    return json_parse_limited(j,data,bytes,16384);
 }
 BOOL json_file(Json *j,const wchar_t *path,DWORD limit,int token_limit) {
     lb::unique_handle file(CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));if(!file) return FALSE;
     LARGE_INTEGER size{};if(!GetFileSizeEx(file.get(),&size)||size.QuadPart<=0||size.QuadPart>LB_MIN(limit,4*1024*1024)) return FALSE;
     auto data=std::unique_ptr<char[]>(new(std::nothrow) char[size_t(size.QuadPart)]);if(!data) return FALSE;DWORD read=0;
-    return ReadFile(file.get(),data.get(),DWORD(size.QuadPart),&read,nullptr) && read==DWORD(size.QuadPart) && parse_limited(j,data.get(),read,token_limit);
+    return ReadFile(file.get(),data.get(),DWORD(size.QuadPart),&read,nullptr) && read==DWORD(size.QuadPart) && json_parse_limited(j,data.get(),read,token_limit);
 }
 void json_free(Json *j) { j->clear(); }
 int json_property(const Json *j,int object,const char *name) {

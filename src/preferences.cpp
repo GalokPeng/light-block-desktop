@@ -1,7 +1,9 @@
 #include "asset_id.hpp"
 #include "preferences.hpp"
 #include "json.h"
+#include "sqlite.hpp"
 #include <algorithm>
+#include <chrono>
 #include <random>
 #include <shlwapi.h>
 #include <mutex>
@@ -21,11 +23,46 @@ std::wstring read(char const* key){
     return json_string(&doc,index,result.data(),result.size())?result.data():L"";
 }
 }
+namespace {
+bool validPolicy=true;
+std::filesystem::path policyFile;
+constexpr int maxBytes=1024*1024,maxTokens=300000;
+bool policy(Json const& j){
+    if(!j.count||j.tokens[0].type!=JSON_OBJECT)return false;
+    // Duplicate/escaped keys would otherwise mean different policies in Qt and the native reader.
+    std::unordered_set<std::string_view> keys;
+    for(int i=1;i<j.tokens[0].next;i=j.tokens[i+1].next){
+        auto t=j.tokens[i];std::string_view k(j.data+t.start+1,t.end-t.start-2);
+        if(k.find('\\')!=k.npos||!keys.insert(k).second)return false;
+        if(k=="clipExclude"){
+            auto value=j.tokens[i+1];std::vector<wchar_t> buf(value.end-value.start+1);
+            if(value.type!=JSON_STRING||!json_string(&j,i+1,buf.data(),buf.size())||
+                std::string_view(j.data+value.start,value.end-value.start).find("\\u0000")!=k.npos)return false;
+        }
+        if(k=="clipStrict"||k=="clipDays"||k=="clipCount"||k=="pauseUntil"){
+            auto n=json_integer(&j,i+1,-1);
+            if(n<0||n>INT_MAX||(k=="clipStrict"&&n>1)||(k=="clipDays"&&n>365)||(k=="clipCount"&&(n<10||n>500)))return false;
+        }
+    }
+    return true;
+}
+}
+bool ready(){std::lock_guard hold(lock);return validPolicy;}
+int validate(char const* data,unsigned size){
+    if(!data)return ready();
+    try{Json temp;return size<=maxBytes&&json_parse_limited(&temp,data,size,maxTokens)&&policy(temp);}
+    catch(...){return 0;}
+}
 void reload(){
     Json fresh;
-    if(json_file(&fresh,(std::filesystem::path(g_app.data)/L"preferences.json").c_str(),1024*1024)&&fresh.count&&fresh.tokens[0].type==JSON_OBJECT){
-        std::lock_guard hold(lock);doc=std::move(fresh);
-    }
+    auto file=std::filesystem::path(g_app.data)/L"preferences.json";
+    bool absent=GetFileAttributesW(file.c_str())==INVALID_FILE_ATTRIBUTES&&GetLastError()==ERROR_FILE_NOT_FOUND;
+    bool ok=!absent&&json_file(&fresh,file.c_str(),maxBytes,maxTokens)&&policy(fresh);
+    std::lock_guard hold(lock);
+    if(policyFile!=file){doc.clear();policyFile=file;}
+    if(ok)doc=std::move(fresh);
+    validPolicy=ok||(absent&&!doc.count&&GetFileAttributesW((file.wstring()+L".previous").c_str())==INVALID_FILE_ATTRIBUTES&&GetLastError()==ERROR_FILE_NOT_FOUND);
+    if(!validPolicy)log_line(L"Preferences unreadable. Clipboard history suspended.");
 }
 int number(char const* name,int fallback,int low,int high){
     std::lock_guard hold(lock);if(!doc.count)return fallback;
@@ -44,10 +81,21 @@ bool matches(std::wstring const& path,std::wstring const& patterns){
         if(end==std::wstring::npos)break;start=end+1;
     }return false;
 }
+bool history_paused(){
+    return !ready()||number("pauseUntil",0,0,INT_MAX)>std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+}
 bool clipboard_allowed(HWND source){
     FILETIME ft{};GetSystemTimeAsFileTime(&ft);auto now=int64_t(((uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime)/10000000)-11644473600LL;
-    if(number("pauseUntil",0,0,INT_MAX)>now)return false;
-    auto rules=text("clipExclude");bool strict=number("clipStrict",0,0,1)!=0;
+    std::wstring rules;bool strict=false;
+    {
+        std::lock_guard hold(lock);
+        if(!validPolicy)return false;
+        if(doc.count){
+            if(json_integer(&doc,json_property(&doc,0,"pauseUntil"),0)>now)return false;
+            rules=read("clipExclude");
+            strict=json_integer(&doc,json_property(&doc,0,"clipStrict"),0)!=0;
+        }
+    }
     if(strict&&(!source||!IsWindow(source)))return false;
     if(!strict&&rules.empty())return true;
     if(!source)source=GetForegroundWindow();
@@ -79,8 +127,25 @@ static size_t choose_index(std::vector<size_t> const& candidates,size_t current,
     auto pick=std::uniform_int_distribution<size_t>(0,candidates.size()-(at==candidates.end()?1:2))(rng);
     return pick+size_t(at!=candidates.end()&&pick>=size_t(at-candidates.begin()));
 }
-void stop_rotation(){stopped=true;}
+bool stop_rotation()try{
+    reload();
+    if(!ready())return false;
+    if(!number("rotation",0,0,3)){stopped=true;return true;}
+    std::string json;JsonToken token{};std::filesystem::path path;
+    {
+        std::lock_guard guard(lock);auto n=json_property(&doc,0,"rotation");
+        if(n<0||doc.tokens[n].type!=JSON_NUMBER)return false;
+        token=doc.tokens[n];json.assign(doc.data,doc.length);path=policyFile;
+    }
+    if(!write_utf8_atomic((path.wstring()+L".previous").c_str(),sql::wide(json).c_str(),true))return false;
+    json.replace(token.start,token.end-token.start,"0");
+    if(!write_utf8_atomic(path.c_str(),sql::wide(json).c_str(),true))return false;
+    reload();
+    if(!ready()||number("rotation",-1,0,3)!=0)return false;
+    stopped=true;return true;
+}catch(...){return false;}
 void rotate(bool reset,bool force){
+    if(force&&g_app.wallpaper.paused){set_status(L"请先恢复桌面播放或结束专注暂停",L"Resume desktop playback or end focus pause first.");return;}
     if(reset){next=0;lastPeriod=-1;stopped=false;}
     int mode=number("rotation",0,0,3);
     if(!mode||stopped||g_app.close_requested||g_app.import_thread||!g_app.count)return;
@@ -95,6 +160,9 @@ void rotate(bool reset,bool force){
     if(!force&&mode!=3){if(!next)next=now+interval;if(now<next)return;}
     next=now+interval;
     auto paths=text(mode==3?(daylight?"daySet":"nightSet"):"rotationSet");
+    if(paths.empty()&&number(mode==3?(daylight?"daySetEmpty":"nightSetEmpty"):"rotationSetEmpty",0,0,1)){
+        lastPeriod=period;set_status(L"该轮播列表已空，请重新选择壁纸。",L"Empty rotation list. Select wallpapers to resume.");return;
+    }
     auto allowed=selected_paths(paths);
     int kinds=number("rotationKinds",7,1,7);
     std::vector<size_t> list;list.reserve(g_app.count);

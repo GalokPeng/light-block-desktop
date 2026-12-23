@@ -1,10 +1,10 @@
 <p align="center"><img src="assets/icon.png" width="88" alt="Light Block Desktop icon"></p>
 <h1 align="center">Light Block Desktop</h1>
 <p align="center">Live wallpaper, screenshots, screen recording, desktop organization, native taskbar styling and notes for Windows</p>
-<p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>Download latest release</strong></a> · <a href="#feature-preview">Feature preview</a> · <a href="https://light-block-desktop.vercel.app/en/">Website</a> · <a href="README.md">简体中文</a> · <a href="CHANGES.md">Changelog</a></p>
+<p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>Download latest release</strong></a> · <a href="#feature-preview">Feature preview</a> · <a href="https://light-block-desktop.vercel.app/en/">Website</a> · <a href="README.md">简体中文</a> · <a href="https://light-block-desktop.vercel.app/en/guide/">User guide</a> · <a href="CHANGES.md">Changelog</a></p>
 
 
-**v2.3.1 stable.** Browse desktop icons with smoother scrolling and hover effects. Search by pinyin initials and keep typing even when no items match. Find settings by keyword and adjust taskbar visibility per app.
+**v2.3.2 stable.** Open the searchable guide from About. Scroll to zoom a pin, use Ctrl + wheel for opacity and Shift + wheel to browse a long capture. Improved video thumbnails and clipboard history.
 
 ## Download and install
 

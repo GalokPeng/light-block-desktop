@@ -54,6 +54,8 @@ bool save_styles(Styles styles,unsigned mask){
 }
 struct Surface {
     PinGlow glow;
+    unique_gdi<HBITMAP> pendingCopy;
+    ULONGLONG copyDeadline{};DWORD copySequence{};bool closeOnCopy{};
     uint64_t identity{++next_surface_identity};
     HWND window{},toolbar{},edit{},tooltips{};
     unique_gdi<HFONT> edit_font;
@@ -110,7 +112,7 @@ void pin_crop_begin(Surface& surface);
 void pin_crop_cancel(Surface& surface);
 bool pin_crop_apply(Surface& surface);
 HBITMAP render_result(Surface& surface,unique_gdi<HBITMAP>& storage);
-bool copy_surface(Surface& surface);
+bool copy_surface(Surface& surface,bool closePin=false);
 int px(int value) { return MulDiv(value,int(g_app.dpi),96); }
 RECT normalized(POINT a,POINT b) { return {std::min(a.x,b.x),std::min(a.y,b.y),std::max(a.x,b.x),std::max(a.y,b.y)}; }
 bool valid(RECT const& rect) { return rect.right-rect.left>2&&rect.bottom-rect.top>2; }
@@ -153,10 +155,36 @@ void show_toolbar(Surface &surface) {
     }
     place_toolbar(surface);update_toolbar(surface);
 }
-bool copy_bitmap(HWND owner,HBITMAP bitmap) {
-    auto copied=static_cast<HBITMAP>(CopyImage(bitmap,IMAGE_BITMAP,0,0,0));if(!copied) return false;
-    if(!open_image_clipboard(owner)) { DeleteObject(copied);return false; }
-    bool ok=EmptyClipboard()&&SetClipboardData(CF_BITMAP,copied)!=nullptr;CloseClipboard();if(!ok) DeleteObject(copied);return ok;
+constexpr UINT_PTR copyTimer=0x421;
+enum class WriteResult{copied,busy,changed,failed};
+WriteResult write_image(HWND owner,unique_gdi<HBITMAP>& image,DWORD sequence){
+    if(!image)return WriteResult::failed;
+    if(!open_image_clipboard(owner))return WriteResult::busy;
+    scope_exit close([]{CloseClipboard();});
+    if(GetClipboardSequenceNumber()!=sequence)return WriteResult::changed;
+    if(!EmptyClipboard()||!SetClipboardData(CF_BITMAP,image.get()))return WriteResult::failed;
+    image.release();return WriteResult::copied;
+}
+void copy_failure(HWND window,WriteResult state){
+    if(!IsWindowVisible(window))return;
+    MessageBoxW(window,state==WriteResult::changed?
+        tr(L"剪贴板已有更新的内容，已取消本次复制。",L"Clipboard changed. Copy cancelled."):
+        tr(L"无法写入剪贴板，截图已保留。请稍后重新复制。",L"Could not access the clipboard. Image retained. Try copying again."),
+        tr(L"复制截图",L"Copy screenshot"),MB_OK|MB_ICONWARNING);
+}
+void cancel_pending_copy(Surface& surface){
+    if(!surface.pendingCopy)return;
+    KillTimer(surface.window,copyTimer);
+    surface.pendingCopy.reset();
+    surface.closeOnCopy=false;
+}
+void retry_copy(Surface& surface){
+    if(!surface.pendingCopy)return;
+    auto status=write_image(surface.window,surface.pendingCopy,surface.copySequence);
+    if(status==WriteResult::busy&&GetTickCount64()<surface.copyDeadline)return;
+    KillTimer(surface.window,copyTimer);surface.pendingCopy.reset();
+    if(status!=WriteResult::copied)copy_failure(surface.window,status);
+    else if(surface.closeOnCopy)DestroyWindow(surface.window);
 }
 bool save_image(Surface &surface) {
     if(!surface.document) return false;commit_text(surface);
@@ -310,6 +338,8 @@ bool toolbar_has_focus(Surface const& surface,HWND focus) { if(!surface.toolbar)
 void capture_command(uintptr_t owner,int command,int value,wchar_t const* text) {
     Surface* current=nullptr;if(session&&session->window==HWND(owner))current=session.get();else for(auto const& pin:pins)if(pin&&pin->window==HWND(owner)){current=pin.get();break;}
     if(!current||!IsWindow(current->window))return;auto& surface=*current;bool is_capture=session&&current==session.get();
+    // A delayed success must not close a new selection or discard subsequent edits.
+    cancel_pending_copy(surface);
     if(!is_capture&&!surface.complete){if(command==CaptureCrop){pin_crop_begin(surface);return;}if(command==CaptureCropApply){pin_crop_apply(surface);return;}if(command==CaptureCropCancel){pin_crop_cancel(surface);return;}if(surface.cropping&&command!=CaptureClose)return;}
     if(command==CaptureSelectTool) {if(value<0||value>int(Tool::eraser))return;select_tool(surface,Tool(value));return;}
     if(command==CaptureNumber){commit_text(surface);value=std::clamp(value,1,9999);if(surface.document&&next_number(*surface.document)!=value&&surface.document->items.size()<256){surface.document->checkpoint();Annotation marker;marker.tool=Tool::sequence;marker.style.number=value;surface.document->items.push_back(std::move(marker));surface.document->changed();surface.document->finish_edit();}sync_number(surface);update_toolbar(surface);return;}
@@ -423,7 +453,7 @@ LRESULT CALLBACK toolbar_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         SendMessageW(surface->tooltips,TTM_SETMAXTIPWIDTH,0,px(240));SendMessageW(surface->tooltips,TTM_SETDELAYTIME,TTDT_INITIAL,450);
         wchar_t const* zh[]={L"选择与移动",L"矩形",L"圆形",L"直线",L"箭头",L"画笔",L"高亮笔",L"文字：单击空白处输入，拖动已有文字，双击编辑",L"序号标记",L"框选马赛克",L"涂鸦马赛克",L"撤销",L"贴到屏幕",L"保存图片",L"复制",L"关闭",L"录屏",L"滚动长截图"};
         wchar_t const* en[]={L"Select and move",L"Rectangle",L"Ellipse",L"Line",L"Arrow",L"Pen",L"Highlighter",L"Text: click to add, drag to move, double-click to edit",L"Number marker",L"Mosaic region",L"Mosaic brush",L"Undo",L"Pin to screen",L"Save image",L"Copy",L"Close",L"Record screen",L"Scrolling capture"};
-        for(int n=0;n<18;++n) { auto name=tr(zh[n],en[n]);HWND button=CreateWindowExW(0,L"BUTTON",name,WS_CHILD|WS_VISIBLE|BS_OWNERDRAW|WS_TABSTOP,px(10+n*41),px(8),px(36),px(38),window,reinterpret_cast<HMENU>(INT_PTR(n+10)),g_app.instance,nullptr);SetWindowSubclass(button,tool_button_proc,1,0);tool_tip(*surface,button,name); }
+        for(int n=0;n<18;++n) { auto name=tr(zh[n],en[n]);HWND button=CreateWindowExW(0,L"BUTTON",name,WS_CHILD|WS_VISIBLE|BS_OWNERDRAW|WS_TABSTOP,px(10+n*41),px(8),px(36),px(38),window,reinterpret_cast<HMENU>(INT_PTR(n+10)),g_app.instance,nullptr);SetWindowSubclass(button,tool_button_proc,1,0);tool_tip(*surface,button,n==12&&!surface->complete?tr(L"贴到屏幕\n滚轮缩放 · Ctrl+滚轮调整透明度",L"Pin to screen\nWheel to zoom · Ctrl+wheel for opacity"):name); }
         for(int n=0;n<6;++n) { HWND button=CreateWindowExW(0,L"BUTTON",n==0?tr(L"自定义颜色",L"Custom color"):tr(L"预设颜色",L"Preset color"),WS_CHILD|WS_VISIBLE|BS_OWNERDRAW|WS_TABSTOP,px(460+n*46),px(59),px(35),px(32),window,reinterpret_cast<HMENU>(INT_PTR(50+n)),g_app.instance,nullptr);SetWindowSubclass(button,tool_button_proc,1,0);tool_tip(*surface,button,n==0?tr(L"调色板",L"Color palette"):tr(L"应用此颜色",L"Use this color")); }
         BOOL dark=TRUE;DwmSetWindowAttribute(window,20,&dark,sizeof dark);DWORD rounded=2;DwmSetWindowAttribute(window,33,&rounded,sizeof rounded);
         if(surface->complete) { for(int id:{19,20,24,26,27}) EnableWindow(GetDlgItem(window,id),FALSE);SetWindowTextW(GetDlgItem(window,22),L"✓"); }
@@ -727,7 +757,7 @@ void pin_zoom(Surface& surface,POINT anchor,int delta){
     RECT content=image_viewport(surface);MapWindowPoints(surface.window,nullptr,reinterpret_cast<POINT*>(&content),2);
     int width=content.right-content.left,height=content.bottom-content.top;if(width<1||height<1)return;
     MONITORINFO monitor{sizeof monitor};if(!GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&monitor))return;
-    int margin=pin_margin(surface);double factor=std::pow(1.16,std::clamp(delta/120.,-5.,5.));
+    int margin=pin_margin(surface);double factor=std::pow(1.16,std::clamp(double(delta)/WHEEL_DELTA,-5.,5.));
     double maximum=double(monitor.rcWork.right-monitor.rcWork.left-2*margin)/source_width;if(!surface.long_image)maximum=std::min(maximum,double(monitor.rcWork.bottom-monitor.rcWork.top-2*margin)/source_height);
     double minimum=std::max(double(std::min(100,source_width))/source_width,double(std::min(70,source_height))/source_height);
     if(maximum<=0)return;double scale=std::clamp(double(width)/source_width*factor,std::min(minimum,maximum),maximum);
@@ -752,7 +782,19 @@ HBITMAP render_result(Surface& surface,unique_gdi<HBITMAP>& storage){
     if(!surface.document)return nullptr;auto image=surface.document->render();RECT full{0,0,surface.document->width,surface.document->height},view=source_view(surface);
     if(EqualRect(&full,&view))return image;storage=crop(image,view);return storage.get();
 }
-bool copy_surface(Surface& surface){unique_gdi<HBITMAP> result;bool ok=copy_bitmap(surface.window,render_result(surface,result));if(!ok&&IsWindowVisible(surface.window))MessageBeep(MB_ICONWARNING);return ok;}
+bool copy_surface(Surface& surface,bool closePin){
+    KillTimer(surface.window,copyTimer);surface.pendingCopy.reset();
+    surface.copySequence=GetClipboardSequenceNumber();
+    unique_gdi<HBITMAP> cropped;auto bitmap=render_result(surface,cropped);
+    if(bitmap)surface.pendingCopy.reset(static_cast<HBITMAP>(CopyImage(bitmap,IMAGE_BITMAP,0,0,0)));
+    auto status=write_image(surface.window,surface.pendingCopy,surface.copySequence);
+    if(status==WriteResult::copied)return true;
+    if(status==WriteResult::busy){
+        surface.copyDeadline=GetTickCount64()+650;surface.closeOnCopy=closePin||session.get()==&surface;
+        if(SetTimer(surface.window,copyTimer,30,nullptr))return false;
+    }
+    surface.pendingCopy.reset();copy_failure(surface.window,status);return false;
+}
 void pin_view_changed(Surface& surface,RECT before){
     auto view=source_view(surface);if(EqualRect(&before,&view))return;
     if(surface.long_image){surface.scroll_y=0;InvalidateRect(surface.window,nullptr,FALSE);layout_text(surface);place_toolbar(surface);return;}
@@ -818,6 +860,29 @@ void pin_resize_move(Surface& surface,POINT point){
     if(edge==WMSZ_TOP||edge==WMSZ_TOPLEFT||edge==WMSZ_TOPRIGHT)r.top+=dy;else if(edge!=WMSZ_LEFT&&edge!=WMSZ_RIGHT)r.bottom+=dy;
     pin_sizing(surface,edge,r);SetWindowPos(surface.window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
 }
+void pin_wheel(Surface& surface,POINT anchor,WPARAM wp){
+    const int delta=GET_WHEEL_DELTA_WPARAM(wp);
+    if(!delta||surface.cropping||surface.resize_drag||surface.drawing||surface.moving)return;
+    const auto keys=GET_KEYSTATE_WPARAM(wp);
+    const bool ctrl=(keys&MK_CONTROL)!=0,shift=(keys&MK_SHIFT)!=0;
+    // In-place annotation tools own unmodified wheel input. Long captures
+    // disable wheel sizing and use the same zoom gesture as ordinary pins.
+    if(surface.editing&&!surface.long_image&&!ctrl&&!shift){
+        wheel(surface,anchor,wp);
+        return;
+    }
+    surface.wheel_target=-3;
+    surface.wheel_delta=0;
+    // The recording annotation editor shares this HWND but is not a pin.
+    if(surface.complete){
+        if(ctrl)pin_zoom(surface,anchor,delta);
+        else if(shift)pin_opacity(surface,surface.opacity+delta*.05/WHEEL_DELTA);
+        return;
+    }
+    if(ctrl)pin_opacity(surface,surface.opacity+delta*.05/WHEEL_DELTA);
+    else if(surface.long_image&&shift)pin_scroll(surface,-delta*96./WHEEL_DELTA);
+    else pin_zoom(surface,anchor,delta);
+}
 HMENU pin_menu(Surface const& surface){
     HMENU menu=CreatePopupMenu();if(!menu)return nullptr;
     AppendMenuW(menu,MF_STRING,1,surface.editing?tr(L"完成编辑",L"Finish editing"):tr(L"编辑贴图",L"Edit in place"));AppendMenuW(menu,MF_STRING,2,tr(L"复制图片 · Ctrl+C",L"Copy image · Ctrl+C"));AppendMenuW(menu,MF_STRING,3,tr(L"保存 PNG… · Ctrl+S",L"Save PNG… · Ctrl+S"));
@@ -827,7 +892,9 @@ LRESULT CALLBACK pin_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     auto surface=surface_for(window);
     if(message==WM_NCCREATE) { surface=static_cast<Pin*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);surface->window=window;SetWindowLongPtrW(window,GWLP_USERDATA,LPARAM(surface)); }
     if(!surface) return DefWindowProcW(window,message,wp,lp);
+    if(message==WM_LBUTTONDOWN||message==WM_KEYDOWN||message==WM_CONTEXTMENU)cancel_pending_copy(*surface);
     switch(message) {
+    case WM_TIMER:if(wp==copyTimer)retry_copy(*surface);return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;HDC output=BeginPaint(window,&ps);RECT bounds{};GetClientRect(window,&bounds);
@@ -850,7 +917,7 @@ LRESULT CALLBACK pin_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         }
         break;
     case WM_MOUSELEAVE:surface->tracking=false;brush_cursor(*surface,surface->brush_point,false);return 0;
-    case WM_NCLBUTTONDBLCLK:commit_text(*surface);if(surface->complete||copy_surface(*surface))DestroyWindow(window);return 0;
+    case WM_NCLBUTTONDBLCLK:commit_text(*surface);if(surface->complete||copy_surface(*surface,true))DestroyWindow(window);return 0;
     case WM_NCLBUTTONDOWN:if(!surface->editing&&surface->resizable&&surface->border){auto edge=pin_resize_edge(int(wp));if(edge){surface->resize_drag=edge;surface->resize_anchor={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};GetWindowRect(window,&surface->resize_before);SetCapture(window);return 0;}}break;
     case WM_LBUTTONDBLCLK:if(surface->cropping){pin_crop_apply(*surface);return 0;}if(surface->editing)mouse_down(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},true);return 0;
     case WM_LBUTTONDOWN:if(surface->cropping){pin_crop_down(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;}if(surface->editing) mouse_down(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;
@@ -859,11 +926,8 @@ LRESULT CALLBACK pin_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     case WM_CAPTURECHANGED:surface->resize_drag=0;surface->crop_drag=0;surface->drawing=surface->moving=surface->move_started=false;if(surface->document&&!surface->edit)surface->document->finish_edit();return 0;
     case WM_CANCELMODE:surface->resize_drag=0;surface->crop_drag=0;surface->drawing=surface->moving=surface->move_started=false;if(surface->document)surface->document->finish_edit();if(GetCapture()==window)ReleaseCapture();return 0;
     case WM_MOUSEWHEEL:
-        if(surface->cropping||surface->resize_drag)return 0;
-        if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)pin_zoom(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},GET_WHEEL_DELTA_WPARAM(wp));
-        else if(surface->long_image&&!(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT))pin_scroll(*surface,-GET_WHEEL_DELTA_WPARAM(wp)*96./120.);
-        else if(surface->editing&&!(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT))wheel(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},wp);
-        else if(GET_WHEEL_DELTA_WPARAM(wp))pin_opacity(*surface,surface->opacity+GET_WHEEL_DELTA_WPARAM(wp)*.05/120.);return 0;
+        pin_wheel(*surface,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},wp);
+        return 0;
     case WM_NCRBUTTONUP:PostMessageW(window,WM_CONTEXTMENU,WPARAM(window),lp);return 0;
     case WM_RBUTTONUP:{if(surface->cropping){pin_crop_cancel(*surface);return 0;}POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ClientToScreen(window,&point);PostMessageW(window,WM_CONTEXTMENU,WPARAM(window),MAKELPARAM(point.x,point.y));return 0;}
     case WM_CONTEXTMENU: {
@@ -954,8 +1018,10 @@ void paint_capture(Capture &surface) {
 }
 LRESULT CALLBACK capture_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     if(!session) return DefWindowProcW(window,message,wp,lp);auto &surface=*session;
+    if(message==WM_LBUTTONDOWN||message==WM_KEYDOWN||message==WM_CONTEXTMENU)cancel_pending_copy(surface);
     switch(message) {
     case WM_DISPLAYCHANGE:if(!surface.source_layout.empty()&&surface.source_layout!=screen_layout()){DestroyWindow(window);set_status(L"显示器布局已改变，请重新框选截图。",L"Display layout changed. Select a new capture region.");}return 0;
+    case WM_TIMER:if(wp==copyTimer)retry_copy(surface);return 0;
     case WM_APP+79:if(wp==surface.transition_serial)capture_command(uintptr_t(window),CaptureRecord,0,nullptr);return 0;
     case WM_APP+80:if(surface.transition_queued&&surface.selected&&unsigned(lp)==surface.transition_serial){RECT area=surface.selection;OffsetRect(&area,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN));auto first=wp==CaptureLongshot?crop(surface.snapshot.get(),surface.selection):unique_gdi<HBITMAP>{};DestroyWindow(window);if(wp==CaptureRecord)recording::start(area);else if(wp==CaptureLongshot)scroll::start(area,first.get());}return 0;
     case WM_ERASEBKGND:return 1;
@@ -1272,23 +1338,51 @@ bool capture_pin_tests(){
     auto content=[&]{RECT result=image_viewport(*surface);MapWindowPoints(window,nullptr,reinterpret_cast<POINT*>(&result),2);return result;};
     RECT original=content();if(original.right-original.left!=400||original.bottom-original.top!=240)return false;for(int n=0;n<8;++n){pin_toggle_border(*surface);auto current=content();if(!EqualRect(&original,&current)||surface->document->width!=400||surface->document->height!=240)return false;}
     pin_toggle_border(*surface);RECT client{};GetClientRect(window,&client);auto viewport=image_viewport(*surface);if(!EqualRect(&client,&viewport))return false;
-    SendMessageW(window,WM_MOUSEWHEEL,MAKEWPARAM(0,short(-WHEEL_DELTA)),0);if(std::abs(surface->opacity-.95)>.0001)return false;
-    for(int n=0;n<40;++n)SendMessageW(window,WM_MOUSEWHEEL,MAKEWPARAM(0,short(-WHEEL_DELTA)),0);
+    auto spin=[&](int keys,int delta,POINT point){
+        SendMessageW(window,WM_MOUSEWHEEL,MAKEWPARAM(keys,short(delta)),MAKELPARAM(point.x,point.y));
+    };
+    POINT negative{original.left+100,original.top+100};
+    spin(MK_CONTROL,-WHEEL_DELTA,negative);
+    auto faded=content();
+    if(std::abs(surface->opacity-.95)>.0001||!EqualRect(&faded,&original))return false;
+    spin(MK_CONTROL,WHEEL_DELTA/2,negative);
+    if(std::abs(surface->opacity-.975)>.0001)return false;
+    spin(MK_CONTROL,WHEEL_DELTA,negative);
+    if(surface->opacity!=1.)return false;
+    for(int n=0;n<40;++n)spin(MK_CONTROL,-WHEEL_DELTA,negative);
     BYTE alpha{};DWORD flags{};if(surface->opacity!=.25||!GetLayeredWindowAttributes(window,nullptr,&alpha,&flags)||alpha!=64||!(flags&LWA_ALPHA))return false;
     if(!pin_opacity(*surface,1.)||surface->opacity!=1.)return false;
     MONITORINFO monitor{sizeof monitor};GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTOPRIMARY),&monitor);
     SetWindowPos(window,nullptr,monitor.rcWork.left+80,monitor.rcWork.top+80,400,240,SWP_NOZORDER|SWP_NOACTIVATE);
     auto before=content();POINT anchor{before.left+120,before.top+90};
-    SendMessageW(window,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WHEEL_DELTA),MAKELPARAM(anchor.x,anchor.y));auto after=content();
+    spin(0,WHEEL_DELTA,anchor);auto after=content();
     if(after.right-after.left<=before.right-before.left||surface->opacity!=1.||std::abs((anchor.x-after.left)*400./(after.right-after.left)-120)>1.5||std::abs((anchor.y-after.top)*240./(after.bottom-after.top)-90)>1.5)return false;
-    for(int n=0;n<30;++n)pin_zoom(*surface,anchor,WHEEL_DELTA);RECT outer{};GetWindowRect(window,&outer);if(outer.left<monitor.rcWork.left||outer.top<monitor.rcWork.top||outer.right>monitor.rcWork.right||outer.bottom>monitor.rcWork.bottom)return false;
-    for(int n=0;n<30;++n)pin_zoom(*surface,anchor,-WHEEL_DELTA);auto small=content();if(small.right-small.left<100||small.bottom-small.top<70)return false;
+    spin(MK_CONTROL,-WHEEL_DELTA,anchor);
+    spin(0,-WHEEL_DELTA/2,anchor);
+    auto reduced=content();
+    if(reduced.right-reduced.left>=after.right-after.left||reduced.right-reduced.left<=400||std::abs(surface->opacity-.95)>.0001)return false;
+    spin(MK_CONTROL,WHEEL_DELTA,anchor);
+    for(int n=0;n<30;++n)spin(0,WHEEL_DELTA,anchor);RECT outer{};GetWindowRect(window,&outer);if(outer.left<monitor.rcWork.left||outer.top<monitor.rcWork.top||outer.right>monitor.rcWork.right||outer.bottom>monitor.rcWork.bottom)return false;
+    for(int n=0;n<30;++n)spin(0,-WHEEL_DELTA,anchor);auto small=content();if(small.right-small.left<100||small.bottom-small.top<70)return false;
     auto menu=pin_menu(*surface);if(!menu)return false;wchar_t label[80]{};GetMenuStringW(menu,4,label,80,MF_BYCOMMAND);bool menu_ok=GetMenuItemCount(menu)==8&&!wcscmp(label,tr(L"显示微光边框",L"Show glow border"))&&GetMenuState(menu,6,MF_BYCOMMAND)!=UINT(-1);DestroyMenu(menu);if(!menu_ok)return false;
     SendMessageW(window,WM_NCRBUTTONUP,HTCAPTION,MAKELPARAM(anchor.x,anchor.y));MSG message{};if(!PeekMessageW(&message,window,WM_CONTEXTMENU,WM_CONTEXTMENU,PM_REMOVE)||GET_X_LPARAM(message.lParam)!=anchor.x||GET_Y_LPARAM(message.lParam)!=anchor.y)return false;
     RECT unchanged{};GetWindowRect(window,&unchanged);show_toolbar(*surface);RECT editing{};GetWindowRect(window,&editing);if(!surface->editing||!EqualRect(&unchanged,&editing))return false;
+    // Ctrl+wheel over an active text child must not commit or resize text.
+    start_text(*surface,{30,30});
+    auto editor=surface->edit;if(!editor)return false;
+    int font_size=surface->style.font_size;
+    RECT field{};GetWindowRect(editor,&field);
+    SendMessageW(editor,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,short(-WHEEL_DELTA)),MAKELPARAM(field.left+2,field.top+2));
+    auto still_editing=content();
+    if(surface->edit!=editor||surface->style.font_size!=font_size||std::abs(surface->opacity-.95)>.0001||!EqualRect(&small,&still_editing))return false;
+    spin(MK_CONTROL,WHEEL_DELTA,anchor);
+    commit_text(*surface);
     // Cropping is only a source view and a history entry. It neither flattens
     // annotations nor allocates an original-image copy for each undo step.
-    pin_crop_begin(*surface);surface->crop_selection={40,30,280,180};if(!pin_crop_apply(*surface)||surface->cropping||!surface->editing)return false;
+    pin_crop_begin(*surface);
+    spin(0,WHEEL_DELTA,anchor);spin(MK_CONTROL,-WHEEL_DELTA,anchor);
+    auto cropping=content();if(!EqualRect(&small,&cropping)||surface->opacity!=1.)return false;
+    surface->crop_selection={40,30,280,180};if(!pin_crop_apply(*surface)||surface->cropping||!surface->editing)return false;
     {
         auto& doc=*surface->document;doc.ocr_ticket=55;int boxes[]={2,3,30,20,50,70,85,90};
         if(!capture_redact(55,boxes,2)||capture_redact(55,boxes,2)||doc.items.back().bounds().left!=90||
@@ -1315,19 +1409,25 @@ bool capture_pin_tests(){
     // A long pin scrolls a viewport while copy/save retain the whole source.
     surface->document->items.clear();surface->document->changed();surface->long_image=true;surface->wheel_sizes=false;
     SetWindowPos(window,nullptr,monitor.rcWork.left+40,monitor.rcWork.top+40,400,100,SWP_NOZORDER|SWP_NOACTIVATE);
-    SendMessageW(window,WM_MOUSEWHEEL,MAKEWPARAM(0,short(-WHEEL_DELTA)),0);
+    spin(MK_SHIFT,-WHEEL_DELTA,anchor);
     auto visible=display_view(*surface);if(visible.top<=0||visible.bottom-visible.top>101||surface->opacity!=1.)return false;
     auto top_point=to_document(*surface,{0,0});if(top_point.y!=visible.top)return false;
     exported.reset();rendered=render_result(*surface,exported);if(!GetObjectW(rendered,sizeof metadata,&metadata)||metadata.bmWidth!=400||metadata.bmHeight!=240)return false;
     SendMessageW(window,WM_KEYDOWN,VK_END,0);visible=display_view(*surface);if(visible.bottom!=240)return false;
     SendMessageW(window,WM_KEYDOWN,VK_HOME,0);if(display_view(*surface).top)return false;
-    SendMessageW(window,WM_MOUSEWHEEL,MAKEWPARAM(MK_SHIFT,short(-WHEEL_DELTA)),0);if(std::abs(surface->opacity-.95)>.001)return false;
+    auto long_before=content();
+    spin(MK_CONTROL,-WHEEL_DELTA,anchor);
+    auto long_faded=content();
+    if(std::abs(surface->opacity-.95)>.001||!EqualRect(&long_before,&long_faded)||display_view(*surface).top)return false;
+    spin(0,WHEEL_DELTA,anchor);
+    auto long_zoomed=content();
+    if(long_zoomed.right-long_zoomed.left<=400||std::abs(surface->opacity-.95)>.001)return false;
     pin_opacity(*surface,1.);for(int n=0;n<30;++n)pin_zoom(*surface,anchor,WHEEL_DELTA);
     GetWindowRect(window,&outer);if(outer.right>monitor.rcWork.right||outer.bottom>monitor.rcWork.bottom)return false;
     RECT tall_size{10,20,210,1020};pin_sizing(*surface,WMSZ_BOTTOMRIGHT,tall_size);if(tall_size.bottom-tall_size.top!=120)return false;
     RECT left_size{100,20,350,170};pin_sizing(*surface,WMSZ_TOPLEFT,left_size);if(left_size.right!=350||left_size.bottom!=170)return false;
     surface->long_image=false;surface->wheel_sizes=true;
-    auto previous_open=open_image_clipboard;open_image_clipboard=+[](HWND)->BOOL{return FALSE;};SendMessageW(window,WM_NCLBUTTONDBLCLK,HTCAPTION,0);open_image_clipboard=previous_open;if(!IsWindow(window)||!pins[0])return false;
+    auto previous_open=open_image_clipboard;open_image_clipboard=+[](HWND)->BOOL{return FALSE;};SendMessageW(window,WM_NCLBUTTONDBLCLK,HTCAPTION,0);open_image_clipboard=previous_open;if(!IsWindow(window)||!pins[0]||!surface->pendingCopy)return false;SendMessageW(window,WM_KEYDOWN,VK_SHIFT,0);if(surface->pendingCopy||surface->closeOnCopy)return false;
     show_toolbar(*surface);
     // Losing capture mid-stroke must finalize the gesture once. Subsequent
     // hover moves cannot extend a pen path or leave the resize mode latched.

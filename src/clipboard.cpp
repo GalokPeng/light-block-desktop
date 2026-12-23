@@ -1,4 +1,5 @@
 #include "preferences.hpp"
+#include "scroll_capture.hpp"
 #include "clipboard.hpp"
 #include "annotation.hpp"
 #include <chrono>
@@ -10,16 +11,25 @@
 namespace lb::clipboard {
 namespace {
 constexpr UINT completed=WM_APP+130;
-enum class Action { capture,list,copy,preview,pin,remove,clear,inspect,edit };
-struct Job { Action action{};DWORD sequence{};int64_t id{};uint64_t query_id{};std::wstring query;bool ui{};uint64_t selection_id{}; };
-struct Reply { std::vector<Item> items;std::optional<Item> copied;unique_gdi<HBITMAP> bitmap;uint64_t query_id{};DWORD sequence{};HRESULT error{S_OK};bool copy{},preview{},ui{};Action action{};uint64_t selection_id{}; };
+enum class Action { usage,capture,list,copy,preview,pin,remove,clear,inspect,edit };
+struct Job { Action action{};DWORD sequence{};int64_t id{};uint64_t query_id{};std::wstring query;bool ui{};uint64_t selection_id{};
+    std::vector<std::pair<int64_t,int64_t>> keys{};
+    uint64_t epoch{};
+};
+static bool unsaved_switch{};
+static std::atomic_uint64_t history_epoch{};
+static void snapshot_keys(Job& job,std::vector<Item> const& rows){
+    job.epoch=history_epoch.load();
+    if(job.action==Action::clear)for(auto const& row:rows)if(!row.pinned)job.keys.emplace_back(row.id,row.created);
+}
+struct Reply { std::vector<Item> items;std::optional<Item> copied;unique_gdi<HBITMAP> bitmap;uint64_t query_id{};DWORD sequence{};HRESULT error{S_OK};bool copy{},preview{},ui{},recorded{};Action action{};uint64_t selection_id{}; };
 struct Worker {
     std::mutex mutex;std::condition_variable condition;std::deque<Job> jobs;std::deque<Reply> replies;
     std::thread thread;std::atomic_bool done{},failed{};bool stop{};
 };
 std::unique_ptr<Worker> worker;
 struct View { HWND window{},list{},search{},enabled{},status{};std::vector<Item> rows;bool active{},listening{};uint64_t query_id{};DWORD written{},captured{}; } view;
-struct Service { std::vector<Item> rows;std::optional<Item> detail;std::wstring query,status;uint64_t query_id{},selection_id{};uint32_t revision{1},detail_revision{1};int64_t selected{};bool active{},busy{},detail_busy{},error{}; } service;
+struct Service { std::vector<Item> rows;std::optional<Item> detail;std::wstring query,status;uint64_t query_id{},selection_id{},loaded_query{};uint32_t revision{1},detail_revision{1};int64_t selected{};bool active{},busy{},detail_busy{},error{}; } service;
 void request_ui(Action action,int64_t id=0,DWORD sequence=0);
 int px(int value) { return MulDiv(value,int(g_app.dpi),96); }
 std::filesystem::path directory() { auto path=std::filesystem::path(g_app.data)/L"clipboard";if(!ensure_directory(path.c_str())) throw winrt::hresult_error(E_ACCESSDENIED);return path; }
@@ -35,15 +45,16 @@ bool excluded() {
         if(!data||GlobalSize(data)<sizeof(DWORD)) return true;auto pointer=static_cast<DWORD const*>(GlobalLock(data));if(!pointer) return true;DWORD flag=*pointer;GlobalUnlock(data);if(!flag) return true;
     }return false;
 }
-void check_pixels(uint64_t width,uint64_t height) {
-    if(width && height>uint64_t(LB_CLIPBOARD_IMAGE_PIXELS)/width)
+inline size_t imageBudget(bool editing){return editing?lb::scroll::maximum_pixels:size_t(LB_CLIPBOARD_IMAGE_PIXELS);}
+void check_pixels(uint64_t width,uint64_t height,bool editing=false) {
+    if(width && height>imageBudget(editing)/width)
         throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE));
 }
 UINT32 big_endian(BYTE const* p) {
     return (UINT32(p[0])<<24)|(UINT32(p[1])<<16)|(UINT32(p[2])<<8)|p[3];
 }
 // GlobalSize may include allocator padding. Keep exactly the PNG through IEND.
-std::vector<BYTE> registered_png(size_t limit) {
+std::vector<BYTE> registered_png(size_t limit,bool editing=false) {
     for(auto name:{L"PNG",L"image/png"}) {
         UINT format=RegisterClipboardFormatW(name);
         if(!IsClipboardFormatAvailable(format)) continue;
@@ -54,7 +65,7 @@ std::vector<BYTE> registered_png(size_t limit) {
         scope_exit unlock([&]{GlobalUnlock(handle);});
         static constexpr BYTE signature[]={137,80,78,71,13,10,26,10};
         if(size<33||memcmp(data,signature,8)||big_endian(data+8)!=13||memcmp(data+12,"IHDR",4)) continue;
-        check_pixels(big_endian(data+16),big_endian(data+20));
+        check_pixels(big_endian(data+16),big_endian(data+20),editing);
         for(size_t offset=8;size-offset>=12;) {
             size_t length=big_endian(data+offset);
             if(length>size-offset-12) break;
@@ -69,7 +80,7 @@ std::vector<BYTE> registered_png(size_t limit) {
     }
     return {};
 }
-unique_gdi<HBITMAP> decode(std::vector<BYTE>& bytes) {
+unique_gdi<HBITMAP> decode(std::vector<BYTE>& bytes,bool editing=false) {
     if(bytes.empty()||bytes.size()>UINT_MAX) return {};
     winrt::com_ptr<IWICImagingFactory> factory;
     winrt::com_ptr<IWICStream> stream;
@@ -82,30 +93,36 @@ unique_gdi<HBITMAP> decode(std::vector<BYTE>& bytes) {
        FAILED(factory->CreateDecoderFromStream(stream.get(),nullptr,WICDecodeMetadataCacheOnDemand,decoder.put()))||
        FAILED(decoder->GetContainerFormat(&format))||!IsEqualGUID(format,GUID_ContainerFormatPng)||
        FAILED(decoder->GetFrame(0,frame.put()))||FAILED(frame->GetSize(&width,&height))||!width||!height) return {};
-    check_pixels(width,height);
+    check_pixels(width,height,editing);
     if(FAILED(factory->CreateFormatConverter(converter.put()))||
        FAILED(converter->Initialize(frame.get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom))) return {};
     BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=LONG(width);
     info.bmiHeader.biHeight=-LONG(height);info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
     void* pixels=nullptr;unique_gdi<HBITMAP> result(CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&pixels,nullptr,0));
-    if(!result||FAILED(converter->CopyPixels(nullptr,width*4,width*height*4,static_cast<BYTE*>(pixels)))) return {};
+    if(!result)return {};
+    for(UINT y=0;y<height;){
+        auto rows=std::min<UINT>(height-y,std::max<UINT>(1,1048576/width));
+        WICRect region{0,int(y),int(width),int(rows)};
+        if(FAILED(converter->CopyPixels(&region,width*4,width*rows*4,static_cast<BYTE*>(pixels)+size_t(y)*width*4)))return {};
+        y+=rows;
+    }
     return result;
 }
-unique_gdi<HBITMAP> dib_snapshot() {
+unique_gdi<HBITMAP> dib_snapshot(bool editing) {
     if(IsClipboardFormatAvailable(CF_BITMAP)) {
-        HBITMAP source=static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));BITMAP info{};if(source&&GetObjectW(source,sizeof info,&info)&&info.bmWidth>0&&info.bmHeight>0) {check_pixels(info.bmWidth,info.bmHeight);return unique_gdi<HBITMAP>(static_cast<HBITMAP>(CopyImage(source,IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION)));}
+        HBITMAP source=static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));BITMAP info{};if(source&&GetObjectW(source,sizeof info,&info)&&info.bmWidth>0&&info.bmHeight>0) {check_pixels(info.bmWidth,info.bmHeight,editing);return unique_gdi<HBITMAP>(static_cast<HBITMAP>(CopyImage(source,IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION)));}
     }
     UINT format=IsClipboardFormatAvailable(CF_DIBV5)?CF_DIBV5:CF_DIB;if(!IsClipboardFormatAvailable(format)) return {};
     HGLOBAL data=GetClipboardData(format);
     SIZE_T size=data?GlobalSize(data):0;
     if(size<sizeof(BITMAPINFOHEADER)) return {};
-    if(size>size_t(LB_CLIPBOARD_IMAGE_PIXELS)*4+65536)
+    if(size>imageBudget(editing)*4+65536)
         throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE));
     auto bytes=static_cast<BYTE const*>(GlobalLock(data));
     if(!bytes) return {};
     scope_exit unlock([&]{GlobalUnlock(data);});auto header=reinterpret_cast<BITMAPINFOHEADER const*>(bytes);
     if(header->biSize<40||header->biSize>size||header->biWidth<1||header->biHeight==LONG_MIN||header->biPlanes!=1||(header->biBitCount!=24&&header->biBitCount!=32)||(header->biCompression!=BI_RGB&&header->biCompression!=BI_BITFIELDS)) return {};
-    int height=abs(header->biHeight);check_pixels(header->biWidth,height);if(!height||header->biClrUsed>256) return {};
+    int height=abs(header->biHeight);check_pixels(header->biWidth,height,editing);if(!height||header->biClrUsed>256) return {};
     size_t offset=header->biSize+(header->biSize==40&&header->biCompression==BI_BITFIELDS?12:0)+size_t(header->biClrUsed)*4;uint64_t stride=((uint64_t(header->biWidth)*header->biBitCount+31)/32)*4;
     if(offset>size||stride*height>size-offset) return {};
     HDC dc=GetDC(nullptr);auto bitmap=unique_gdi<HBITMAP>(CreateDIBitmap(dc,header,CBM_INIT,bytes+offset,reinterpret_cast<BITMAPINFO const*>(bytes),DIB_RGB_COLORS));ReleaseDC(nullptr,dc);return bitmap;
@@ -125,8 +142,8 @@ std::optional<Item> snapshot(DWORD expected,unique_gdi<HBITMAP>* editor=nullptr,
     {
         scope_exit close([&]{CloseClipboard();});
         if(GetClipboardSequenceNumber()!=expected||(!editor&&excluded())) return {};
-        if(try_png) item.image=registered_png(editor?size_t(LB_CLIPBOARD_IMAGE_PIXELS)*4+65536:LB_CLIPBOARD_IMAGE_BYTES);
-        if(item.image.empty()) bitmap=dib_snapshot();
+        if(try_png) item.image=registered_png(editor?imageBudget(true)*4+65536:LB_CLIPBOARD_IMAGE_BYTES,editor!=nullptr);
+        if(item.image.empty()) bitmap=dib_snapshot(editor!=nullptr);
         if(item.image.empty()&&!bitmap) {
             if(editor||!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
             HGLOBAL data=GetClipboardData(CF_UNICODETEXT);SIZE_T bytes=data?GlobalSize(data):0;if(bytes<sizeof(wchar_t)||bytes>5*1024*1024) return {};
@@ -137,7 +154,7 @@ std::optional<Item> snapshot(DWORD expected,unique_gdi<HBITMAP>* editor=nullptr,
         }
     }
     if(!item.image.empty()) {
-        bitmap=decode(item.image);
+        bitmap=decode(item.image,editor!=nullptr);
         if(!bitmap) return snapshot(expected,editor,false);
     }
     if(editor) { *editor=std::move(bitmap);return {}; }
@@ -161,7 +178,7 @@ void start_worker() {
             for(;;) {
                 Job job;{ std::unique_lock lock(state->mutex);if(!state->condition.wait_for(lock,std::chrono::minutes(15),[&]{return state->stop||!state->jobs.empty();})){
                     lock.unlock();
-                    try{if(!store)store.emplace(directory()/L"history.sqlite3");store->prune();}catch(...){log_line(L"Clipboard expiration check postponed");}
+                    try{if(!store)store.emplace(directory()/L"history.sqlite3");store->prune();store->update_usage();}catch(...){log_line(L"Clipboard expiration check postponed");}
                     continue;
                 }if(state->stop) return;job=std::move(state->jobs.front());state->jobs.pop_front(); }
                 Reply reply;reply.sequence=job.sequence;reply.query_id=job.query_id;reply.ui=job.ui;reply.action=job.action;reply.selection_id=job.selection_id;
@@ -169,11 +186,18 @@ void start_worker() {
                     if(job.action!=Action::edit&&!store) store.emplace(directory()/L"history.sqlite3");
                     if(store&&GetTickCount64()>=prune_at){store->prune();prune_at=GetTickCount64()+900000;}
                     if(job.action==Action::edit) snapshot(job.sequence,&reply.bitmap);
-                    else if(job.action==Action::capture) { auto item=snapshot(job.sequence);if(item&&GetClipboardSequenceNumber()==job.sequence&&lb::prefs::clipboard_allowed(GetClipboardOwner())&&!store->add(*item)) throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA)); }
+                    else if(job.action==Action::capture&&job.epoch==history_epoch.load()&&!lb::prefs::history_paused()){
+                        auto item=snapshot(job.sequence);
+                        if(item&&job.epoch==history_epoch.load()&&GetClipboardSequenceNumber()==job.sequence&&lb::prefs::clipboard_allowed(GetClipboardOwner())){
+                            if(!store->add(*item))throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA));
+                            reply.recorded=true;
+                        }
+                    }
                     else if(job.action==Action::pin) store->toggle_pin(job.id);
-                    else if(job.action==Action::remove) store->remove(job.id);else if(job.action==Action::clear) store->clear();
+                    else if(job.action==Action::remove) store->remove(job.id);else if(job.action==Action::clear) store->clear_selection(job.keys);
                     else if(job.action==Action::copy||job.action==Action::preview||job.action==Action::inspect) { reply.copied=store->get(job.id);reply.copy=job.action==Action::copy;reply.preview=job.action==Action::preview;if(job.action!=Action::inspect&&reply.copied&&reply.copied->kind) reply.bitmap=decode(reply.copied->image); }
-                    if(job.action!=Action::inspect&&job.action!=Action::edit) reply.items=store->list(job.query);
+                    if(job.action==Action::usage){store->prune();store->update_usage();continue;}
+                    if(job.action!=Action::inspect&&job.action!=Action::edit) {reply.items=store->list(job.query);store->update_usage();}
                 }catch(winrt::hresult_error const& error) { reply.error=error.code(); }catch(...) { reply.error=E_FAIL; }
                 { std::lock_guard lock(state->mutex);if(state->stop) return;if(state->replies.size()>=8) state->replies.pop_front();state->replies.push_back(std::move(reply)); }
                 PostMessageW(g_app.window,completed,0,0);
@@ -182,16 +206,16 @@ void start_worker() {
     });
 }
 std::wstring query() { wchar_t text[512]{};if(view.search) GetWindowTextW(view.search,text,512);return text; }
-void request(Action action,int64_t id=0,DWORD sequence=0) {
+void request(Action action,int64_t id=0,DWORD sequence=0,std::vector<Item> const* confirmed=nullptr) {
     if(action==Action::capture&&service.active) {request_ui(action,id,sequence);return;}
-    start_worker();Job job{action,sequence,id,view.query_id,query()};
+    start_worker();Job job{action,sequence,id,view.query_id,query()};snapshot_keys(job,confirmed?*confirmed:view.rows);
     { std::lock_guard lock(worker->mutex);if(worker->stop||worker->done) return;
         if(action==Action::capture||action==Action::list) std::erase_if(worker->jobs,[&](Job const& queued){return !queued.ui&&queued.action==action;});
         if(worker->jobs.size()>=16) return;worker->jobs.push_back(std::move(job));
     }worker->condition.notify_one();
 }
 void request_ui(Action action,int64_t id,DWORD sequence) {
-    start_worker();Job job{action,sequence,id,service.query_id,service.query,true,service.selection_id};
+    start_worker();Job job{action,sequence,id,service.query_id,service.query,true,service.selection_id};snapshot_keys(job,service.rows);
     {std::lock_guard lock(worker->mutex);if(worker->stop||worker->done) return;
         if(action==Action::list||action==Action::inspect||action==Action::capture) std::erase_if(worker->jobs,[&](Job const& queued){return queued.ui&&queued.action==action;});
         if(worker->jobs.size()>=16) {service.status=tr(L"操作正在排队，请稍后重试。",L"Operations are queued. Please try again shortly.");service.error=true;++service.revision;return;}
@@ -209,6 +233,19 @@ void snapshot_ui(ClipboardUiState* output) {
     if(!output) return;*output={};output->revision=service.revision;output->detail_revision=service.detail_revision;output->enabled=g_app.settings.clipboard_enabled;output->count=int(service.rows.size());output->busy=service.busy;output->detail_busy=service.detail_busy;output->error=service.error;output->selected=service.selected;
     if(service.detail) {output->detail_id=service.detail->id;output->detail_kind=service.detail->kind;output->text_chars=int(service.detail->text.size());output->image_bytes=int(service.detail->image.size());}
     StringCchCopyW(output->status,240,service.status.c_str());
+    if(lb::prefs::history_paused()){
+        auto until=lb::prefs::number("pauseUntil",0,0,INT_MAX);
+        auto now=std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        output->paused=int(std::max<int64_t>(1,(until-now+59)/60));
+    }
+    output->unsaved=unsaved_switch;
+    if(unsaved_switch){
+        output->error=1;
+        StringCchCopyW(output->status,240,tr(L"已停止记录，但未能保存。请重试，重启后可能重新开启。",L"Stopped for now. Retry saving before restarting."));
+    }else if(!lb::prefs::ready()){
+        output->error=1;
+        StringCchCopyW(output->status,240,tr(L"无法读取隐私设置，已暂停记录。",L"History paused. Privacy settings could not be read."));
+    }
 }
 int item_ui(int index,ClipboardUiItem* output) {
     if(!output||index<0||index>=int(service.rows.size())) return 0;*output={};auto const& item=service.rows[size_t(index)];output->id=item.id;output->created=item.created-11644473600000LL;output->kind=item.kind;output->pinned=item.pinned;StringCchCopyW(output->summary,321,item.text.c_str());return 1;
@@ -216,9 +253,9 @@ int item_ui(int index,ClipboardUiItem* output) {
 void query_ui(wchar_t const* value) {try {service.query=value?std::wstring(value,wcsnlen(value,512)):L"";++service.query_id;request_ui(Action::list);}catch(...) {service.busy=false;status_ui(tr(L"历史数据库暂不可用。",L"History database is unavailable."),true);}}
 void action_ui(int action,int64_t id,int value) {
     try {
-        if(action==ClipboardEnable) {g_app.settings.clipboard_enabled=value!=0;if(!configure()) g_app.settings.clipboard_enabled=0;save_config();status_ui(g_app.settings.clipboard_enabled?tr(L"正在记录；受保护的内容会跳过。",L"Recording. Protected clipboard content is skipped."):tr(L"自动记录已关闭；已有历史仍可使用。",L"Automatic recording is off. Saved history is still available."));return;}
-        if(action==ClipboardCapture) {request_ui(Action::capture,0,GetClipboardSequenceNumber());return;}
-        if(action==ClipboardClear) {request_ui(Action::clear);return;}
+        if(action==ClipboardEnable){set_enabled(value!=0);return;}
+        if(action==ClipboardCapture) {if(lb::prefs::history_paused()){status_ui(tr(L"记录已暂停。",L"Recording paused."));return;}request_ui(Action::capture,0,GetClipboardSequenceNumber());return;}
+        if(action==ClipboardClear) {if(service.busy||service.loaded_query!=service.query_id||id!=service.revision){status_ui(tr(L"记录已变化，请重新确认。",L"History changed. Confirm again."));return;}request_ui(Action::clear);return;}
         if(id<=0) return;
         if(action==ClipboardCopy) request_ui(Action::copy,id);else if(action==ClipboardPinImage) request_ui(Action::preview,id);else if(action==ClipboardTogglePin) request_ui(Action::pin,id);else if(action==ClipboardDelete) request_ui(Action::remove,id);
     }catch(...) {service.busy=false;status_ui(tr(L"操作未完成，请重试。",L"Operation could not finish. Please retry."),true);}
@@ -283,9 +320,16 @@ LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     }
     case WM_COMMAND:
         if(LOWORD(wp)==10&&HIWORD(wp)==EN_CHANGE) SetTimer(window,1,150,nullptr);
-        else if(LOWORD(wp)==11) { g_app.settings.clipboard_enabled=SendMessageW(view.enabled,BM_GETCHECK,0,0)==BST_CHECKED;configure();save_config();SetWindowTextW(view.status,g_app.settings.clipboard_enabled?tr(L"正在记录，密码管理器标记排除的内容不会录入。",L"Recording. Clipboard exclusion flags are respected."):tr(L"记录已关闭；已有历史仍可使用。",L"Recording is off. Saved history is still available.")); }
+        else if(LOWORD(wp)==11){set_enabled(SendMessageW(view.enabled,BM_GETCHECK,0,0)==BST_CHECKED);SendMessageW(view.enabled,BM_SETCHECK,g_app.settings.clipboard_enabled?BST_CHECKED:BST_UNCHECKED,0);SetWindowTextW(view.status,service.status.c_str());}
         else if(LOWORD(wp)==20) { home();PostMessageW(g_app.window,WM_COMMAND,101,0); }
-        else if(LOWORD(wp)==25) request(Action::clear);
+        else if(LOWORD(wp)==25){
+            auto entries=view.rows;
+            auto count=std::count_if(entries.begin(),entries.end(),[](auto const& v){return !v.pinned;});
+            auto prompt=std::to_wstring(count)+tr(L" 条列表中的未固定记录将被删除，继续吗？",L" unpinned entries shown will be removed. Continue?");
+            if(count&&MessageBoxW(window,prompt.c_str(),LB_PRODUCT_NAME,MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES){
+                request(Action::clear,0,0,&entries);
+            }
+        }
         else if(auto id=selected()) { if(LOWORD(wp)==21) request(Action::copy,id);else if(LOWORD(wp)==22) request(Action::preview,id);else if(LOWORD(wp)==23) request(Action::pin,id);else if(LOWORD(wp)==24) request(Action::remove,id); }
         return 0;
     case WM_TIMER:KillTimer(window,1);++view.query_id;request(Action::list);return 0;
@@ -303,11 +347,33 @@ void request_image_editor() {
 }
 void retention_changed(){
     if(!worker)return;
-    if(service.active)request_ui(Action::list);else request(Action::list);
+    if(service.active)request_ui(Action::list);else request(view.search?Action::list:Action::usage);
+}
+bool set_enabled(bool enabled){
+    auto fail=[&](wchar_t const* zh,wchar_t const* en){status_ui(tr(zh,en),true);set_status(zh,en);return false;};
+    if(enabled&&!lb::prefs::ready())return fail(L"请先恢复隐私设置。",L"Recover privacy settings before enabling history.");
+    ++history_epoch;
+    auto previous=g_app.settings.clipboard_enabled;
+    g_app.settings.clipboard_enabled=int(enabled);
+    if(!enabled)configure();
+    if(!save_config()){
+        if(enabled)g_app.settings.clipboard_enabled=previous;
+        else unsaved_switch=true;
+        settings_sync_clipboard();
+        return enabled?fail(L"设置未保存，已保留原选择。",L"Save failed. Previous setting kept."):
+            fail(L"已停止记录，保存失败，请在剪贴板历史页重试。",L"Recording stopped. Retry saving in Clipboard history.");
+    }
+    unsaved_switch=false;
+    if(enabled&&!configure()){
+        g_app.settings.clipboard_enabled=0;configure();unsaved_switch=!save_config();
+        return fail(L"剪贴板记录启动失败。",L"Clipboard history could not start.");
+    }
+    status_ui(enabled?tr(L"自动记录已开启。",L"Automatic history enabled."):tr(L"自动记录已关闭。",L"Automatic history disabled."));
+    return true;
 }
 bool configure() {
     try {
-        if(g_app.settings.clipboard_enabled) { start_worker();if(!view.listening) { view.listening=AddClipboardFormatListener(g_app.window)!=FALSE;if(!view.listening) return false; } }
+        if(g_app.settings.clipboard_enabled) { start_worker();if(!view.listening)request(Action::usage);if(!view.listening) { view.listening=AddClipboardFormatListener(g_app.window)!=FALSE;if(!view.listening) return false; } }
         else if(view.listening) { RemoveClipboardFormatListener(g_app.window);view.listening=false; }
         settings_sync_clipboard();return true;
     }catch(...) { g_app.settings.clipboard_enabled=0;return false; }
@@ -341,7 +407,7 @@ bool message(UINT message,WPARAM wp,LPARAM lp) {
         }
         if(FAILED(reply.error)) { if(reply.ui) {if(reply.action==Action::inspect&&reply.selection_id==service.selection_id)service.detail_busy=false;else if(reply.query_id==service.query_id)service.busy=false;status_ui(tr(L"该操作未完成；已保存的历史保持不变。",L"Operation could not finish. Saved history is preserved."),true);}if(view.status) SetWindowTextW(view.status,tr(L"该操作未完成；已保存的历史保持不变。",L"Operation could not finish. Saved history is preserved."));continue; }
         if(reply.ui&&reply.action==Action::inspect) {if(reply.selection_id==service.selection_id&&service.active) {service.detail=std::move(reply.copied);service.detail_busy=false;++service.detail_revision;}continue;}
-        if(reply.ui&&reply.query_id==service.query_id) {service.rows=std::move(reply.items);service.busy=false;++service.revision;if(service.selected&&std::none_of(service.rows.begin(),service.rows.end(),[](auto const& item){return item.id==service.selected;}))select_ui(0);if(reply.action==Action::capture)status_ui(tr(L"记录已更新；空白、重复或受保护的内容会跳过。",L"History updated. Empty, duplicate or protected content is skipped."));else if(reply.action==Action::remove)status_ui(tr(L"已删除所选记录。",L"Selected entry deleted."));else if(reply.action==Action::clear)status_ui(tr(L"已清空未固定的记录。",L"Unpinned entries cleared."));}
+        if(reply.ui&&reply.query_id==service.query_id) {service.rows=std::move(reply.items);service.loaded_query=reply.query_id;service.busy=false;++service.revision;if(service.selected&&std::none_of(service.rows.begin(),service.rows.end(),[](auto const& item){return item.id==service.selected;}))select_ui(0);if(reply.action==Action::capture)status_ui(reply.recorded?tr(L"记录已更新。",L"History updated."):tr(L"未写入新记录，内容为空、已变化或受隐私规则保护。",L"Skipped empty, changed or protected content."));else if(reply.action==Action::remove)status_ui(tr(L"已删除所选记录。",L"Selected entry deleted."));else if(reply.action==Action::clear)status_ui(tr(L"已清空未固定的记录。",L"Unpinned entries cleared."));}
         else if(!reply.ui&&reply.query_id==view.query_id) refresh_rows(std::move(reply.items));
         if(reply.copy) {
             HRESULT result=publish(reply);

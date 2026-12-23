@@ -420,8 +420,10 @@ int worker_main(int argc,wchar_t **argv) {
         if(!owner_pid || owner_pid!=embed_pid) { w->error=E_INVALIDARG;DestroyWindow(w->window);report(w);return 4; }
         SetWindowLongPtrW(w->window,GWL_STYLE,WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS);SetWindowLongPtrW(w->window,GWL_EXSTYLE,(GetWindowLongPtrW(w->window,GWL_EXSTYLE)&~WS_EX_APPWINDOW)|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW);SetParent(w->window,w->embed);RECT client{};GetClientRect(w->embed,&client);SetWindowPos(w->window,nullptr,0,0,client.right,client.bottom,SWP_NOACTIVATE|SWP_NOZORDER|SWP_FRAMECHANGED);
     }
+    auto openAt=GetTickCount64();
     if(w->kind==MEDIA_VIDEO) w->error=video_open(w);
     else w->error=image_open(&w->image,w->path);
+    log_line(L"media decoder init kind=%d elapsed_ms=%llu",w->kind,GetTickCount64()-openAt);
     if(SUCCEEDED(w->error) && w->desktop && !desktop_attach(w->window,w->monitor)) w->error=HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     if(FAILED(w->error)) {
         if(w->owner) PostMessageW(w->owner,WM_LB_ERROR,w->token,(LPARAM)w->error);

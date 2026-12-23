@@ -3,6 +3,7 @@
 #include "json.h"
 #include <filesystem>
 #include <set>
+#include <unordered_set>
 
 namespace lb::organizer {
 namespace {
@@ -77,9 +78,9 @@ std::wstring Model::classify(std::wstring const& path,bool directory,bool system
 }
 bool Model::load() {
     auto file=directory_/L"organizer.json";std::error_code error;if(!std::filesystem::exists(file,error)) { if(error) return false;initialize_groups();return true; }
-    // A v1 profile can contain 10,000 entries with up to 25 tokens each.
+    // Reserve tokens for every optional entry field, groups and due dates.
     // Increase only this local reader's budget. Other JSON inputs keep the lower limit.
-    Json json;if(!json_file(&json,file.c_str(),4*1024*1024,280000)||json_integer(&json,json_property(&json,0,"schema"),0)!=1) return false;
+    Json json;if(!json_file(&json,file.c_str(),4*1024*1024,token_limit)||json_integer(&json,json_property(&json,0,"schema"),0)!=1) return false;
     int group_array=json_property(&json,0,"groups"),entry_array=json_property(&json,0,"entries");if(group_array<0||entry_array<0||json.tokens[group_array].type!=JSON_ARRAY||json.tokens[entry_array].type!=JSON_ARRAY) return false;
     std::vector<Group> next_groups;std::vector<Entry> next_entries;std::set<std::wstring> ids,paths;
     for(int n=group_array+1;n<json.tokens[group_array].next;n=json.tokens[n].next) {
@@ -97,25 +98,49 @@ bool Model::load() {
         entry.custom_name=boolean("custom_name");entry.manual_loose=boolean("manual_loose")&&entry.loose;entry.positioned=boolean("positioned");entry.position={LONG(json_integer(&json,json_property(&json,n,"x"),0)),LONG(json_integer(&json,json_property(&json,n,"y"),0))};
         if(entry.system) { if(entry.path!=L"shell:MyComputerFolder"&&entry.path!=L"shell:RecycleBinFolder"&&entry.path!=L"ms-settings:") return false; }
         else if(!absolute_file(entry.path)) return false;
-        if(!known_group(next_groups,entry.group)||!paths.insert(lower(entry.path)).second||next_entries.size()>=10000) return false;
-        entry.due=std::chrono::steady_clock::now()+std::chrono::seconds(lb::prefs::seconds());next_entries.push_back(std::move(entry));
+        if(!known_group(next_groups,entry.group)||!paths.insert(lower(entry.path)).second||next_entries.size()>=entry_limit) return false;
+        if(entry.loose&&!entry.manual_loose){
+            using namespace std::chrono;
+            auto now=duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+            int64_t limit=int64_t(lb::prefs::seconds())*1000;
+            auto end=json_integer(&json,json_property(&json,n,"dueMs"),now+limit);
+            entry.due=steady_clock::now()+milliseconds(std::clamp<int64_t>(end,now,now+limit)-now);
+        }
+        next_entries.push_back(std::move(entry));
     }
     ++revision;groups=std::move(next_groups);entries=std::move(next_entries);initialize_groups();return true;
 }
 bool Model::save() {
+    if(entries.size()>entry_limit)return false;
     ++revision;
     return defer?defer(*this):write_snapshot();
 }
 bool Model::write_snapshot() const {
+    if(entries.size()>entry_limit||groups.empty()||groups.size()>128)return false;
+    std::unordered_set<std::wstring> ids,paths;
+    for(auto const& g:groups){
+        if(g.id.empty()||g.id.size()>100||g.name.size()>120||g.patterns.size()>240||
+           g.color>0xffffff||!ids.insert(g.id).second)return false;
+    }
+    paths.reserve(entries.size());
+    auto tick=std::chrono::steady_clock::now();
+    auto epoch=std::chrono::system_clock::now().time_since_epoch();
     std::wstring text=L"{\"schema\":1,\"groups\":[";bool first=true;
     for(auto const& group:groups) { if(!first) text+=L",";first=false;text+=L"{\"id\":"+quote(group.id)+L",\"name\":"+quote(group.name)+L",\"patterns\":"+quote(group.patterns)+L",\"color\":"+std::to_wstring(group.color)+L",\"automatic\":"+(group.automatic?L"true":L"false")+L"}"; }
     text+=L"],\"entries\":[";first=true;
     for(auto const& e:entries){
+        if(e.path.size()>=LB_PATH||e.name.size()>=LB_PATH||!ids.contains(e.group)||
+           e.pin<0||e.pin>10||!paths.insert(lower(e.path)).second)return false;
+        if(e.system?system_priority(e)>=3:!absolute_file(e.path))return false;
         if(!first)text+=L",";first=false;
         text+=L"{\"path\":"+quote(e.path)+L",\"name\":"+quote(e.name)+L",\"group\":"+quote(e.group);
         if(e.pin)text+=L",\"pin\":"+std::to_wstring(e.pin);
         if(e.system)text+=L",\"system\":true";
         if(e.loose)text+=L",\"loose\":true";
+        if(e.loose&&!e.manual_loose){
+            auto due=std::chrono::duration_cast<std::chrono::milliseconds>(epoch+(e.due-tick)).count();
+            text+=L",\"dueMs\":"+std::to_wstring(due);
+        }
         if(e.external)text+=L",\"external\":true";
         if(e.custom_name)text+=L",\"custom_name\":true";
         if(e.manual_loose)text+=L",\"manual_loose\":true";
@@ -175,6 +200,7 @@ bool Model::synchronize(std::vector<std::wstring> const& roots,bool defer_new,bo
     return apply_scan(scan_roots(roots),defer_new,protect_empty_roots);
 }
 bool Model::apply_scan(std::vector<RootListing> const& roots,bool defer_new,bool protect_empty_roots) {
+    over_capacity=false;
     if(roots.empty())return false;
     initialize_groups();std::vector<Entry> found;std::unordered_map<std::wstring,size_t> previous;
     bool changed=false,metadata_changed=false;
@@ -200,6 +226,7 @@ bool Model::apply_scan(std::vector<RootListing> const& roots,bool defer_new,bool
     for(auto const& [path,index]:previous) {
         if(entries[index].external) found.push_back(entries[index]);else changed=true;
     }
+    if(found.size()>entry_limit){over_capacity=true;return false;}
     if(!changed){
         // Enumeration order may vary. Preserve live indices when only timestamps changed.
         if(metadata_changed){
@@ -295,21 +322,46 @@ bool Model::restore_entry(std::wstring const& path) {
 bool Model::position_entry(std::wstring const& path,POINT position) {
     for(auto& entry:entries)if(!_wcsicmp(entry.path.c_str(),path.c_str())){auto before=entry;entry.positioned=true;entry.position=position;if(save())return true;entry=std::move(before);return false;}return false;
 }
-bool Model::add_paths(std::vector<std::wstring> const& paths,std::wstring const& group) {
-    if(paths.empty()||paths.size()>10000||!known_group(groups,group))return false;auto before=entries;
-    for(auto const& path:paths){DWORD attributes=GetFileAttributesW(path.c_str());if(!absolute_file(path)||attributes==INVALID_FILE_ATTRIBUTES){entries=std::move(before);return false;}
-        auto found=std::find_if(entries.begin(),entries.end(),[&](auto const& entry){return !_wcsicmp(entry.path.c_str(),path.c_str());});
-        if(found!=entries.end()){found->group=group;found->loose=false;found->manual_loose=false;}
-        else {if(entries.size()>=10000){entries=std::move(before);return false;}Entry item;item.path=path;item.name=std::filesystem::path(path).filename().wstring();item.group=group;item.external=true;item.directory=(attributes&FILE_ATTRIBUTE_DIRECTORY)!=0;if(!item.directory&&lower(std::filesystem::path(path).extension().wstring())==L".lnk")item.name=std::filesystem::path(path).stem().wstring();entries.push_back(std::move(item));}
+std::vector<Entry> Model::prepare_drop(std::vector<std::wstring> const& paths,std::atomic_bool const* cancel){
+    if(paths.empty()||paths.size()>entry_limit)return {};
+    std::vector<Entry> incoming;incoming.reserve(paths.size());
+    for(auto const& path:paths){
+        if((cancel&&cancel->load())||path.size()>=LB_PATH||!absolute_file(path))return {};
+        DWORD attributes=GetFileAttributesW(path.c_str());if(attributes==INVALID_FILE_ATTRIBUTES)return {};
+        Entry item;item.path=path;item.external=true;item.directory=(attributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+        auto file=std::filesystem::path(path).filename();
+        item.name=!item.directory&&lower(file.extension().wstring())==L".lnk"?file.stem().wstring():file.wstring();
+        incoming.push_back(std::move(item));
     }
-    if(save())return true;entries=std::move(before);return false;
+    return incoming;
+}
+bool Model::commit_drop(std::vector<Entry> incoming,std::wstring const& group){
+    if(incoming.empty()||!known_group(groups,group))return false;
+    std::unordered_map<std::wstring,size_t> index;index.reserve(entries.size()+incoming.size());
+    for(size_t i=0;i<entries.size();++i)index.emplace(lower(entries[i].path),i);
+    auto oldSize=entries.size();std::vector<std::pair<size_t,Entry>> prior;
+    auto rollback=[&]{entries.resize(oldSize);for(auto i=prior.rbegin();i!=prior.rend();++i)entries[i->first]=std::move(i->second);return false;};
+    for(auto& item:incoming){
+        auto [it,added]=index.try_emplace(lower(item.path),entries.size());
+        if(added){
+            if(entries.size()>=entry_limit)return rollback();
+            item.group=group;entries.emplace_back(std::move(item));
+        }else{
+            auto& old=entries[it->second];if(it->second<oldSize)prior.emplace_back(it->second,old);
+            old.group=group;old.loose=false;old.manual_loose=false;
+        }
+    }
+    return save()||rollback();
+}
+bool Model::add_paths(std::vector<std::wstring> const& paths,std::wstring const& group){
+    return commit_drop(prepare_drop(paths),group);
 }
 Group& Model::create_group(std::wstring name) { auto id=L"custom-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(groups.size());groups.push_back({std::move(id),std::move(name),RGB(166,228,202),false});return groups.back(); }
 bool Model::remove_group(std::wstring const& id) { if(id==L"other") return false;auto group=std::find_if(groups.begin(),groups.end(),[&](auto const& item){return item.id==id;});if(group==groups.end()) return false;auto before=*this;for(auto &entry:entries) if(entry.group==id) entry.group=L"other";groups.erase(group);if(save())return true;*this=std::move(before);return false; }
 bool Model::move_group(size_t from,size_t to) { if(from>=groups.size()||to>=groups.size()) return false;auto before=groups;auto group=std::move(groups[from]);groups.erase(groups.begin()+ptrdiff_t(from));groups.insert(groups.begin()+ptrdiff_t(to),std::move(group));if(save())return true;groups=std::move(before);return false; }
 std::vector<size_t> Model::view(int order,std::wstring const& query,std::wstring const& group) const {
     std::vector<size_t> result;auto search=lower(query);
-    for(size_t n=0;n<entries.size();++n) { auto const& item=entries[n];if(item.loose||(!group.empty()&&item.group!=group)) continue;if(!search.empty() && lower(item.name).find(search)==std::wstring::npos) { auto found=std::find_if(groups.begin(),groups.end(),[&](auto const& g){return g.id==item.group;});if(found==groups.end()||lower(found->name).find(search)==std::wstring::npos) continue; }result.push_back(n); }
+    for(size_t n=0;n<entries.size();++n) { auto const& item=entries[n];if((item.loose&&!item.overflow)||(!group.empty()&&item.group!=group)) continue;if(!search.empty() && lower(item.name).find(search)==std::wstring::npos) { auto found=std::find_if(groups.begin(),groups.end(),[&](auto const& g){return g.id==item.group;});if(found==groups.end()||lower(found->name).find(search)==std::wstring::npos) continue; }result.push_back(n); }
     std::stable_sort(result.begin(),result.end(),[&](size_t a,size_t b) { auto const& x=entries[a];auto const& y=entries[b];if(x.pin!=y.pin)return (x.pin?x.pin:11)<(y.pin?y.pin:11);int px=system_priority(x),py=system_priority(y);if(px!=py) return px<py;if(order==1&&x.modified!=y.modified) return x.modified>y.modified;return StrCmpLogicalW(x.name.c_str(),y.name.c_str())<0; });return result;
 }
 size_t Model::collect_due(std::chrono::steady_clock::time_point now) { std::vector<size_t> changed;for(size_t n=0;n<entries.size();++n)if(entries[n].loose&&!entries[n].manual_loose&&entries[n].due<=now&&!lb::prefs::excluded(entries[n].path)){entries[n].loose=false;changed.push_back(n);}if(changed.empty()||save())return changed.size();for(auto n:changed)entries[n].loose=true;return 0; }
@@ -321,8 +373,8 @@ static bool workflow_tests(std::filesystem::path const& dir){
     if(!model.set_patterns(L"images",L"*.abc")||model.classify(L"new.ABC",false)!=L"images")return false;
     {Model dry(dir/L"rules");std::filesystem::create_directories(dir/L"rules");dry.initialize_groups();
     FILETIME ft{};GetSystemTimeAsFileTime(&ft);
-    Entry fresh;fresh.path=L"test.txt";fresh.group=L"documents";fresh.modified=(uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime;
-    dry.entries.push_back(fresh);fresh.path=L"test2.txt";fresh.modified-=864000000000ull*10;dry.entries.push_back(fresh);
+    Entry fresh;fresh.path=(dir/L"rules"/L"test.txt").wstring();fresh.group=L"documents";fresh.modified=(uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime;
+    dry.entries.push_back(fresh);fresh.path=(dir/L"rules"/L"test2.txt").wstring();fresh.modified-=864000000000ull*10;dry.entries.push_back(fresh);
     if(!dry.set_patterns(L"images",L"test*.txt|7")||!dry.set_patterns(L"media",L"*.txt|-7")||dry.set_patterns(L"other",L"*|nan"))return false;
     auto plan=dry.plan_rules();if(plan.size()!=2||!dry.apply_rules(plan)||dry.entries[0].group!=L"images"||dry.entries[1].group!=L"media"||dry.apply_rules(plan)||!dry.undo()||dry.plan_rules()!=plan)return false;}
     for(int i=0;i<11;++i){

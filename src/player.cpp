@@ -3,6 +3,12 @@
 
 namespace {
 std::atomic<DWORD> serial{1};
+// During a switch keep at most one paused desktop surface above the new worker.
+// Both workers remain in kill-on-close jobs, including during decoder fallback.
+Player previous{};
+std::wstring previous_path;
+bool previous_qt{};
+ULONGLONG previous_since{};
 bool last_desktop{};
 bool quitting{};
 bool restore_pending{};
@@ -14,8 +20,8 @@ std::wstring running_preview,running_wallpaper;
 struct ResultSlot{Player player;HWND owner{};std::wstring running;bool qt{},retired{};};
 std::vector<std::unique_ptr<ResultSlot>> result_slots;
 ResultSlot* result_slot(Player const& p){for(auto& slot:result_slots)if(&slot->player==&p)return slot.get();return nullptr;}
-std::wstring& running_path(Player& p) {if(auto slot=result_slot(p))return slot->running;return &p==&g_app.wallpaper?running_wallpaper:running_preview;}
-bool& qt_backend(Player& p) {if(auto slot=result_slot(p))return slot->qt;return &p==&g_app.wallpaper?qt_wallpaper:qt_preview;}
+std::wstring& running_path(Player& p) {if(&p==&previous)return previous_path;if(auto slot=result_slot(p))return slot->running;return &p==&g_app.wallpaper?running_wallpaper:running_preview;}
+bool& qt_backend(Player& p) {if(&p==&previous)return previous_qt;if(auto slot=result_slot(p))return slot->qt;return &p==&g_app.wallpaper?qt_wallpaper:qt_preview;}
 class attribute_list {
     std::unique_ptr<std::byte[]> memory_;
     LPPROC_THREAD_ATTRIBUTE_LIST list_{};
@@ -37,6 +43,7 @@ void release_child(Player &p) noexcept {
     p.process.reset();p.job.reset();p.window=nullptr;p.pid=0;p.ready=FALSE;p.closing=0;
 }
 bool launch_child(Player &p) {
+    const auto launching=GetTickCount64();
     if(p.pending_desktop&&media_kind(p.pending_path)==MEDIA_IMAGE) {
         if(!lb::static_wallpaper::request(p.pending_path)) return false;
         static_fit=g_app.settings.fit;
@@ -60,6 +67,7 @@ bool launch_child(Player &p) {
     lb::unique_handle process(info.hProcess),thread(info.hThread);
     if(ResumeThread(thread.get())==DWORD(-1)) return false;
     p.process=std::move(process);p.job=std::move(job);p.pid=info.dwProcessId;p.started=GetTickCount64();p.pending=FALSE;p.closing=0;p.ready=FALSE;p.failed=FALSE;
+    log_line(L"media startup pid=%lu launch_ms=%llu",p.pid,p.started-launching);
     running_path(p)=p.pending_path;
     p.paused=FALSE;p.muted=TRUE;p.position=0;p.duration=0;
     if(!result_slot(p)&&(&p==&g_app.wallpaper)==last_desktop) { g_app.paused=p.paused;g_app.muted=p.muted; }
@@ -70,9 +78,37 @@ void stop(Player &p,bool clear) {
     if(clear&&!p.process) p.ready=FALSE;
     if(p.process && !p.closing) { p.closing=GetTickCount64();if(p.window) PostMessageW(p.window,WM_CLOSE,0,0);SetTimer(g_app.window,1,80,nullptr); }
 }
+void retain_surface(Player& p){
+    if(previous.process||!p.process||!p.ready||p.closing||!p.pending_desktop||!p.window||quitting)return;
+    MEMORYSTATUSEX memory{sizeof memory};
+    if(!GlobalMemoryStatusEx(&memory)||memory.dwMemoryLoad>=85||memory.ullAvailPhys<512ull*1024*1024)return;
+    previous_since=GetTickCount64();
+    previous_path=std::move(running_wallpaper);previous_qt=qt_wallpaper;
+    previous=std::move(p);p={};
+    if(!previous.paused)PostMessageW(previous.window,WM_LB_CONTROL,5,1);
+}
+void advance_surface(ULONGLONG now,bool committed,bool failed){
+    if(!previous.process)return;
+    if(WaitForSingleObject(previous.process.get(),0)==WAIT_OBJECT_0){
+        release_child(previous);return;
+    }
+    if(!previous.closing){
+        if(failed&&!committed&&!quitting&&!restore_pending&&!g_app.wallpaper.process&&!g_app.wallpaper.pending){
+            g_app.wallpaper=std::move(previous);previous={};qt_wallpaper=previous_qt;
+            running_wallpaper=std::move(previous_path);
+            if(!g_app.wallpaper.paused)PostMessageW(g_app.wallpaper.window,WM_LB_CONTROL,5,0);
+            return;
+        }
+        if(committed||quitting||restore_pending||now-previous_since>16000)stop(previous,true);
+    }else if(now>previous.closing&&now-previous.closing>1800&&previous.job)TerminateJobObject(previous.job.get(),3);
+}
 void request(Player &p,const wchar_t *path,bool desktop,HWND embed=nullptr) {
     bool result_preview=result_slot(p)!=nullptr;
     if(!path || GetFileAttributesW(path)==INVALID_FILE_ATTRIBUTES) { if(!result_preview)error_box(g_app.window,tr(L"找不到媒体文件",L"Media file not found"),HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));return; }
+    // The pending_path pointer may alias p during a settings refresh.
+    std::wstring requested(path);
+    if(desktop && &p==&g_app.wallpaper&&requested.size()<LB_PATH)retain_surface(p);
+    path=requested.c_str();
     if(path!=p.pending_path && FAILED(StringCchCopyW(p.pending_path,LB_PATH,path))) return;
     p.pending=TRUE;p.pending_desktop=desktop;p.embed=embed;
     qt_backend(p)=false;
@@ -112,7 +148,11 @@ void player_request(const wchar_t *path,BOOL desktop) {
 void player_preview_embed(const wchar_t *path,HWND host) { if(path&&!deleting_path.empty()&&!_wcsicmp(path,deleting_path.c_str())&&!deletion_failed) return;last_desktop=false;g_app.paused=g_app.player.paused;g_app.muted=g_app.player.muted;request(g_app.player,path,false,host); }
 /* The lifecycle regression exercises both slots using ordinary preview windows. */
 void player_test_secondary(const wchar_t *path) { request(g_app.wallpaper,path,false); }
-void player_stop_preview(void) { stop(g_app.player,true); }
+static void return_to_desktop(){
+    if(last_desktop)return;
+    last_desktop=true;g_app.paused=g_app.wallpaper.paused;g_app.muted=g_app.wallpaper.muted;
+}
+void player_stop_preview(void) { stop(g_app.player,true);return_to_desktop(); }
 Player* player_result_state(HWND host){for(auto& slot:result_slots)if(slot->player.embed==host&&!slot->retired)return &slot->player;return nullptr;}
 size_t player_result_slots(){return std::count_if(result_slots.begin(),result_slots.end(),[](auto const& slot){return slot->player.process||slot->player.pending;});}
 bool player_result_releasing(){return std::any_of(result_slots.begin(),result_slots.end(),[](auto const& slot){return (slot->retired||slot->player.closing)&&(slot->player.process||slot->player.pending);});}
@@ -124,7 +164,7 @@ BOOL player_result_request(wchar_t const* path,HWND host,HWND owner){
 }
 void player_result_stop(HWND host){for(auto& slot:result_slots)if(slot->player.embed==host){slot->retired=true;stop(slot->player,true);}SetTimer(g_app.window,1,80,nullptr);}
 void player_forget(const wchar_t *path) {
-    if(!path) return;deleting_path=path;deletion_failed=false;deletion_restoring=false;
+    if(!path) return;if(previous.process&&!_wcsicmp(previous_path.c_str(),path))stop(previous,true);deleting_path=path;deletion_failed=false;deletion_restoring=false;
     bool active=!_wcsicmp(g_app.settings.active_path,path),reading=lb::static_wallpaper::reading(path);
     bool original=lb::static_wallpaper::has_original();deletion_allow_missing_backup=!original&&(!active||media_kind(path)!=MEDIA_IMAGE);
     for(auto *state:{&g_app.player,&g_app.wallpaper}) {
@@ -139,10 +179,11 @@ void player_forget(const wchar_t *path) {
         else {g_app.settings.active_path[0]=0;if(!save_config()) deletion_failed=true;}
     }
 }
-bool player_uses_file(wchar_t const* path){if(!path)return false;if(lb::static_wallpaper::reading(path))return true;for(auto& slot:result_slots)if((slot->player.process&&!_wcsicmp(slot->running.c_str(),path))||(slot->player.pending&&!_wcsicmp(slot->player.pending_path,path)))return true;for(auto* state:{&g_app.player,&g_app.wallpaper})if((state->process&&!running_path(*state).empty()&&!_wcsicmp(path,running_path(*state).c_str()))||(!_wcsicmp(path,state->pending_path)&&state->pending))return true;return false;}
+bool player_uses_file(wchar_t const* path){if(!path)return false;if(previous.process&&!_wcsicmp(previous_path.c_str(),path))return true;if(lb::static_wallpaper::reading(path))return true;for(auto& slot:result_slots)if((slot->player.process&&!_wcsicmp(slot->running.c_str(),path))||(slot->player.pending&&!_wcsicmp(slot->player.pending_path,path)))return true;for(auto* state:{&g_app.player,&g_app.wallpaper})if((state->process&&!running_path(*state).empty()&&!_wcsicmp(path,running_path(*state).c_str()))||(!_wcsicmp(path,state->pending_path)&&state->pending))return true;return false;}
 int player_file_released(wchar_t const* path) {
     if(!path) return -1;
     if(!deleting_path.empty()&&!_wcsicmp(path,deleting_path.c_str())) {if(deletion_failed) return -1;if(deletion_restoring) return 0;}
+    if(previous.process&&!_wcsicmp(previous_path.c_str(),path))return 0;
     if(lb::static_wallpaper::reading(path)) return 0;
     for(auto& slot:result_slots)if((slot->player.process&&!_wcsicmp(slot->running.c_str(),path))||(slot->player.pending&&!_wcsicmp(slot->player.pending_path,path)))return 0;
     for(auto* state:{&g_app.player,&g_app.wallpaper}) if((state->process&&!running_path(*state).empty()&&!_wcsicmp(path,running_path(*state).c_str()))||(!_wcsicmp(path,state->pending_path)&&state->pending)) return 0;
@@ -152,9 +193,9 @@ int player_file_released(wchar_t const* path) {
 void player_cancel_delete(wchar_t const* path) {
     if(path&&!deleting_path.empty()&&!_wcsicmp(path,deleting_path.c_str())) {deleting_path.clear();deletion_restoring=deletion_failed=deletion_allow_missing_backup=false;}
 }
-void player_stop(BOOL clear) { if(g_app.player.quitting) quitting=true;if(clear) {restore_pending=false;lb::static_wallpaper::cancel();if(deletion_restoring) {deletion_restoring=false;deletion_failed=true;}}stop(g_app.player,clear!=FALSE);stop(g_app.wallpaper,clear!=FALSE);if(quitting)for(auto& slot:result_slots){slot->retired=true;stop(slot->player,true);} }
+void player_stop(BOOL clear) { if(g_app.player.quitting) quitting=true;if(clear) {restore_pending=false;lb::static_wallpaper::cancel();if(deletion_restoring) {deletion_restoring=false;deletion_failed=true;}}stop(previous,true);stop(g_app.player,clear!=FALSE);stop(g_app.wallpaper,clear!=FALSE);if(quitting)for(auto& slot:result_slots){slot->retired=true;stop(slot->player,true);} }
 void player_restore_wallpaper(void) {
-    restore_pending=true;lb::static_wallpaper::cancel();stop(g_app.wallpaper,true);SetTimer(g_app.window,1,80,nullptr);
+    g_app.wallpaper.paused=FALSE;restore_pending=true;lb::static_wallpaper::cancel();stop(previous,true);stop(g_app.wallpaper,true);SetTimer(g_app.window,1,80,nullptr);
 }
 void player_tick(void) {
     ULONGLONG now=GetTickCount64();if(g_app.heartbeat) g_app.max_gap=std::max(g_app.max_gap,now-g_app.heartbeat);g_app.heartbeat=now;
@@ -171,20 +212,23 @@ void player_tick(void) {
         }else { g_app.wallpaper.failed=TRUE;log_line(L"static wallpaper transaction failed hr=0x%08lX",DWORD(outcome.error));if(outcome.restored&&outcome.error==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) set_status(L"原系统壁纸文件已不存在，请在 Windows 设置中选择壁纸",L"The original wallpaper file no longer exists. Choose a wallpaper in Windows Settings.");else if(outcome.restored&&outcome.error==HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) set_status(L"尚未更改系统静态壁纸，没有需要恢复的备份",L"No Windows static wallpaper has been changed; there is no backup to restore.");else set_status(L"静态壁纸切换未完成，原壁纸备份已保留，请重试",L"Static wallpaper could not be applied. The original backup is preserved; please retry."); }
     }
     tick(g_app.player,now);tick(g_app.wallpaper,now);
+    if(!g_app.player.pending&&(!g_app.player.process||g_app.player.closing))return_to_desktop();
+    advance_surface(now,g_app.wallpaper.ready&&!g_app.wallpaper.closing&&!g_app.wallpaper.pending,
+        !lb::static_wallpaper::busy()&&!deletion_restoring&&!g_app.close_requested);
     for(auto& slot:result_slots){if(!IsWindow(slot->owner)||!IsWindow(slot->player.embed)){slot->retired=true;stop(slot->player,true);}tick(slot->player,now);}
     std::erase_if(result_slots,[](auto const& slot){return slot->retired&&!slot->player.process&&!slot->player.pending;});
     if(restore_pending&&!quitting&&!g_app.wallpaper.process&&!lb::static_wallpaper::busy()) { restore_pending=false;if(!lb::static_wallpaper::restore()) {if(deletion_restoring) {deletion_restoring=false;deletion_failed=true;}set_status(L"无法开始恢复系统壁纸",L"Could not start restoring the original wallpaper.");} }
-    if(!g_app.player.process && !g_app.player.pending && !g_app.wallpaper.process && !g_app.wallpaper.pending&&result_slots.empty()&&!lb::static_wallpaper::busy()&&!restore_pending) { KillTimer(g_app.window,1);g_app.heartbeat=0;if(quitting) DestroyWindow(g_app.window); }
+    if(!previous.process&&!g_app.player.process && !g_app.player.pending && !g_app.wallpaper.process && !g_app.wallpaper.pending&&result_slots.empty()&&!lb::static_wallpaper::busy()&&!restore_pending) { KillTimer(g_app.window,1);g_app.heartbeat=0;if(quitting) DestroyWindow(g_app.window); }
 }
 void player_message(UINT message,WPARAM token,LPARAM value) {
     Player *state=nullptr;
     for(auto *candidate:{&g_app.player,&g_app.wallpaper}) if(candidate->process && candidate->token==DWORD(token)) { state=candidate;break; }
     if(!state)for(auto& slot:result_slots)if(slot->player.process&&slot->player.token==DWORD(token)){state=&slot->player;break;}
     if(!state) return;Player &p=*state;
-    if(message==WM_LB_HELLO) { DWORD pid=0;GetWindowThreadProcessId(reinterpret_cast<HWND>(value),&pid);if(pid!=p.pid) return;p.window=reinterpret_cast<HWND>(value);if(p.closing) PostMessageW(p.window,WM_CLOSE,0,0); }
+    if(message==WM_LB_HELLO) { DWORD pid=0;GetWindowThreadProcessId(reinterpret_cast<HWND>(value),&pid);if(pid!=p.pid) return;p.window=reinterpret_cast<HWND>(value);log_line(L"media window pid=%lu init_ms=%llu",p.pid,GetTickCount64()-p.started);if(p.closing) PostMessageW(p.window,WM_CLOSE,0,0); }
     else if(message==WM_LB_READY && !p.closing) {
         p.ready=TRUE;log_line(L"first-frame ready pid=%lu elapsed_ms=%llu",p.pid,GetTickCount64()-p.started);
-        if(p.pending_desktop) { StringCchCopyW(g_app.settings.active_path,LB_PATH,p.pending_path);save_config();if(g_app.settings.wallpaper_sound&&media_kind(p.pending_path)==MEDIA_VIDEO&&p.muted){p.muted=FALSE;PostMessageW(p.window,WM_LB_CONTROL,2,0);} }
+        if(p.pending_desktop) { stop(previous,true);StringCchCopyW(g_app.settings.active_path,LB_PATH,p.pending_path);save_config();if(g_app.settings.wallpaper_sound&&media_kind(p.pending_path)==MEDIA_VIDEO&&p.muted){p.muted=FALSE;PostMessageW(p.window,WM_LB_CONTROL,2,0);} }
         set_status(p.pending_desktop?L"动态壁纸已应用":L"预览中 · 空格暂停，Esc 关闭",p.pending_desktop?L"Animated wallpaper applied.":L"Preview · Space to pause, Esc to close");
     } else if(message==WM_LB_ERROR && !p.closing) {
         if(fallback(p)) return;
@@ -196,11 +240,11 @@ void player_message(UINT message,WPARAM token,LPARAM value) {
     else if(message==WM_LB_STATE) { p.paused=(value&1)!=0;p.muted=(value&2)!=0;if(!result_slot(p)&&(&p==&g_app.wallpaper)==last_desktop) { g_app.paused=p.paused;g_app.muted=p.muted;InvalidateRect(g_app.window,nullptr,FALSE); } }
 }
 void player_control(int command) { Player &p=last_desktop?g_app.wallpaper:g_app.player;if(p.window) PostMessageW(p.window,WM_LB_CONTROL,WPARAM(command),0); }
-void player_pause_desktop(bool paused) { auto &p=g_app.wallpaper;if(p.window&&!p.closing) { p.paused=paused;PostMessageW(p.window,WM_LB_CONTROL,5,paused); } }
+void player_pause_desktop(bool paused) { auto &p=g_app.wallpaper;if(p.window&&!p.closing) { p.paused=paused;if(last_desktop)g_app.paused=paused;PostMessageW(p.window,WM_LB_CONTROL,5,paused); } }
 Player& player_active(void) { return last_desktop?g_app.wallpaper:g_app.player; }
 void player_settings_changed(void) { for(auto *p:{&g_app.player,&g_app.wallpaper}) if(p->process&&!p->closing) request(*p,p->pending_path,p->pending_desktop!=FALSE,p->embed);if(!g_app.wallpaper.process&&*g_app.settings.active_path&&media_kind(g_app.settings.active_path)==MEDIA_IMAGE) request(g_app.wallpaper,g_app.settings.active_path,true); }
 void player_refresh_settings(void) { for(auto *state:{&g_app.player,&g_app.wallpaper}) if(state->window&&!state->closing) PostMessageW(state->window,WM_LB_CONTROL,4,0);if(static_fit!=g_app.settings.fit&&!g_app.wallpaper.process) { auto path=lb::static_wallpaper::busy()?g_app.wallpaper.pending_path:g_app.settings.active_path;if(*path&&media_kind(path)==MEDIA_IMAGE) request(g_app.wallpaper,path,true); } }
-void player_dispose(void) { lb::static_wallpaper::dispose();for(auto& slot:result_slots){if(slot->player.job)TerminateJobObject(slot->player.job.get(),0);release_child(slot->player);}result_slots.clear();for(auto *p:{&g_app.player,&g_app.wallpaper}) { if(p->job) TerminateJobObject(p->job.get(),0);release_child(*p); } }
+void player_dispose(void) { if(previous.job)TerminateJobObject(previous.job.get(),0);release_child(previous);lb::static_wallpaper::dispose();for(auto& slot:result_slots){if(slot->player.job)TerminateJobObject(slot->player.job.get(),0);release_child(slot->player);}result_slots.clear();for(auto *p:{&g_app.player,&g_app.wallpaper}) { if(p->job) TerminateJobObject(p->job.get(),0);release_child(*p); } }
 bool player_release_tests(wchar_t const* directory) {
     if(g_app.player.process||g_app.wallpaper.process||lb::static_wallpaper::busy()) return false;
     auto saved_settings=g_app.settings;auto saved_data=std::wstring(g_app.data),saved_config=std::wstring(g_app.config);HWND saved_window=g_app.window;
@@ -211,6 +255,16 @@ bool player_release_tests(wchar_t const* directory) {
     lb::scope_exit cleanup([&]{KillTimer(fixture,1);DestroyWindow(fixture);g_app.window=saved_window;g_app.player=std::move(old_preview);g_app.wallpaper=std::move(old_wallpaper);g_app.settings=saved_settings;StringCchCopyW(g_app.data,LB_PATH,saved_data.c_str());StringCchCopyW(g_app.config,LB_PATH,saved_config.c_str());quitting=old_quitting;restore_pending=old_restore;deleting_path=old_delete;deletion_restoring=old_deletion_restoring;deletion_failed=old_deletion_failed;deletion_allow_missing_backup=old_allow;running_preview=old_running_preview;running_wallpaper=old_running_wallpaper;});
     g_app.window=fixture;g_app.player={};g_app.wallpaper={};quitting=false;g_app.settings.active_path[0]=0;StringCchCopyW(g_app.data,LB_PATH,directory);ensure_directory(directory);path_join(g_app.config,LB_PATH,directory,L"settings.ini");
     wchar_t first[LB_PATH],next[LB_PATH];path_join(first,LB_PATH,directory,L"current.png");path_join(next,LB_PATH,directory,L"next.mp4");
+    previous={};previous.process.reset(CreateEventW(nullptr,TRUE,FALSE,nullptr));previous.ready=TRUE;previous.paused=TRUE;
+    previous_path=first;previous_since=GetTickCount64();
+    advance_surface(previous_since,false,false);
+    if(!previous.process||previous.closing||!player_uses_file(first))return false;
+    advance_surface(previous_since,false,true);
+    if(previous.process||!g_app.wallpaper.process||running_wallpaper!=first)return false;
+    release_child(g_app.wallpaper);
+    previous.process.reset(CreateEventW(nullptr,TRUE,FALSE,nullptr));previous_path=first;
+    advance_surface(previous_since,true,false);if(!previous.closing)return false;
+    SetEvent(previous.process.get());advance_surface(previous_since+1,false,false);if(previous.process)return false;
     g_app.player.process.reset(CreateEventW(nullptr,TRUE,FALSE,nullptr));running_preview=first;StringCchCopyW(g_app.player.pending_path,LB_PATH,next);g_app.player.pending=TRUE;
     player_forget(first);if(player_file_released(first)!=0||!g_app.player.pending) return false;
     release_child(g_app.player);if(player_file_released(first)!=1) return false;g_app.player.pending=FALSE;

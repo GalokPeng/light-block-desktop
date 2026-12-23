@@ -45,39 +45,82 @@ public:
         return false;
     }
 };
+class RotationModel final:public QAbstractListModel {
+    struct Tile {QString name,path,id;int index,kind;};
+    QVector<Tile> tiles;
+    QSet<QString> selected;
+public:
+    using QAbstractListModel::QAbstractListModel;
+    void add(QString name,QString path,int index,int kind,QSet<QString> const& initial){
+        auto id=assetId(path);
+        if(initial.contains(id))selected.insert(id);
+        tiles.append({std::move(name),std::move(path),std::move(id),index,kind});
+    }
+    int rowCount(QModelIndex const& parent={})const override{return parent.isValid()?0:int(tiles.size());}
+    QVariant data(QModelIndex const& idx,int role) const override{
+        if(!idx.isValid()||idx.row()>=tiles.size())return {};
+        auto& tile=tiles[idx.row()];
+        switch(role){
+        case Qt::DisplayRole:return tile.name;
+        case Qt::UserRole:return tile.path;
+        case Qt::UserRole+1:return tile.index;
+        case Qt::UserRole+2:return tile.kind==0?ui::tr("静态","Image"):tile.kind==1?QString("GIF"):ui::tr("视频","Video");
+        case Qt::CheckStateRole:return int(selected.contains(tile.id)?Qt::Checked:Qt::Unchecked);
+        case Qt::ToolTipRole:return tile.name+"\n"+tile.path;
+        default:return {};
+        }
+    }
+    Qt::ItemFlags flags(QModelIndex const& idx)const override{return QAbstractListModel::flags(idx)|Qt::ItemIsUserCheckable;}
+    bool setData(QModelIndex const& idx,QVariant const& value,int role)override{
+        if(role!=Qt::CheckStateRole||!idx.isValid()||idx.row()>=tiles.size())return false;
+        auto id=tiles[idx.row()].id;if(value.toInt()==Qt::Checked)selected.insert(id);else selected.remove(id);
+        emit dataChanged(idx,idx,{role});return true;
+    }
+    void clearSelection(){
+        if(selected.isEmpty())return;
+        selected.clear();emit dataChanged(index(0),index(rowCount()-1),{Qt::CheckStateRole});
+    }
+    int total()const{return int(selected.size());}
+    QStringList files()const{
+        QStringList result;for(auto& tile:tiles)if(selected.contains(tile.id))result.append(tile.id);return result;
+    }
+};
 inline void pickRotation(QWidget* pick,QString title,QString key){
     QDialog choose(pick);choose.resize(630,500);choose.setWindowTitle(title);
     auto v=new QVBoxLayout(&choose);v->setContentsMargins(20,18,20,18);v->setSpacing(10);
     auto bar=new QHBoxLayout;auto search=new QLineEdit;search->setPlaceholderText(tr("搜索壁纸名称","Search by name"));search->setClearButtonEnabled(true);
     auto clear=new QPushButton(tr("清空选择","Clear selection"));bar->addWidget(search,1);bar->addWidget(clear);v->addLayout(bar);
-    auto list=new QListWidget;v->addWidget(list,1);
+    auto list=new QListView;v->addWidget(list,1);
     list->setObjectName("rotationGallery");list->setViewMode(QListView::IconMode);list->setMovement(QListView::Static);
     list->setResizeMode(QListView::Adjust);list->setGridSize({184,133});list->setUniformItemSizes(true);list->setMouseTracking(true);
     list->setItemDelegate(new RotationTile(list));list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     auto json=read();auto names=json["wallpaperNames"].toObject();
     auto paths=selectionIds(json[key].toString());QSet<QString> selected(paths.begin(),paths.end());
     UiState snapshot{};api.state(&snapshot);
+    auto model=new RotationModel(list);
     for(int i=0;i<snapshot.count;++i){
         UiItem item{};if(!api.item(i,&item))continue;
         auto path=s(item.path);auto name=displayName(LocalWallpaper::from(item,i),names);
-        auto check=new QListWidgetItem(name,list);
-        check->setData(Qt::UserRole,path);check->setData(Qt::UserRole+1,i);
-        check->setData(Qt::UserRole+2,item.kind==0?tr("静态","Image"):item.kind==1?QString("GIF"):tr("视频","Video"));
-        check->setToolTip(name+"\n"+path);check->setCheckState(selected.contains(assetId(path))?Qt::Checked:Qt::Unchecked);
+        model->add(name,path,i,item.kind,selected);
     }
+    auto filter=new QSortFilterProxyModel(list);filter->setSourceModel(model);
+    filter->setFilterCaseSensitivity(Qt::CaseInsensitive);filter->setDynamicSortFilter(false);
+    list->setLayoutMode(QListView::Batched);list->setBatchSize(128);list->setModel(filter);
     auto count=label("","muted",true);v->addWidget(count);
     auto refresh=[=]{
-        int n=0;for(int i=0;i<list->count();++i)n+=list->item(i)->checkState()==Qt::Checked;
+        int n=model->total();
         count->setText(n?tr("已勾选 %1 张，仅轮播其中已点亮的类型。","%1 selected. Only enabled types will play.").arg(n):tr("未勾选时，使用已点亮类型的全部壁纸。","No selection uses all wallpapers of the enabled types."));
     };
-    refresh();QObject::connect(list,&QListWidget::itemChanged,list,refresh);
-    QObject::connect(clear,&QPushButton::clicked,list,[=]{QSignalBlocker block(list);for(int i=0;i<list->count();++i)list->item(i)->setCheckState(Qt::Unchecked);refresh();});
-    QObject::connect(search,&QLineEdit::textChanged,list,[=](QString q){for(int i=0;i<list->count();++i)list->item(i)->setHidden(!list->item(i)->text().contains(q.trimmed(),Qt::CaseInsensitive));});
+    refresh();QObject::connect(model,&QAbstractItemModel::dataChanged,list,refresh);
+    QObject::connect(clear,&QPushButton::clicked,model,&RotationModel::clearSelection);
+    auto debounce=new QTimer(list);debounce->setSingleShot(true);
+    QObject::connect(search,&QLineEdit::textChanged,list,[=]{debounce->start(120);});
+    QObject::connect(debounce,&QTimer::timeout,list,[=]{filter->setFilterFixedString(search->text().trimmed());});
     auto actions=new QHBoxLayout;actions->addStretch();actions->addWidget(button(tr("取消","Cancel"),[&]{choose.reject();}));actions->addWidget(button(tr("确定","Done"),[&]{choose.accept();},nullptr,"primary"));v->addLayout(actions);
     QTimer timer;timer.setInterval(450);QObject::connect(&timer,&QTimer::timeout,list,[list,rev=snapshot.thumbnail_revision]()mutable{
         UiState snap{};api.state(&snap);if(rev!=snap.thumbnail_revision){rev=snap.thumbnail_revision;list->viewport()->update();}
     });timer.start();
     if(choose.exec()!=QDialog::Accepted)return;
-    QStringList files;for(int i=0;i<list->count();++i)if(list->item(i)->checkState()==Qt::Checked)files<<assetId(list->item(i)->data(Qt::UserRole).toString());
-    auto prefs=read();if(key=="rotationSet")prefs.remove("albumLink");prefs[key]=files.join('\n');save(prefs,718);
+    auto files=model->files();
+    auto prefs=read();if(key=="rotationSet")prefs.remove("albumLink");prefs.remove(key+"Empty");prefs[key]=files.join('\n');save(prefs,718);
 }

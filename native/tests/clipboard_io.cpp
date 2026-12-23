@@ -4,6 +4,8 @@
 #include <fstream>
 #include <future>
 
+bool capture_write_fixture(HWND,int,bool);
+bool capture_dimensions(HWND,int,int);
 namespace {
 using namespace lb;
 using namespace lb::clipboard;
@@ -37,6 +39,20 @@ void run(std::filesystem::path const& root,wchar_t const* exe) {
     HWND owner=CreateWindowExW(0,L"STATIC",L"QA",WS_POPUP,0,0,1,1,nullptr,nullptr,nullptr,nullptr);
     require(owner!=nullptr,"create clipboard owner");g_app.window=owner;
     StringCchCopyW(g_app.data,LB_PATH,root.c_str());
+    stage="capture retry and long editor pixel limits";
+    for(int delay:{40,150,1000})require(capture_write_fixture(owner,delay,false),"retry / timeout with preserved selection");
+    require(capture_write_fixture(owner,75,true),"newer text must win");
+    for(auto [width,height]:{std::pair{1920,1080},{2048,16383},{2048,16385},{1920,18000},{2000,20000},{2000,20001}}){
+        require(capture_dimensions(owner,width,height),"screenshot publication");
+        auto sequence=GetClipboardSequenceNumber();unique_gdi<HBITMAP> output;
+        bool allowed=int64_t(width)*height<=40000000;
+        try{snapshot(sequence,&output);}catch(winrt::hresult_error const& e){
+            if(allowed||e.code()!=HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE))throw;
+        }
+        BITMAP meta{};
+        require(GetClipboardSequenceNumber()==sequence&&bool(output)==allowed,"editor preserves clipboard");
+        if(allowed)require(GetObjectW(output.get(),sizeof meta,&meta)&&meta.bmWidth==width&&meta.bmHeight==height,"no silent resizing");
+    }
     stage="PNG-only history and editing";
     UINT png=RegisterClipboardFormatW(L"PNG");
     auto sample=file_bytes(root/L"transparent.png");

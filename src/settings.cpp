@@ -42,18 +42,19 @@ static const Field options[]={
  F(4,capture_enabled,"启用截屏快捷键","Enable capture hotkey",CHECK,0,1,"",""),
  F(4,capture_key,"截屏快捷键","Capture shortcut",HOTKEY,0,254,"",""),
  F(4,record_resolution,"导出画质","Export resolution",COMBO,0,3,"原始分辨率|1080p|720p|480p","Original|1080p|720p|480p"),
- F(4,record_fps,"导出帧率","Export frame rate",COMBO,0,5,"原始帧率|12 fps|15 fps|24 fps|30 fps|60 fps","Original|12 fps|15 fps|24 fps|30 fps|60 fps"),
+ F(4,record_fps,"默认导出帧率","Default export frame rate",COMBO,0,5,"原始帧率|12 fps|15 fps|24 fps|30 fps|60 fps","Original|12 fps|15 fps|24 fps|30 fps|60 fps"),
  F(4,record_lossless,"无损 MKV 录屏源","Lossless MKV source",CHECK,0,1,"",""),
  F(5,notes_background,"启动时恢复已贴桌面的便签","Restore pinned notes on startup",CHECK,0,1,"",""),
  F(5,clipboard_enabled,"记录本地剪贴板历史（默认关闭）","Record local clipboard history (opt-in)",CHECK,0,1,"",""),
  F(5,hotkeys_enabled,"其他全局快捷键 · Ctrl+Alt+R / Space / V","Other shortcuts · Ctrl+Alt+R / Space / V",CHECK,0,1,"",""),
  F(0,wallpaper_sound,"视频壁纸声音","Video wallpaper sound",CHECK,0,1,"",""),
- F(4,record_system_audio,"录制系统声音","Record system audio",CHECK,0,1,"",""),
- F(4,record_microphone,"录制麦克风","Record microphone",CHECK,0,1,"",""),
+ F(4,record_system_audio,"默认录制系统声音","System audio by default",CHECK,0,1,"",""),
+ F(4,record_microphone,"默认录制麦克风","Microphone by default",CHECK,0,1,"",""),
  F(1,icon_opacity,"图标底板不透明度","Icon background opacity",SLIDER,0,100,"",""),
  F(2,taskbar_expand_work_area,"其他窗口铺满","Let windows fill the taskbar area",CHECK,0,1,"",""),
  F(2,taskbar_auto_hide,"自动隐藏","Auto-hide the taskbar",CHECK,0,1,"",""),
- F(1,organizer_screen,"收纳框显示器","Organizer display",COMBO,0,INT_MAX,"","")
+ F(1,organizer_screen,"收纳框显示器","Organizer display",COMBO,0,INT_MAX,"",""),
+ F(4,record_capture_fps,"采集帧率","Capture frame rate",COMBO,0,4,"12 fps|15 fps|24 fps|30 fps|60 fps","12 fps|15 fps|24 fps|30 fps|60 fps")
 };
 #undef F
 static struct { HWND window,viewport,sections[6],controls[ARRAYSIZE(options)],labels[ARRAYSIZE(options)],startup,night,save,start,status;HBRUSH brush;int page,family,scroll,content;bool expanded[6],startup_checked,startup_initial;UINT hotkey_id;Settings draft,baseline; } s_options;
@@ -232,7 +233,7 @@ static BOOL apply(void) {
         memcpy(&baseline,reinterpret_cast<BYTE*>(&s_options.baseline)+f->offset,sizeof baseline);
         if(f->kind==CHECK) value=SendMessageW(control,BM_GETCHECK,0,0)==BST_CHECKED;
         else if(f->kind==SLIDER) value=int(SendMessageW(control,TBM_GETPOS,0,0));
-        else if(f->kind==COMBO) { value=int(SendMessageW(control,CB_GETCURSEL,0,0));if(f->offset==offsetof(Settings,monitor)||f->offset==offsetof(Settings,organizer_screen))value=int(SendMessageW(control,CB_GETITEMDATA,value,0));if(f->offset==offsetof(Settings,record_resolution)) value=resolutions[std::clamp(value,0,3)];if(f->offset==offsetof(Settings,record_fps)) value=rates[std::clamp(value,0,5)]; }
+        else if(f->kind==COMBO) { value=int(SendMessageW(control,CB_GETCURSEL,0,0));if(f->offset==offsetof(Settings,monitor)||f->offset==offsetof(Settings,organizer_screen))value=int(SendMessageW(control,CB_GETITEMDATA,value,0));if(f->offset==offsetof(Settings,record_resolution)) value=resolutions[std::clamp(value,0,3)];if(f->offset==offsetof(Settings,record_fps)) value=rates[std::clamp(value,0,5)];if(f->offset==offsetof(Settings,record_capture_fps))value=rates[1+std::clamp(value,0,4)]; }
         else if(f->kind==HOTKEY) { WORD key=WORD(SendMessageW(control,HKM_GETHOTKEY,0,0));BYTE flags=HIBYTE(key);int mods=((flags&HOTKEYF_CONTROL)?MOD_CONTROL:0)|((flags&HOTKEYF_ALT)?MOD_ALT:0)|((flags&HOTKEYF_SHIFT)?MOD_SHIFT:0);value=LOBYTE(key)|(mods<<16);baseline|=s_options.baseline.capture_modifiers<<16; }
         if(f->offset==offsetof(Settings,taskbar_auto_hide)&&!g_app.settings.taskbar_expand_work_area) continue;
         if(value==baseline) continue;
@@ -254,7 +255,7 @@ int settings_describe(int id,UiSetting* out) {
     if(field.kind==COMBO) {
         for(auto p=out->choices;*p;++p) if(*p==L'|') ++out->choice_count;if(*out->choices) ++out->choice_count;
         if(field.offset==offsetof(Settings,monitor)||field.offset==offsetof(Settings,organizer_screen)) {describe_displays(*out,field.offset==offsetof(Settings,organizer_screen));return 1;}
-        for(int n=0;n<out->choice_count&&n<24;++n) out->choice_values[n]=field.offset==offsetof(Settings,record_resolution)?resolutions[n]:field.offset==offsetof(Settings,record_fps)?rates[n]:n;
+        for(int n=0;n<out->choice_count&&n<24;++n) out->choice_values[n]=field.offset==offsetof(Settings,record_resolution)?resolutions[n]:field.offset==offsetof(Settings,record_fps)?rates[n]:field.offset==offsetof(Settings,record_capture_fps)?rates[n+1]:n;
     }
     if(field.kind==HOTKEY) out->value|=g_app.settings.capture_modifiers<<16;return 1;
 }
@@ -275,6 +276,7 @@ int settings_change(int id,int value) {
         }
         next.organizer_custom_position=0;next.organizer_views[before.organizer_alignment]=before.organizer_view;next.organizer_view=next.organizer_views[next.organizer_alignment];}
     if(field.offset==offsetof(Settings,organizer_view))next.organizer_views[next.organizer_alignment]=value;
+    if(field.offset==offsetof(Settings,clipboard_enabled))return lb::clipboard::set_enabled(value!=0);
     if(!memcmp(&before,&next,sizeof next)) return 1;
     bool hotkey=next.capture_enabled!=before.capture_enabled||next.capture_key!=before.capture_key||next.capture_modifiers!=before.capture_modifiers;
     auto busy=[](wchar_t const* name) { lb::unique_handle resource(CreateMutexW(nullptr,FALSE,name));return !resource||GetLastError()==ERROR_ALREADY_EXISTS; };
@@ -293,7 +295,7 @@ int settings_change(int id,int value) {
     else if(field.page==3) {
         if(field.offset==offsetof(Settings,cursor_theme)||field.offset==offsetof(Settings,cursor_color)||field.offset==offsetof(Settings,cursor_scale)) { if(!lb::pointer::configure()&&g_app.settings.cursor_theme) { g_app.settings.cursor_theme=0;save_config();set_status(L"指针美化未能启动，已保留系统指针",L"Pointer styling could not start. System cursors were retained.");return 0; } }
         else if(!lb::particles::configure()) { g_app.settings.cursor_particles=0;save_config();set_status(L"鼠标特效未能启动",L"Pointer effect could not start.");return 0; }
-    }else if(field.offset==offsetof(Settings,clipboard_enabled)) { if(!lb::clipboard::configure()) { g_app.settings.clipboard_enabled=0;save_config();set_status(L"剪贴板记录启动失败",L"Clipboard recording could not start.");return 0; } }
+    }
     else if(field.offset==offsetof(Settings,monitor)) player_settings_changed();
     else if(field.offset==offsetof(Settings,fit)||field.offset==offsetof(Settings,fullscreen_pause)||field.offset==offsetof(Settings,battery_pause)) player_refresh_settings();
     return 1;
@@ -327,6 +329,9 @@ bool settings_patch_test() {
     s_options.draft=before;g_app.settings.taskbar_enabled=1;g_app.settings.organizer_enabled=1;StringCchCopyW(g_app.settings.active_path,LB_PATH,L"C:\\independent-fixture\\active.mp4");
     if(!settings_change(fps,24)||!g_app.settings.taskbar_enabled||!g_app.settings.organizer_enabled||wcscmp(g_app.settings.active_path,L"C:\\independent-fixture\\active.mp4")) return false;
     load_config();if(g_app.settings.record_fps!=24||!g_app.settings.taskbar_enabled||!g_app.settings.organizer_enabled) return false;
+    int capture=-1;for(UINT n=0;n<ARRAYSIZE(options);++n)if(options[n].offset==offsetof(Settings,record_capture_fps))capture=int(n);
+    if(capture<0||!settings_change(capture,60)||!settings_change(fps,12)||settings_change(capture,0))return false;
+    load_config();if(g_app.settings.record_capture_fps!=60||g_app.settings.record_fps!=12||!settings_change(fps,24))return false;
     if(settings_change(fps,999)||g_app.settings.record_fps!=24) return false;
     for(auto offset:{offsetof(Settings,record_system_audio),offsetof(Settings,record_microphone)}){
         int id=-1;for(UINT n=0;n<ARRAYSIZE(options);++n)if(options[n].offset==offset)id=int(n);if(id<0)return false;

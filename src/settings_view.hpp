@@ -91,6 +91,7 @@ LRESULT CALLBACK options_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
                 if(field.offset==offsetof(Settings,monitor)||field.offset==offsetof(Settings,organizer_screen)){populate_display_combo(control,value,field.offset==offsetof(Settings,organizer_screen));continue;}choices(control,tr(field.choices_zh,field.choices_en));
                 if(field.offset==offsetof(Settings,record_resolution)) for(int k=0;k<4;++k) if(resolutions[k]==value) { value=k;break; }
                 if(field.offset==offsetof(Settings,record_fps)) for(int k=0;k<6;++k) if(rates[k]==value) { value=k;break; }
+                if(field.offset==offsetof(Settings,record_capture_fps))for(int k=1;k<6;++k)if(rates[k]==value){value=k-1;break;}
                 SendMessageW(control,CB_SETCURSEL,value,0);
             }else if(field.kind==SLIDER) { SendMessageW(control,TBM_SETRANGE,TRUE,MAKELPARAM(field.low,field.high));SendMessageW(control,TBM_SETPOS,TRUE,value); }
             else if(field.kind==HOTKEY) { int mods=g_app.settings.capture_modifiers;SendMessageW(control,HKM_SETHOTKEY,MAKEWORD(value,((mods&MOD_CONTROL)?HOTKEYF_CONTROL:0)|((mods&MOD_ALT)?HOTKEYF_ALT:0)|((mods&MOD_SHIFT)?HOTKEYF_SHIFT:0)),0); }

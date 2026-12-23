@@ -24,7 +24,7 @@ def main():
     toolchain = Path(os.environ.get("LIGHTBLOCK_COMPILER_ROOT", build / "native-toolchain/Compiler"))
     compiler = toolchain / "bin/clang++.exe"
     objects = [build / (source.stem + ".o") for source in sorted((ROOT / "src").glob("*.cpp"))
-               if source.name != "clipboard.cpp"]
+               if source.name not in ("clipboard.cpp", "capture.cpp")]
     objects.extend(build / ("qr_" + source.stem + ".o") for source in sorted((ROOT / "third_party/quirc").glob("*.c")))
     libraries = ("user32 gdi32 shell32 comctl32 shlwapi dwmapi ole32 oleaut32 windowscodecs uuid "
                  "mfuuid propsys msimg32 comdlg32 psapi advapi32 winhttp bcrypt runtimeobject gdiplus").split()
@@ -33,7 +33,7 @@ def main():
         probe = root / "clipboard-io.exe"
         subprocess.run([compiler, "--target=x86_64-w64-mingw32", "-DUNICODE", "-D_UNICODE", "-DWINVER=0x0A00",
                         "-D_WIN32_WINNT=0x0A00", "-std=c++23", "-Os", "-static", "-municode", "-I", build,
-                        ROOT / "native/tests/clipboard_io.cpp", *objects, *["-l" + lib for lib in libraries],
+                        ROOT / "native/tests/clipboard_io.cpp", ROOT / "native/tests/capture_io.cpp", *objects, *["-l" + lib for lib in libraries],
                         "-o", probe], check=True)
         png(root / "transparent.png", 2, 1, bytes([0, 250, 150, 50, 127, 0, 0, 0, 0]))
         png(root / "long.png", 1024, 20000, bytes((1024 * 4 + 1) * 20000))
@@ -44,7 +44,7 @@ def main():
         png(root / "oversize.png", 512, 65537, bytes((512 * 4 + 1) * 65537))
         png(root / "oversize-bytes.png", 2100, 2048, b"".join(b"\0" + rng.randbytes(8400) for _ in range(2048)))
         assert (root / "oversize-bytes.png").stat().st_size > 16 * 1024**2
-        subprocess.run([probe, root], check=True, timeout=45)
+        subprocess.run([probe, root], check=True, timeout=90)
         print("PASS isolated clipboard history, PNG editing, cross-process paste, busy retry and size limits.")
 
 

@@ -1,5 +1,7 @@
 #pragma once
 #include "ui.hpp"
+#include "../src/organizer_limits.hpp"
+#include "../src/plus_api.h"
 #include "dialogs.hpp"
 #include <QtConcurrent>
 
@@ -23,6 +25,12 @@ inline bool personal(QString const& key){
 inline bool allowed(QString const& key){
     static QRegularExpression note(R"(\Anotes/note-[a-z0-9A-Z_-]{1,128}\.txt(?:\.ini)?\z)");
     return personal(key)||key=="capture-styles.txt"||key=="preferences.json"||key=="settings.ini"||key=="organizer.json"||key=="library.json"||note.match(key).hasMatch();
+}
+inline thread_local UiPlusApi const* restoring{};
+inline bool readablePreferences(QByteArray const& data){
+    if(data.size()>1024*1024||!QJsonDocument::fromJson(data).isObject())return false;
+    auto p=restoring?restoring:api.extension?static_cast<UiPlusApi const*>(api.extension(8)):nullptr;
+    return p&&(p->version==LB_PLUS_ABI&&p->size>=sizeof *p&&p->validate_preferences(data.constData(),unsigned(data.size())));
 }
 inline bool valid(QString const& key,QByteArray const& data){
     if(!allowed(key))return false;
@@ -48,7 +56,7 @@ inline bool valid(QString const& key,QByteArray const& data){
         }
         return true;
     }
-    if(key=="preferences.json")return data.size()<=1024*1024&&QJsonDocument::fromJson(data).isObject();
+    if(key=="preferences.json")return readablePreferences(data);
     if(key=="library.json")return data.size()<=4096&&object["hidden_builtins"].isDouble();
     auto groups=object["groups"].toArray();auto entries=object["entries"].toArray();
     if(data.size()>4194304||object["schema"].toInt()!=1||!object["entries"].isArray()||groups.isEmpty()||groups.size()>128)return false;
@@ -59,7 +67,7 @@ inline bool valid(QString const& key,QByteArray const& data){
            group.toObject()["patterns"].toString().size()>240)return false;
         ids.insert(id);
     }
-    if(entries.size()>10000)return false;
+    if(entries.size()>lb::organizer::entry_limit)return false;
     QSet<QString> paths;
     for(auto entry:entries){
         auto item=entry.toObject();auto file=item["path"].toString();auto name=file.toLower();
@@ -125,8 +133,13 @@ inline bool decode(QByteArray const& bytes,Files& out){
     }
     return true;
 }
+inline bool stableSnapshot(QString const& root,Files& files){
+    // Discard mixed revisions if an editor changed a file while the worker read it.
+    Files verify;
+    return collect(root,files)&&collect(root,verify)&&files==verify;
+}
 inline bool snapshot(QString const& root,QString const& file){
-    Files files;return collect(root,files)&&save(file,encode(files));
+    Files files;return stableSnapshot(root,files)&&save(file,encode(files));
 }
 inline std::atomic_int backupState{};
 inline std::atomic<qint64> lastBackup{};
@@ -155,7 +168,7 @@ inline void daily(QString const& root){
     if(QFileInfo::exists(file)){
         Files today;if(!decode(read(file,MaxEncoded),today)){backupState=-2;return;}
     }else{
-        Files files;if(!collect(root,files)){backupState=-2;return;}
+        Files files;if(!stableSnapshot(root,files)){backupState=-2;return;}
         if(!save(file,encode(files))){backupState=-3;return;}
     }
     lastBackup=QFileInfo(file).lastModified().toMSecsSinceEpoch();backupState=1;
@@ -205,32 +218,52 @@ inline int restore(QString const& root){
     if(!QFile::remove(journal))return -1;
     return reject();
 }
-inline void export_profile(QWidget* owner){
+inline bool noteBody(QString const& key){return key.startsWith("notes/note-")&&key.endsWith(".txt")&&allowed(key);}
+template<class Work> auto processFiles(QWidget* owner,Work job){
+    QProgressDialog progress(ui::tr("正在校验备份…","Checking backup…"),{},0,0,owner);
+    progress.setCancelButton(nullptr);progress.setWindowModality(Qt::ApplicationModal);
+    QEventLoop loop;QFutureWatcher<decltype(job())> watcher;
+    QObject::connect(&watcher,&QFutureWatcherBase::finished,&loop,&QEventLoop::quit);
+    watcher.setFuture(QtConcurrent::run(job));progress.show();
+    if(!watcher.isFinished())loop.exec(QEventLoop::ExcludeUserInputEvents);
+    return watcher.result();
+}
+inline void export_profile(QWidget* owner,std::function<bool()> flush){
     auto root=s(state.data);QPointer<QWidget> guard(owner);
     auto dest=dialogs::save(owner,ui::tr("导出备份","Export backup"),"LightBlock-"+QDate::currentDate().toString("yyyyMMdd")+".lbbackup","Light Block (*.lbbackup)");
     if(!guard||dest.isEmpty())return;
     if(!dest.endsWith(".lbbackup",Qt::CaseInsensitive))dest+=".lbbackup";
-    if(!snapshot(root,dest))QMessageBox::warning(owner,ui::tr("备份失败","Backup failed"),
+    if(!flush())return;
+    auto ok=processFiles(owner,[root,dest]{return snapshot(root,dest);});
+    if(!guard)return;
+    if(!ok)QMessageBox::warning(owner,ui::tr("备份失败","Backup failed"),
         ui::tr("无法读取配置或写入备份，请检查目录权限和 32 MB 大小限制。","Check settings, permissions and the 32 MB limit."));
     else QMessageBox::information(owner,ui::tr("备份已保存","Backup saved"),QDir::toNativeSeparators(dest));
 }
-inline void import_profile(QWidget* owner){
+inline void import_profile(QWidget* owner,std::function<bool()> flush){
     QPointer<QWidget> guard(owner);auto root=s(state.data);
     auto file=dialogs::open(owner,ui::tr("导入备份","Import backup"),path(root,"backups"),"Light Block (*.lbbackup)");
     if(!guard||file.isEmpty())return;
-    auto bytes=read(file,MaxEncoded);Files files;
-    if(!decode(bytes,files)){
+    if(!flush())return;
+    auto result=processFiles(owner,[file,root]{
+        struct Preview{QByteArray bytes;int created{},changed{},unchanged{},notes{};} out;
+        Files files;auto bytes=read(file,MaxEncoded);
+        if(!decode(bytes,files))return out;
+        for(auto it=files.cbegin();it!=files.cend();++it){
+            auto target=path(root,it.key());
+            if(noteBody(it.key()))++out.notes;
+            if(!QFileInfo::exists(target))++out.created;
+            else if(read(target,MaxBytes)!=it.value())++out.changed;
+            else ++out.unchanged;
+        }
+        out.bytes=std::move(bytes);return out;
+    });
+    if(!guard)return;
+    auto& [bytes,created,changed,unchanged,notes]=result;
+    if(bytes.isEmpty()){
         QMessageBox::warning(owner,ui::tr("无法恢复","Cannot restore"),ui::tr("备份损坏、超出限制或版本不兼容。","Damaged, oversized or incompatible backup."));return;
     }
     auto title=ui::tr("导入备份","Import backup");
-    int created=0,changed=0,unchanged=0,notes=0;
-    for(auto it=files.cbegin();it!=files.cend();++it){
-        auto target=path(root,it.key());
-        if(it.key().endsWith(".txt"))++notes;
-        if(!QFileInfo::exists(target))++created;
-        else if(read(target,MaxBytes)!=it.value())++changed;
-        else ++unchanged;
-    }
     auto summary=ui::tr("恢复预览 · %1 条便签\n文件新增 %2 · 替换 %3 · 不变 %4\n不含壁纸原件和剪贴板历史。\n\n","Restore preview · %1 notes\nFiles added %2 · replaced %3 · unchanged %4\nOriginal media and clipboard history are excluded.\n\n").arg(notes).arg(created).arg(changed).arg(unchanged);
     if(QMessageBox::question(owner,title,summary+ui::tr("请仅导入可信备份。下次启动时先备份当前数据，再替换设置、分组和同名便签。其他便签保留。继续吗？","Use trusted backups only. On restart, save current data, then replace settings, groups and matching notes. Other notes stay. Continue?"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes||!guard)return;
     if(!safe(root)||QFileInfo::exists(path(root,"restore-journal.lbbackup"))||!save(path(root,"pending-restore.lbbackup"),bytes)){
@@ -241,6 +274,21 @@ inline void import_profile(QWidget* owner){
 inline bool fixture_tests(){
     QTemporaryDir temp;if(!temp.isValid())return false;
     auto root=temp.path();QDir dir(root);if(!dir.mkpath("notes"))return false;
+    // Only note bodies contribute to the restore summary, never style/sidecar files.
+    for(int count:{0,1,20}){
+        QStringList names{"capture-styles.txt","notes/note-demo.txt.ini"};
+        for(int i=0;i<count;++i)names.append("notes/note-"+QString::number(i)+".txt");
+        if(std::count_if(names.cbegin(),names.cend(),noteBody)!=count)return false;
+    }
+    for(int count:{9999,10000,10001,10003,lb::organizer::entry_limit,lb::organizer::entry_limit+1}){
+        QByteArray json=R"({"schema":1,"groups":[{"id":"docs"}],"entries":[)";
+        for(int i=0;i<count;++i){
+            if(i)json+=',';
+            json+=R"({"path":"C:/Test/)"+QByteArray::number(i)+R"(.txt","group":"docs"})";
+        }
+        json+="]}";
+        if(valid("organizer.json",json)!=(count<=lb::organizer::entry_limit))return false;
+    }
     QString name="notes/note-test.txt";
     QString text="[appearance]\r\ndark=1\r\n[organizer]\r\norganizer_screen=7\r\n";
     QByteArray ini("\xff\xfe",2);ini.append(reinterpret_cast<const char*>(text.utf16()),text.size()*2);
@@ -248,6 +296,10 @@ inline bool fixture_tests(){
     if(!apply(root,files)||!save(dir.filePath("clipboard.dat"),"private"))return false;
     auto file=dir.filePath("pending-restore.lbbackup");Files decoded;
     if(!snapshot(root,file)||!decode(read(file,MaxEncoded),decoded)||decoded!=files)return false;
+    auto latest=files;latest[name]="updated";latest["organizer.json"]=R"({"schema":1,"groups":[{"id":"updated"}],"entries":[]})";
+    auto exportFile=dir.filePath("manual.lbbackup");
+    if(!apply(root,latest)||!snapshot(root,exportFile)||!decode(read(exportFile,MaxEncoded),decoded)||decoded!=latest)return false;
+    if(!save(dir.filePath("organizer.json"),"{")||snapshot(root,exportFile)||!decode(read(exportFile,MaxEncoded),decoded)||decoded!=latest||!apply(root,files))return false;
     auto bad=encode(files);bad[bad.size()-2]='!';
     if(decode(bad,decoded))return false;
     auto evil=files;evil["notes/../test.txt"]="bad";if(decode(encode(evil),decoded))return false;
@@ -257,10 +309,18 @@ inline bool fixture_tests(){
        restore(root)!=0||read(dir.filePath(name),99)!="old"||dir.exists("notes/note-extra.txt"))return false;
     auto backups=QDir(dir.filePath("backups"));
     for(int n=1;n<=4;++n)if(!save(backups.filePath("daily-2020010"+QString::number(n)+".lbbackup"),encode(files)))return false;
-    daily(root);daily(root);
+    daily(root);if(backupState.load()!=1)return false;
+    auto success=statusText();
+    // A regular file in place of the backups directory simulates denied creation.
+    QTemporaryDir broken;if(!broken.isValid()||!save(path(broken.path(),"backups"),"block"))return false;
+    daily(broken.path());if(backupState.load()>=0||statusText()==success)return false;
+    daily(root);if(backupState.load()!=1||statusText()!=success)return false;
     return backups.entryList({"daily-*.lbbackup"},QDir::Files).size()==3&&backups.entryList({"before-*.lbbackup"},QDir::Files).size()==1;
 }
 }
-extern "C" __declspec(dllexport) int LightBlockRestoreProfile(wchar_t const* data){
+extern "C" __declspec(dllexport) int LightBlockRestoreProfileV2(wchar_t const* data,UiPlusApi const* backend){
+    if(!backend||backend->version!=LB_PLUS_ABI||backend->size<sizeof(UiPlusApi))return -1;
+    ui::backup::restoring=backend;
+    auto reset=qScopeGuard([]{ui::backup::restoring=nullptr;});
     try{return ui::backup::restore(ui::s(data));}catch(...){return -1;}
 }

@@ -1,4 +1,6 @@
 #include "preferences.hpp"
+#include "plus_api.h"
+#include "clipboard.hpp"
 #include "shelf_screens.hpp"
 #include "lb.h"
 #include "online_catalog_ui_api.h"
@@ -134,8 +136,83 @@ int run_organizer_tests(const wchar_t* report){
     if(report)write_utf8_atomic(report,output);return failures?1:0;
 }
 static uint32_t hash_image(const Image *i) { uint32_t h=2166136261u;for(size_t n=0;n<i->bytes/4;n+=17) h=(h^i->pixels[n])*16777619u;return h; }
+static bool boundary_profiles()try{
+    namespace fs=std::filesystem;
+    using namespace lb::organizer;
+    using namespace std::chrono;
+    auto root=fs::path(g_app.data)/L"boundary-synthetic";
+    fs::create_directories(root);
+    auto prior=std::wstring(g_app.data);StringCchCopyW(g_app.data,LB_PATH,root.c_str());
+    lb::scope_exit restore([&]{StringCchCopyW(g_app.data,LB_PATH,prior.c_str());lb::prefs::reload();});
+    {
+        auto original=std::wstring(g_app.config);
+        lb::scope_exit reset([&]{StringCchCopyW(g_app.config,LB_PATH,original.c_str());});
+        auto config=root/L"settings.ini";
+        StringCchCopyW(g_app.config,LB_PATH,config.c_str());
+        if(plus_api()->flush_profile()!=0)return false;
+        lb::unique_handle held(CreateFileW(config.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+        if(!held||plus_api()->flush_profile()!=3)return false;
+        auto old=g_app.settings.clipboard_enabled;g_app.settings.clipboard_enabled=1;
+        if(lb::clipboard::set_enabled(false)||g_app.settings.clipboard_enabled)return false;
+        ClipboardUiState check{};lb::clipboard::ui_api()->state(&check);if(!check.unsaved)return false;
+        held.reset();if(!lb::clipboard::set_enabled(false))return false;
+        lb::clipboard::ui_api()->state(&check);if(check.unsaved)return false;
+        g_app.settings.clipboard_enabled=old;
+    }
+    auto file=root/L"preferences.json";
+    std::wstring cfg=LR"({"clipStrict":1,"clipCount":10,"clipDays":7,"clipExclude":"Demo.exe","wallpaperNames":{)";
+    for(int n=0;n<10000;++n)cfg+=(n?L",\"":L"\"")+std::to_wstring(n)+L"\":\"Demo\"";
+    cfg+=L"}}";
+    auto write=[&](std::wstring const& value){if(!write_utf8_atomic(file.c_str(),value.c_str()))return false;lb::prefs::reload();return true;};
+    if(!write(cfg)||!lb::prefs::ready()||lb::prefs::number("clipStrict",0,0,1)!=1||lb::prefs::text("clipExclude")!=L"Demo.exe")return false;
+    for(auto const& bad:std::vector<std::wstring>{L"{",LR"({"clipStrict":null})",std::wstring(1048577,L' ')+L"{}"}){
+        if(!write(bad)||lb::prefs::ready()||lb::prefs::clipboard_allowed(nullptr)||lb::prefs::number("clipDays",0,0,365)!=7)return false;
+    }
+    if(!write(cfg))return false;
+    {lb::unique_handle lock(CreateFileW(file.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr));
+     if(!lock)return false;lb::prefs::reload();if(lb::prefs::ready())return false;}
+    lb::prefs::reload();if(!lb::prefs::ready())return false;
+    auto db=root/L"private.sqlite3";
+    {lb::clipboard::Store store(db);store.clear();lb::clipboard::Item t;
+     for(int i=0;i<10;i++){t.text=L"demo-"+std::to_wstring(i);if(!store.add(t))return false;store.toggle_pin(store.list(t.text).front().id);}
+     int total=0,bytes=0;store.update_usage();t.text=L"new";
+     if(lb::clipboard::usage(&total,&bytes)!=10||total!=10||!bytes||store.add(t))return false;
+     store.toggle_pin(store.list(L"").front().id);if(!store.add(t))return false;
+     for(auto const& entry:store.list(L""))if(entry.pinned)store.toggle_pin(entry.id);
+    }
+    for(int total:{9999,10000,10001,10003,entry_limit,entry_limit+1}){
+        RootListing r;r.path=L"C:\\Test";
+        for(int i=0;i<total-3;++i){auto name=std::to_wstring(i)+L".txt";r.files.push_back({r.path+L"\\"+name,name});}
+        Model model(root);model.initialize_groups();
+        if(model.apply_scan({r},false,false)!=(total<=entry_limit))return false;
+        Model loaded(root);if(!loaded.load()||int(loaded.entries.size())!=std::min(total,entry_limit))return false;
+    }
+    {
+        Model invalid(root);invalid.initialize_groups();
+        Entry e;e.path=L"C:\\Test\\duplicate.txt";e.group=L"other";
+        invalid.entries={e,e};
+        if(invalid.save())return false;
+        invalid.entries[1].path=L"C:\\Test\\valid.txt";invalid.entries[1].group=L"missing";
+        if(invalid.save())return false;
+        invalid.entries[1].group=L"other";invalid.entries[1].path=L"relative.txt";
+        if(invalid.save())return false;
+        Model intact(root);if(!intact.load()||intact.entries.size()!=entry_limit)return false;
+    }
+    for(int seconds:{10,60,789}){
+        if(!write(L"{\"collectSeconds\":"+std::to_wstring(seconds)+L"}"))return false;
+        Model m(root);m.initialize_groups();Entry e;e.path=L"C:\\Test\\demo.txt";e.name=L"Demo";e.group=L"other";e.loose=true;
+        e.due=steady_clock::now()+milliseconds(3000);m.entries.push_back(e);
+        e.path=L"C:\\Test\\manual.txt";e.manual_loose=true;e.positioned=true;e.position={-200,42};m.entries.push_back(e);
+        Model result(root);if(!m.save()||!result.load()||result.entries.size()!=2)return false;
+        auto left=duration_cast<milliseconds>(result.entries[0].due-steady_clock::now()).count();
+        if(left>3000||left<500||result.collect_due(steady_clock::now()+minutes(1))!=1||
+           result.collect_due(steady_clock::now()+minutes(1))!=0||!result.entries[1].manual_loose||result.entries[1].position.x!=-200)return false;
+    }
+    return true;
+}catch(...){return false;}
 int run_self_tests(const wchar_t *report) {
     passes=failures=0;checks[0]=0;
+    check(boundary_profiles(),L"privacy-policy-clipboard-capacity-shelf-bounds-and-deadlines");
     check(lb::prefs::tests(),L"rotation-day-night-shuffle-privacy-and-collection-patterns");
     check(lb::icon_cache_tests(),L"native-icons-physical-pixel-sizes-cache-stop-release");
     check(lb::organizer::arrival_tests((std::filesystem::path(g_app.data)/L"arrival-fixture").wstring()),L"desktop-arrival-visible-layer-due-time-disable-enable-reflow");
@@ -145,6 +222,7 @@ int run_self_tests(const wchar_t *report) {
     check(player_result_tests(),L"independent-recording-result-player-tokens-and-decoder-limit");
     check(lb::taskbar::recovery_tests((std::filesystem::path(g_app.data)/L"taskbar-recovery-fixture").wstring()),L"taskbar-persistent-recovery-ownership");
     check(lb::thumbnails::cache_tests(),L"bounded-native-thumbnail-cache");
+    check(lb::thumbnails::video_cover_tests(),L"video-cover-black-intro-short-clip-cache-repair-and-cancellation");
     check(library_storage_tests((std::filesystem::path(g_app.data)/L"library-storage-fixture").c_str()),L"wallpaper-import-reuses-verified-content-and-preserves-original");
     check(lb::profile::tests(std::filesystem::path(g_app.data)/L"profile-fixture"),L"compatible-profile-selection-and-desktop-menu");
     check(lb::migration::tests(std::filesystem::path(g_app.data)/L"migration-fixture"),L"python-v1-profile-migration");
@@ -187,7 +265,7 @@ int run_self_tests(const wchar_t *report) {
     check(lb::capture::hit_tests(),L"annotation-outline-font-mosaic-hit-and-noop-history");
     check(lb::capture::history_budget_tests(),L"annotation-history-eight-mib-budget-and-move-transfer");
     check(lb::capture::wheel_tests(),L"capture-discrete-wheel-target-accumulation-number-history-text-gesture");
-    check(capture_pin_tests(),L"pin-wheel-opacity-glow-content-position-anchor-zoom-context-and-escape");
+    check(capture_pin_tests(),L"pin-wheel-zoom-ctrl-opacity-shift-scroll-glow-content-position-anchor-context-and-escape");
     check(lb::capture::editor_tests(),L"capture-empty-text-style-keeps-editor-caret-and-number-counter");
     check(lb::capture::selection_tests(),L"capture-reselect-stale-recording-right-click-and-drag");
     check(lb::capture::selection_visual_tests(),L"capture-initial-selection-no-shadow-display-topology-safe-close");

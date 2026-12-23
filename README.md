@@ -1,10 +1,10 @@
 <p align="center"><img src="assets/icon.png" width="88" alt="轻块桌面图标"></p>
 <h1 align="center">轻块桌面</h1>
 <p align="center">Windows 壁纸、截屏录屏、桌面收纳、原生任务栏美化和便签</p>
-<p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>下载最新安装包</strong></a> · <a href="#功能展示">功能展示</a> · <a href="https://light-block-desktop.vercel.app/?lang=zh">产品官网</a> · <a href="README.en.md">English</a> · <a href="CHANGES.md">更新日志</a></p>
+<p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>下载最新安装包</strong></a> · <a href="#功能展示">功能展示</a> · <a href="https://light-block-desktop.vercel.app/?lang=zh">产品官网</a> · <a href="README.en.md">English</a> · <a href="https://light-block-desktop.vercel.app/guide/">使用教程</a> · <a href="CHANGES.md">更新日志</a></p>
 
 
-**v2.3.1 正式版。** 优化收纳框展开、滚动和图标悬停。搜索支持中文首字母，找不到结果时也能继续输入。设置可直接搜索，任务栏可按前台应用调整显隐。
+**v2.3.2 正式版。**「关于」新增官网与分类教程。贴图滚轮缩放，Ctrl + 滚轮调透明度，Shift + 滚轮浏览长图。改善视频封面和剪贴板历史体验。
 
 ## 下载与安装
 

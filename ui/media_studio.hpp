@@ -22,8 +22,12 @@ class MediaStudioPage final:public QWidget {
         QVBoxLayout layout(&d);
         layout.addWidget(label(t("关闭录屏预览时自动保存。删除草稿会保留源视频。","Closing a recording preview saves your edits. Removing a draft keeps the video."),"muted",true));
         QListWidget list;layout.addWidget(&list,1);QDir dir(s(state.data)+"/recordings");
+        QSet<QString> seen;
         for(auto const& entry:dir.entryInfoList({"recording-*.lbdraft"},QDir::Files|QDir::NoSymLinks,QDir::Time)){
             auto source=entry.absoluteFilePath().chopped(8);
+            if(source.endsWith(".recovery"))source.chop(9);
+            if(seen.contains(source))continue;
+            seen.insert(source);
             auto item=new QListWidgetItem(entry.lastModified().toString("yyyy-MM-dd hh:mm  ·  ")+QFileInfo(source).fileName(),&list);
             item->setData(Qt::UserRole,source);item->setToolTip(source);
         }
@@ -40,7 +44,10 @@ class MediaStudioPage final:public QWidget {
             if(!list.currentItem()||!backend_)return;
             auto path=QDir::toNativeSeparators(list.currentItem()->data(Qt::UserRole).toString());
             if(backend_->in_use(w(path))){QMessageBox::information(&d,d.windowTitle(),t("请先关闭预览。","Close the preview first."));return;}
-            if(QMessageBox::question(&d,d.windowTitle(),t("放弃编辑？原录屏会保留。","Discard edits and keep the video?"))==QMessageBox::Yes&&QFile::remove(path+".lbdraft"))delete list.takeItem(list.currentRow());
+            if(QMessageBox::question(&d,d.windowTitle(),t("放弃编辑？原录屏会保留。","Discard edits and keep the video?"))==QMessageBox::Yes){
+                for(auto ext:{".lbdraft",".recovery.lbdraft"})if(QFileInfo::exists(path+ext)&&!QFile::remove(path+ext))return;
+                delete list.takeItem(list.currentRow());
+            }
         }));actions->addStretch();actions->addWidget(edit);d.exec();
     }
     void workspace(){
@@ -57,7 +64,7 @@ class MediaStudioPage final:public QWidget {
         row->addWidget(open);row->addWidget(button(t("打开文件夹","Show folder"),[=]{QDesktopServices::openUrl(QUrl::fromLocalFile(dir.absolutePath()));}));row->addStretch();row->addWidget(remove);
         auto classify=[&](QString file){
             if(!backend_||!backend_->in_use||backend_->in_use(w(QDir::toNativeSeparators(file)))||file==loaded_)return 0;
-            if(QFileInfo::exists(file+".lbdraft"))return 0;
+            if(QFileInfo::exists(file+".lbdraft")||QFileInfo::exists(file+".recovery.lbdraft"))return 0;
             if(QFileInfo::exists(file+".interrupted"))return 1;
             auto name=QFileInfo(file).fileName();
             if(QRegularExpression(R"(^(?:import-)?preview-[0-9]+\.mp4$)").match(name).hasMatch())return 2;

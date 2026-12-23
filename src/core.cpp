@@ -124,7 +124,7 @@ static const SettingField fields[]={
  FIELD("taskbar",taskbar_expand_work_area,1,0,1),FIELD("taskbar",taskbar_auto_hide,1,0,1),
  FIELD("pointer",cursor_theme,0,0,3),FIELD("pointer",cursor_scale,100,75,200),FIELD("pointer",cursor_particles,0,0,1),FIELD("pointer",particle_style,0,0,2),
  FIELD("capture",capture_enabled,1,0,1),FIELD("capture",capture_modifiers,MOD_CONTROL|MOD_ALT,0,15),FIELD("capture",capture_key,'A',1,254),
- FIELD("capture",record_resolution,0,0,1080),FIELD("capture",record_fps,0,0,60),FIELD("capture",record_lossless,0,0,1),
+ FIELD("capture",record_resolution,0,0,1080),FIELD("capture",record_fps,0,0,60),FIELD("capture",record_capture_fps,0,0,60),FIELD("capture",record_lossless,0,0,1),
  FIELD("capture",record_system_audio,0,0,1),FIELD("capture",record_microphone,0,0,1),
  FIELD("tools",clipboard_enabled,0,0,1),FIELD("tools",notes_background,1,0,1),FIELD("tools",hotkeys_enabled,0,0,1),FIELD("wallpaper",wallpaper_sound,0,0,1),
  FIELD("colors",organizer_color,RGB(29,38,49),0,0xffffff),FIELD("colors",icon_color,RGB(66,83,100),0,0xffffff),FIELD("colors",taskbar_color,RGB(38,48,56),0,0xffffff),
@@ -137,6 +137,9 @@ void load_config(void) {
     g_app.english=g_app.language?g_app.language==2:PRIMARYLANGID(GetUserDefaultUILanguage())!=LANG_CHINESE;
     g_app.muted=TRUE; /* Each session starts without audio. */
     for(UINT n=0;n<ARRAYSIZE(fields);++n) { const SettingField *f=&fields[n];int value=(int)GetPrivateProfileIntW(f->section,f->key,f->initial,g_app.config);if(value<f->low || value>f->high) value=f->initial;memcpy((BYTE*)&g_app.settings+f->offset,&value,sizeof value); }
+    auto& capture=g_app.settings.record_capture_fps;
+    if(!capture)capture=g_app.settings.record_fps; // preserve existing capture behavior on upgrade
+    if(capture!=12&&capture!=15&&capture!=24&&capture!=30&&capture!=60)capture=24;
     if(!valid_capture_hotkey(UINT(g_app.settings.capture_modifiers),UINT(g_app.settings.capture_key))){g_app.settings.capture_modifiers=MOD_CONTROL|MOD_ALT;g_app.settings.capture_key='A';}
     const wchar_t* views[]={L"view_top",L"view_center",L"view_bottom"};for(int n=0;n<3;++n)g_app.settings.organizer_views[n]=std::clamp(int(GetPrivateProfileIntW(L"organizer",views[n],n==g_app.settings.organizer_alignment?g_app.settings.organizer_view:0,g_app.config)),0,2);g_app.settings.organizer_view=g_app.settings.organizer_views[g_app.settings.organizer_alignment];
     for(int i=0;i<16;++i){

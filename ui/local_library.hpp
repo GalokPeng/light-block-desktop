@@ -88,7 +88,15 @@ public:
         painter->setBrush(QColor(state.dark?"#1a212c":"#ffffff"));painter->setPen(QPen(QColor(selected?"#87b7a2":hover?"#607468":state.dark?"#2a3340":"#d8e2dd"),selected?1.5:1));painter->drawRoundedRect(QRectF(rect).adjusted(.5,.5,-.5,-.5),11,11);
         QRect picture=rect.adjusted(7,7,-7,-36);QPainterPath clip;clip.addRoundedRect(picture,7,7);painter->setClipPath(clip,Qt::IntersectClip);
         auto image=items_->cover(index,picture.size()*painter->device()->devicePixelRatioF());
-        if(!image.isNull())painter->drawImage(picture,image);else painter->fillRect(picture,QColor(state.dark?"#273b37":"#e1eae6"));
+        if(!image.isNull())painter->drawImage(picture,image);
+        else{
+            painter->fillRect(picture,QColor(state.dark?"#273b37":"#e1eae6"));
+            if(item->kind==2){
+                const auto c=picture.center();
+                painter->setPen(Qt::NoPen);painter->setBrush(QColor(state.dark?"#9ec4b7":"#52786a"));
+                painter->drawPolygon(QPolygon{c+QPoint(-6,-9),c+QPoint(9,0),c+QPoint(-6,9)});
+            }
+        }
         painter->setClipping(false);painter->setFont(option.font);painter->setPen(QColor(state.dark?"#e9edf0":"#26343b"));painter->drawText(QRect(rect.left()+11,rect.bottom()-31,rect.width()-22,25),Qt::AlignVCenter,QFontMetrics(option.font).elidedText(item->title,Qt::ElideRight,rect.width()-22));
         if(option.state&QStyle::State_HasFocus){painter->setBrush(Qt::NoBrush);painter->setPen(QPen(QColor("#87b7a2"),1,Qt::DotLine));painter->drawRoundedRect(QRectF(rect).adjusted(3,3,-3,-3),8,8);}painter->restore();
     }
@@ -156,6 +164,7 @@ public:
         });
     }
     void set_items(QList<LocalWallpaper> const& items,int kind,QString const& search,int chosen){replacing_=true;int position=verticalScrollBar()->value();items_->reset(items,kind,search);chosen_=chosen;setCurrentIndex(items_->index_for(chosen));geometry_grid();doItemsLayout();verticalScrollBar()->setValue(std::clamp(position,0,verticalScrollBar()->maximum()));replacing_=false;queue_grid();viewport()->update();}
+    bool contains_index(int index)const{return items_->index_for(index).isValid();}
     void reveal_index(int index){auto idx=items_->index_for(index);if(idx.isValid())scrollTo(idx,QAbstractItemView::PositionAtCenter);}
     void set_selected(int index){chosen_=index;QSignalBlocker block(selectionModel());auto current=items_->index_for(index);selectionModel()->setCurrentIndex(current,QItemSelectionModel::ClearAndSelect);viewport()->update();}
     void thumbnails_changed(){

@@ -46,7 +46,7 @@ def exercise(page, base):
     at("[data-shortcut]").dblclick()
     expect(at("#app")).to_be_visible()
     act("show:about")
-    expect(at(".about-card")).to_contain_text("v2.3.1")
+    expect(at(".about-card")).to_contain_text("v2.3.2")
     act("theme")
     expect(at("#app")).to_have_attribute("data-theme", "light")
     act("language")
@@ -94,9 +94,21 @@ def exercise(page, base):
     assert img.size == (260,140), img.size
     assert img.getpixel((29,42)) == (255,104,104), img.getpixel((29,42))
     assert img.getpixel((56,65)) != (255,104,104)
+    pin = at(".native-pin")
     pinned.hover()
     page.mouse.wheel(0,110)
-    expect(at(".native-pin")).to_have_css("opacity","0.95")
+    expect(pin).not_to_have_css("width","260px")
+    assert pin.evaluate("e=>e.offsetWidth") < 260
+    expect(pin).to_have_css("opacity","1")
+    page.mouse.wheel(0,-110)
+    expect(pin).to_have_css("width","260px")
+    page.keyboard.down("Control")
+    try:
+        page.mouse.wheel(0,110)
+        expect(pin).to_have_css("opacity","0.95")
+        expect(pin).to_have_css("width","260px")
+    finally:
+        page.keyboard.up("Control")
     pinned.click(button="right")
     at('[data-pin=edge]').click()
     expect(at(".native-pin")).to_have_class("result native-pin borderless")
@@ -114,6 +126,15 @@ def exercise(page, base):
     expect(at(".long-session small")).to_contain_text("Same frame", timeout=10000)
     at(".long-session [data-act=finish]").click()
     expect(pinned).to_be_visible()
+    view = at(".pinned-view")
+    before = pin.evaluate("e=>e.offsetWidth")
+    view.dispatch_event("wheel", {"deltaY": 80, "shiftKey": True})
+    assert view.evaluate("e=>e.scrollTop") > 0
+    assert pin.evaluate("e=>e.offsetWidth") == before
+    view.dispatch_event("wheel", {"deltaY": 80, "ctrlKey": True})
+    expect(pin).to_have_css("opacity","0.95")
+    view.dispatch_event("wheel", {"deltaY": 80})
+    assert pin.evaluate("e=>e.offsetWidth") < before
     pinned.click(button="right")
     at('[data-pin=close]').click()
     at("[data-shortcut]").dblclick()
@@ -280,7 +301,7 @@ def main():
         phone.goto(args.base+"/en/",wait_until="domcontentloaded")
         frame=phone.frame_locator("iframe")
         frame.locator('[data-act="show:about"]').tap()
-        expect(frame.locator(".about-card")).to_contain_text("v2.3.1")
+        expect(frame.locator(".about-card")).to_contain_text("v2.3.2")
         assert frame.locator("#content").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
         phone.locator('.lab-cta a').tap()
         expect(phone).to_have_url(args.base+"/en/#download")

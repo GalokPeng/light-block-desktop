@@ -28,6 +28,47 @@ inline QString convertWallpaper(QString source,int kind,QString prefix,std::shar
     if(!stop->load()&&process.exitStatus()==QProcess::NormalExit&&!process.exitCode()&&QFileInfo(out).size()>0&&!probe(out).isEmpty())return out;
     QFile::remove(out);return {};
 }
+inline QJsonObject relinkAlbums(QJsonObject data,QString const& from,QString const& to){
+    for(auto key:data.keys()){
+        auto ids=data[key].toString().split('\n',Qt::SkipEmptyParts);
+        if(!ids.contains(from))continue;
+        ids[ids.indexOf(from)]=to;ids.removeDuplicates();data[key]=ids.join('\n');
+    }
+    return data;
+}
+inline bool commitConversion(QString const& source,QString const& dest,QString const& oldTitle,QString const& title,
+                             QString const& safe,bool replace,int ready,bool& rolledBack,std::function<int(int)> retire){
+    auto previous=read();auto json=previous;auto names=json["wallpaperNames"].toObject();
+    if(replace){
+        names.remove(nameKey(source));
+        for(QString key:{"rotationSet","daySet","nightSet"}){
+            auto ids=selectionIds(json[key].toString());
+            int n=ids.indexOf(assetId(source));
+            if(n>=0){ids[n]=assetId(dest);ids.removeDuplicates();json[key]=ids.join('\n');}
+        }
+    }
+    if(title!=safe||(replace&&oldTitle!=title))names[nameKey(dest)]=replace?oldTitle:title;
+    if(!names.isEmpty()||json.contains("wallpaperNames"))json["wallpaperNames"]=names;
+    QFile settings(s(state.data)+"/preferences.json");
+    bool readable=!settings.exists()||(settings.open(QIODevice::ReadOnly)&&settings.size()<=1024*1024&&QJsonDocument::fromJson(settings.readAll()).isObject());
+    settings.close();
+    const auto albumPath=sets::path("albums");
+    const bool hasAlbums=replace&&QFileInfo::exists(albumPath);
+    const auto oldData=hasAlbums?backup::read(albumPath,8*1024*1024):QByteArray{};
+    if(hasAlbums&&!backup::valid("albums.json",oldData))readable=false;
+    auto albums=QJsonDocument::fromJson(oldData).object();
+    auto migrated=relinkAlbums(albums,assetId(source),assetId(dest));
+    const bool changed=albums!=migrated;
+    auto data=QJsonDocument(migrated).toJson(QJsonDocument::Compact);
+    bool albumOK=ready>0&&readable&&(!changed||(backup::valid("albums.json",data)&&backup::save(albumPath,data)));
+    bool saved=albumOK&&(json==previous||save(json,717,false));
+    bool ok=replace?retire(saved?1:-1)>0:saved;
+    bool rollback=true;
+    if(!ok&&saved&&json!=previous)rollback=save(previous,717,false);
+    if(!ok&&albumOK&&changed)rollback=backup::save(albumPath,oldData)&&rollback;
+    rolledBack=rollback;
+    return ok;
+}
 inline void optimize(QWidget* parent,LocalWallpaper item,bool replace,std::function<void(QString)> reveal){
     auto source=item.path;
     auto caption=tr("压缩壁纸","Compress wallpaper");
@@ -63,24 +104,9 @@ inline void optimize(QWidget* parent,LocalWallpaper item,bool replace,std::funct
             int ready=replace?backend()->retire(w(source),0):1;
             if(!ready&&QDateTime::currentMSecsSinceEpoch()-start<15000)return;
             timer->stop();timer->deleteLater();
-            auto previous=read();auto json=previous;auto names=json["wallpaperNames"].toObject();
-            if(replace){
-                names.remove(nameKey(source));
-                for(QString key:{"rotationSet","daySet","nightSet"}){
-                    auto ids=selectionIds(json[key].toString());
-                    int n=ids.indexOf(assetId(source));
-                    if(n>=0){ids[n]=assetId(dest);json[key]=ids.join('\n');}
-                }
-            }
-            if(title!=safe||(replace&&item.title!=title))names[nameKey(dest)]=replace?item.title:title;
-            if(!names.isEmpty()||json.contains("wallpaperNames"))json["wallpaperNames"]=names;
-            QFile settings(s(state.data)+"/preferences.json");
-            bool readable=!settings.exists()||(settings.open(QIODevice::ReadOnly)&&settings.size()<=1024*1024&&QJsonDocument::fromJson(settings.readAll()).isObject());
-            settings.close();
-            bool saved=ready>0&&readable&&(json==previous||save(json,717,false));
-            bool ok=replace?backend()->retire(w(source),saved?1:-1)>0:saved;
             bool rollback=true;
-            if(!ok&&saved&&json!=previous)rollback=save(previous,717,false);
+            bool ok=commitConversion(source,dest,item.title,title,safe,replace,ready,rollback,
+                                     [&](int phase){return backend()->retire(w(source),phase);});
             reveal(dest);
             if(!ok)QMessageBox::warning(parent,caption,rollback?
                 tr("副本已加入图库，原壁纸已保留。请检查占用、可用空间或配置写入权限。","Copy added. Original kept. Check file locks, free space and write permissions."):

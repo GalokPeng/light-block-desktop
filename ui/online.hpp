@@ -87,7 +87,18 @@ class OnlinePage:public QWidget {
         static QStringList const hosts{"upload.wikimedia.org","thumb.wikimedia.org","commons.wikimedia.org","archive.org","images.unsplash.com","svs.gsfc.nasa.gov"};
         return url.isValid()&&url.scheme()=="https"&&url.userInfo().isEmpty()&&(url.port(-1)==-1||url.port()==443)&&hosts.contains(url.host().toLower())&&url.toString().size()<=4096;
     }
+    mutable QHash<QString,QPair<qint64,bool>> receipts_;
     bool downloaded(QJsonObject const& item)const {
+        if(fixture_)return item["fixture_downloaded"].toBool();
+        const auto key=path(item)+item["sha1"].toString();
+        auto now=QDateTime::currentMSecsSinceEpoch();
+        auto found=receipts_.constFind(key);
+        if(found!=receipts_.cend()&&found->first>now&&found->first-now<=1500)return found->second;
+        bool valid=receiptValid(item);
+        if(receipts_.size()>=512)receipts_.clear();
+        receipts_.insert(key,{now+1500,valid});return valid;
+    }
+    bool receiptValid(QJsonObject const& item)const {
         if(fixture_)return item["fixture_downloaded"].toBool();auto file=path(item);WIN32_FILE_ATTRIBUTE_DATA info{};if(!GetFileAttributesExW(w(file),GetFileExInfoStandard,&info))return false;
         auto bytes=(qulonglong(info.nFileSizeHigh)<<32)|info.nFileSizeLow;auto time=(qulonglong(info.ftLastWriteTime.dwHighDateTime)<<32)|info.ftLastWriteTime.dwLowDateTime;
         if(bytes!=qulonglong(item["bytes"].toDouble()))return false;QFile receipt(file+".verified");return receipt.open(QIODevice::ReadOnly)&&receipt.size()<=512&&QString::fromUtf8(receipt.readAll())==item["sha1"].toString()+"\n"+QString::number(bytes)+"\n"+QString::number(time)+"\n";
@@ -333,7 +344,7 @@ public:
     bool selection_test(){auto query=search_->text();search_->setText("__no_wallpaper_matches_this_fixture__");refresh(snapshot_);bool empty=selected_==-1&&!preview_->isEnabled()&&!download_->isEnabled()&&!import_->isEnabled();search_->setText(query);return empty;}
     void refresh(UiState const& snapshot) {
         bool changed=snapshot_.download_received!=snapshot.download_received||snapshot_.download_stage!=snapshot.download_stage||snapshot_.download_elapsed!=snapshot.download_elapsed||snapshot_.download_idle!=snapshot.download_idle||snapshot_.download_busy!=snapshot.download_busy||snapshot_.download_percent!=snapshot.download_percent||snapshot_.download_index!=snapshot.download_index||last_dark_!=bool(state.dark);last_dark_=state.dark;snapshot_=snapshot;bool completed=snapshot.download_serial!=serial_;serial_=snapshot.download_serial;
-        if(completed){view_->viewport()->update();bool matching=waiting_&&preview_mode_&&preview_intent_==selected_&&preview_generation_==generation_&&snapshot.download_preview&&snapshot.download_index==preview_intent_&&snapshot.download_serial!=preview_serial_&&isVisible();if(matching){if(snapshot.download_error){close_preview();preview_error_=ui::tr("预览暂不可用，可重试或先下载原文件。","Preview is unavailable. Retry or download the original first.");}else play(s(snapshot.download_path));}else if(snapshot.download_error&&snapshot.download_index==selected_)preview_error_=ui::tr("下载或校验未完成，请重试或打开作品来源。","Download or verification did not complete. Retry or open the source.");}
+        if(completed){receipts_.clear();view_->viewport()->update();bool matching=waiting_&&preview_mode_&&preview_intent_==selected_&&preview_generation_==generation_&&snapshot.download_preview&&snapshot.download_index==preview_intent_&&snapshot.download_serial!=preview_serial_&&isVisible();if(matching){if(snapshot.download_error){close_preview();preview_error_=ui::tr("预览暂不可用，可重试或先下载原文件。","Preview is unavailable. Retry or download the original first.");}else play(s(snapshot.download_path));}else if(snapshot.download_error&&snapshot.download_index==selected_)preview_error_=snapshot.download_stage==5?ui::tr("文件已保留，请检查写入权限后重试本地校验。","File kept. Check permissions and retry local verification."):ui::tr("下载或校验未完成，请重试或打开作品来源。","Download or verification did not complete. Retry or open the source.");}
         if(completed||changed){update_details();view_->viewport()->update();}
     }
     bool fixture_tests(QString const& directory) {

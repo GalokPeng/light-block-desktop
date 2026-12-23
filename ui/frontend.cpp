@@ -106,6 +106,41 @@ class Main:public QMainWindow {
     QString t(char const* zh,char const* en) { return ui::tr(zh,en); }
     QString setting_value(int id,int value) { if(id==8){QStringList names{t("小","Small"),t("中","Medium"),t("大","Large")};return names[std::clamp(value,0,2)];}if(id==11)return QString::number(qRound(value*100./255))+"%";UiSetting descriptor{};if(id==16||(api.setting(id,&descriptor)&&descriptor.section==1&&descriptor.kind==2&&descriptor.high==100))return QString::number(value)+"%";if(id==15)return QString::number(value)+" px";return QString::number(value); }
 #include "personalization.inc"
+    QLabel *monitorCaption_{},*playbackCaption_{};
+    QPushButton *playControl_{},*soundControl_{};
+    QLabel* emptyLibrary_{};
+    QString lastNotice_;int noticePage_{};QElapsedTimer noticeAge_;
+    void update_context(){
+        auto backend=plus::backend();int flags=backend?backend->status():0;
+        bool dynamic=selected_>=0&&selected_<items_.size()&&items_[selected_].kind!=0;
+        monitorCaption_->setVisible(dynamic);monitor_->setVisible(dynamic);
+        bool playing=(flags&128)!=0;
+        playbackCaption_->setVisible(playing);playControl_->setVisible(playing);
+        soundControl_->setVisible(playing&&(flags&256));
+        playbackCaption_->setText((flags&512)?t("当前桌面","Current desktop"):t("正在预览","Current preview"));
+        playControl_->setText(state.paused?t("播放","Play"):t("暂停","Pause"));
+        soundControl_->setText(state.muted?t("开启声音","Unmute"):t("静音","Mute"));
+        auto msg=s(state.status);
+        bool prompt=msg==QStringLiteral("选择壁纸，预览或应用到桌面")||msg=="Choose a wallpaper to preview or apply to your desktop.";
+        if(lastNotice_!=msg){
+            lastNotice_=msg;noticeAge_.restart();
+            noticePage_=prompt||msg.contains("壁纸")||msg.contains("wallpaper",Qt::CaseInsensitive)?0:page_;
+        }
+        const bool problem=msg.contains(QRegularExpression("未能|失败|错误|无法|异常|暂停记录|failed|cannot|could not|error",QRegularExpression::CaseInsensitiveOption));
+        bool privacy=backend&&!backend->validate_preferences(nullptr,0);
+        status_->setVisible(privacy||(!msg.isEmpty()&&page_==noticePage_&&(problem||prompt||noticeAge_.elapsed()<6500)));
+        status_->setText(privacy?t("设置读取异常，已暂停剪贴板记录。请在设置中恢复。","Preferences unreadable. History paused. Recover in Settings."):msg);
+    }
+    bool flush_backup(){
+        auto backend=plus::backend();
+        int code=!flush_pending()||!notes_flush_all()?1:backend?backend->flush_profile():3;
+        if(!code)return true;
+        QMessageBox::warning(this,t("无法保存当前配置","Cannot save profile"),
+            code==1?t("待处理的设置或便签未保存，请重试。","Pending settings or notes were not saved. Retry."):
+            code==2?t("桌面收纳尚未保存，请重试。","Organizer changes were not saved. Retry."):
+                    t("系统设置尚未保存，请检查写入权限。","Settings were not saved. Check write access."));
+        return false;
+    }
     bool flush_pending() { if(!notes_flush()||(pointer_settings_&&!pointer_settings_->flush())) return false; for(auto const& entry:pending_) if(entry.second->isActive()) { entry.second->stop();auto slider=qobject_cast<QSlider*>(fields_[entry.first]->property("slider").value<QObject*>());if(slider&&!api.change(entry.first,slider->value())) { entry.second->start();return false; } }return true; }
     QScrollArea* scroll(QWidget* body) { auto area=new QScrollArea;area->setWidgetResizable(true);area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);area->setWidget(body);return area; }
     QPushButton* night_light_button(){
@@ -206,7 +241,7 @@ class Main:public QMainWindow {
             if(section==2){
                 plus::rules(form,t("前台时保持显示","Always show for"),"barReveal","app.exe");
                 plus::rules(form,t("前台时优先隐藏","Prefer hiding for"),"barHide","game.exe");
-                plus::tip(form,t("自动隐藏开启时生效。用分号分隔程序名。显示优先，隐藏时仍可移到屏幕底边唤出。","When auto-hide is on, separate app names with semicolons. Show takes priority. The bottom edge still reveals the bar."));
+                plus::tip(form,t("自动隐藏开启时生效。用分号分隔程序名。两条规则同时匹配时优先显示，隐藏时仍可移到屏幕底边唤出。","When auto-hide is on, separate app names with semicolons. Show takes priority. The bottom edge still reveals the bar."));
             }
             if(section==0) form->addWidget(new SettingsRow(t("系统护眼模式","System night light"),night_light_button()));v->addWidget(fields);connect(title,&QToolButton::toggled,fields,[fields,title](bool open){title->setArrowType(open?Qt::DownArrow:Qt::RightArrow);fields->setVisible(open);});if(section>=1&&section<=3)title->setChecked(false);layout->addWidget(card);
         }
@@ -217,15 +252,15 @@ class Main:public QMainWindow {
             auto backupBox=plus::section(layout,t("备份与恢复","Backup and recovery"));
             backupBox->addWidget(label(t("每日自动备份到本机，保留最近 3 份。备份含设置、收纳分组和便签原文，不含剪贴板和媒体文件，请妥善保管。","The last three daily backups stay on this PC. They contain settings, groups and unencrypted notes. Clipboard history and media are excluded."),"muted",true));
             auto last=label(backup::statusText(),"muted",true);backupBox->addWidget(last);
-            auto check=new QTimer(last);connect(check,&QTimer::timeout,last,[last,check]{last->setText(backup::statusText());if(backup::backupState.load())check->stop();});check->start(2000);
+            auto check=new QTimer(last);connect(check,&QTimer::timeout,last,[last]{if(last->isVisible())last->setText(backup::statusText());});check->start(2000);
             auto actions=new QHBoxLayout;
-            actions->addWidget(button(t("导出备份…","Export…"),[this]{if(flush_pending()){api.action(715);backup::export_profile(this);}}));
-            actions->addWidget(button(t("导入备份…","Import…"),[this]{if(flush_pending()){api.action(715);backup::import_profile(this);}}));
+            actions->addWidget(button(t("导出备份…","Export…"),[this]{backup::export_profile(this,[this]{return flush_backup();});}));
+            actions->addWidget(button(t("导入备份…","Import…"),[this]{backup::import_profile(this,[this]{return flush_backup();});}));
             actions->addWidget(button(t("备份目录","Backups folder"),[]{auto folder=s(state.data)+"/backups";if(QDir().mkpath(folder))QDesktopServices::openUrl(QUrl::fromLocalFile(folder));}));
             actions->addStretch();backupBox->addLayout(actions);
             auto restoreBox=plus::section(layout,t("恢复系统桌面","Restore system desktop"));
             restoreBox->addWidget(new SettingsRow(t("收纳、任务栏、指针和壁纸","Organizer, taskbar, cursors and wallpaper"),button(t("一键恢复桌面…","Restore desktop…"),[this]{api.action(714);})));
-            plus::section(layout,t("存储空间","Storage"))->addWidget(new storage::Panel);
+
         }
         layout->addWidget(label(t("更改自动保存并生效。","Changes save and apply automatically."),"muted"));layout->addStretch();return scroll(body);
     }
@@ -238,7 +273,9 @@ class Main:public QMainWindow {
     QWidget* local_library() {
         auto page=new QWidget;auto row=new QHBoxLayout(page);row->setContentsMargins(0,0,0,0);row->setSpacing(20);auto left=new QVBoxLayout;left->setSpacing(13);preview_=new Preview;preview_->setMinimumHeight(136);preview_->start=[this]{play_preview(true);};left->addWidget(preview_,4);auto tools=new QHBoxLayout;tools->addWidget(label(t("我的壁纸","My wallpapers"),"section"));tools->addStretch();auto group=filter_group_=new QButtonGroup(page);char const* zh[]={"全部","静态","GIF","视频"};char const* en[]={"All","Images","GIF","Videos"};for(int n=0;n<4;++n) { auto b=button(t(zh[n],en[n]),[this,n]{filter_=n-1;cards();},nullptr,"pill");b->setCheckable(true);b->setChecked(n-1==filter_);group->addButton(b,n);tools->addWidget(b); }left->addLayout(tools);search_=new QLineEdit;search_->setPlaceholderText(t("搜索壁纸名称，或拖入本地文件…","Search wallpapers, or drop local files…"));search_->setClearButtonEnabled(true);connect(search_,&QLineEdit::textChanged,this,[this]{cards();});auto findRow=new QHBoxLayout;findRow->addWidget(search_,1);
         albums_=button("",[this]{albums_menu();});albums_->setMaximumWidth(170);
-        findRow->addWidget(albums_);left->addLayout(findRow);album_label();local_grid_=new LocalLibraryView;local_grid_->setMinimumHeight(122);local_grid_->selected=[this](int n){select(n);};local_grid_->remove=[this](int n){api.delete_item(n);refresh_state();};left->addWidget(local_grid_,5);row->addLayout(left,1);
+        findRow->addWidget(albums_);left->addLayout(findRow);album_label();local_grid_=new LocalLibraryView;local_grid_->setMinimumHeight(122);local_grid_->selected=[this](int n){select(n);};local_grid_->remove=[this](int n){api.delete_item(n);refresh_state();};left->addWidget(local_grid_,5);
+        emptyLibrary_=label(t("没有匹配的壁纸。请调整搜索、分类或合集。","No matching wallpapers. Check the search, type or collection."),"muted",true);
+        emptyLibrary_->setAlignment(Qt::AlignCenter);emptyLibrary_->hide();left->addWidget(emptyLibrary_,5);row->addLayout(left,1);
         local_grid_->collection_actions=[this](QMenu& menu,QString path){collection_actions(menu,path);};
         local_grid_->rename_item=[this](int n){
             if(n<0||n>=items_.size())return;
@@ -256,6 +293,8 @@ class Main:public QMainWindow {
         local_grid_->compress=[this](int n,bool replace){
             if(n<0||n>=items_.size())return;
             plus::optimize(this,items_[n],replace,[this](QString path){
+                albumsData_=sets::read("albums");
+                if(!album_.isEmpty()&&!albumsData_.value(album_).toString().split('\n').contains(plus::assetId(path))){album_.clear();album_label();}
                 filter_=-1;filter_group_->button(0)->setChecked(true);search_->clear();refresh_state();cards();
                 for(int n=0;n<items_.size();++n)if(items_[n].path==path){
                     if(selected_!=n)select(n);
@@ -271,38 +310,65 @@ class Main:public QMainWindow {
             text->setTextFormat(Qt::PlainText);text->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);v->addWidget(text);
         }
         v->addWidget(label(t("显示方式","Fit"),"muted"));
-        fit_=new SettingsCombo;UiSetting d{};api.setting(0,&d);for(int n=0;n<s(d.choices).split('|').size();++n) fit_->addItem(s(d.choices).split('|')[n],d.choice_values[n]);fit_->setCurrentIndex(fit_->findData(d.value));connect(fit_,&QComboBox::currentIndexChanged,this,[this](int){commit(0,fit_->currentData().toInt());});v->addWidget(fit_);v->addWidget(label(t("动态壁纸的显示器","Wallpaper monitor"),"muted"));monitor_=new SettingsCombo;api.setting(1,&d);for(int n=0;n<s(d.choices).split('|').size();++n) monitor_->addItem(s(d.choices).split('|')[n],d.choice_values[n]);monitor_->setCurrentIndex(monitor_->findData(d.value));connect(monitor_,&QComboBox::currentIndexChanged,this,[this](int){commit(1,monitor_->currentData().toInt());});v->addWidget(monitor_);
+        fit_=new SettingsCombo;UiSetting d{};api.setting(0,&d);for(int n=0;n<s(d.choices).split('|').size();++n) fit_->addItem(s(d.choices).split('|')[n],d.choice_values[n]);fit_->setCurrentIndex(fit_->findData(d.value));connect(fit_,&QComboBox::currentIndexChanged,this,[this](int){commit(0,fit_->currentData().toInt());});v->addWidget(fit_);monitorCaption_=label(t("动态壁纸的显示器","Wallpaper monitor"),"muted");v->addWidget(monitorCaption_);monitor_=new SettingsCombo;api.setting(1,&d);for(int n=0;n<s(d.choices).split('|').size();++n) monitor_->addItem(s(d.choices).split('|')[n],d.choice_values[n]);monitor_->setCurrentIndex(monitor_->findData(d.value));connect(monitor_,&QComboBox::currentIndexChanged,this,[this](int){commit(1,monitor_->currentData().toInt());});v->addWidget(monitor_);
         v->addSpacing(4);
-        apply_wallpaper_=button(t("应用到桌面","Apply to desktop"),[this]{if(selected_>=0&&selected_<items_.size())blocked_preview_path_=items_[selected_].path;suspend_preview();api.action(501);},nullptr,"primary");apply_wallpaper_->setEnabled(false);v->addWidget(apply_wallpaper_);
+        apply_wallpaper_=button(t("应用到桌面","Apply to desktop"),[this]{if(!local_grid_->contains_index(selected_))return;api.select_item(selected_);blocked_preview_path_=items_[selected_].path;suspend_preview();api.action(501);},nullptr,"primary");apply_wallpaper_->setEnabled(false);v->addWidget(apply_wallpaper_);
         auto playback=new QHBoxLayout;playback->setSpacing(8);
-        auto play=button(t("播放 / 暂停","Play / pause"),[]{api.action(503);});
-        auto audio=button(t("声音","Audio"),[]{api.action(504);});
+        playbackCaption_=label("","muted");v->addWidget(playbackCaption_);
+        auto play=playControl_=button(t("播放 / 暂停","Play / pause"),[]{api.action(503);});
+        auto audio=soundControl_=button(t("声音","Audio"),[]{api.action(504);});
         for(auto b:{play,audio}){b->setStyleSheet("padding: 4px 5px;");playback->addWidget(b);}
         v->addLayout(playback);
         rotation_=button(t("自动轮播…","Auto rotation…"),[this]{plus::rotation(this);});
         v->addWidget(rotation_);v->addStretch();
-        auto restore=button(t("恢复系统壁纸","Restore wallpaper"),[]{api.action(505);},nullptr,"link");
+        auto restore=button(t("恢复系统壁纸并停用轮播","Restore & stop rotation"),[]{api.action(505);},nullptr,"link");
         restore->setToolTip(t("停止播放并还原系统壁纸","Stop playback and restore the original wallpaper"));
         v->addWidget(restore);row->addWidget(inspector);return page;
     }
     QWidget* tools() {
-        tools_=new QStackedWidget;auto home=new QWidget;auto grid=new QGridLayout(home);grid->setContentsMargins(0,0,0,0);grid->setSpacing(14);char const* zh[]={"快速启动","剪贴板历史","便签与任务","文件工作台","专注与工作区","媒体工作台"};char const* en[]={"Quick launcher","Clipboard history","Notes and tasks","File workbench","Focus and workspaces","Media studio"};char const* hintsZh[]={"搜索应用、桌面内容，或输入算式。","搜索、固定和复制文字与图片历史。","桌面便签、完成状态、归档与提醒。","文件预览、摘要与可撤销的批量改名。","专注计时与桌面布局配置。","视频预览、时间裁剪与 GIF 导出。"};char const* hintsEn[]={"Find apps and desktop items, or calculate.","Find, pin and copy text and image history.","Desktop notes, tasks, archive and reminders.","Preview, hash and safely rename files.","Focus timers and workspace layouts.","Preview, trim and export video or GIF."};
+        tools_=new QStackedWidget;auto home=new QWidget;auto grid=new QGridLayout(home);grid->setContentsMargins(0,0,0,0);grid->setSpacing(14);char const* zh[]={"快速启动","剪贴板历史","便签与任务","文件工作台","专注与工作区"};char const* en[]={"Quick launcher","Clipboard history","Notes and tasks","File workbench","Focus and workspaces"};char const* hintsZh[]={"搜索应用、桌面内容，或输入算式。","搜索、固定和复制文字与图片历史。","桌面便签、完成状态、归档与提醒。","文件预览、摘要与可撤销的批量改名。","专注计时与桌面布局配置。"};char const* hintsEn[]={"Find apps and desktop items, or calculate.","Find, pin and copy text and image history.","Desktop notes, tasks, archive and reminders.","Preview, hash and safely rename files.","Focus timers and workspace layouts."};
         for(int n=0;n<5;++n) { auto card=new QFrame;card->setObjectName("surface");auto v=new QVBoxLayout(card);v->setContentsMargins(20,20,20,20);v->setSpacing(12);v->addWidget(label(t(zh[n],en[n]),"section"));v->addWidget(label(t(hintsZh[n],hintsEn[n]),"muted",true));v->addStretch();v->addWidget(button(t("打开","Open"),[this,n]{open_tool(n);}));grid->addWidget(card,n/2,n%2); }grid->setRowStretch(3,1);tools_->addWidget(home);return tools_;
     }
-    void open_tool(int n) { if(n==2) { show_notes();return; }int action=n==0?702:n==1?707:n==3?708:n==5?710:709;if(tool_pages_[action]) { tools_->setCurrentWidget(tool_pages_[action]);return; }auto page=new QWidget;tool_pages_[action]=page;auto v=new QVBoxLayout(page);v->setContentsMargins(0,0,0,0);v->setSpacing(18);auto back=button(t("←  返回工具","←  Back to Tools"),[this]{tools_->setCurrentIndex(0);});back->setObjectName("toolBack");back->setMinimumSize(156,42);back->setToolTip(t("返回工具首页 · Esc","Back to tools · Esc"));v->addWidget(back,0,Qt::AlignLeft);if(action==702){auto launcher=new launcher_detail::Palette(launcher_detail::service(),false,page);launcher->back=[this]{tools_->setCurrentIndex(0);};v->addWidget(launcher,1);QTimer::singleShot(0,launcher,[launcher]{launcher->focus_search();});}else if(action==710)v->addWidget(scroll(new MediaStudioPage),1);else if(action==709)v->addWidget(new FocusPage,1);else if(action==708)v->addWidget(new FileWorkbench,1);else if(action==707)v->addWidget(new ClipboardPage,1);tools_->addWidget(page);tools_->setCurrentWidget(page); }
+    void open_media(){
+        navigate(2);if(page_!=2)return;
+        if(!tool_pages_[710]){
+            auto page=new QWidget;tool_pages_[710]=page;auto layout=new QVBoxLayout(page);
+            layout->setContentsMargins(0,0,0,0);layout->setSpacing(18);
+            auto back=button(t("←  返回截屏","←  Back to Capture"),[this]{navigate(2);});
+            back->setObjectName("toolBack");back->setMinimumSize(170,42);back->setShortcut(QKeySequence(Qt::Key_Escape));
+            layout->addWidget(back,0,Qt::AlignLeft);layout->addWidget(scroll(new MediaStudioPage),1);pages_->addWidget(page);
+        }
+        pages_->setCurrentWidget(tool_pages_[710]);
+    }
+    void open_tool(int n) { if(n==2) { show_notes();return; }int action=n==0?702:n==1?707:n==3?708:709;if(tool_pages_[action]) { tools_->setCurrentWidget(tool_pages_[action]);return; }auto page=new QWidget;tool_pages_[action]=page;auto v=new QVBoxLayout(page);v->setContentsMargins(0,0,0,0);v->setSpacing(18);auto back=button(t("←  返回工具","←  Back to Tools"),[this]{tools_->setCurrentIndex(0);});back->setObjectName("toolBack");back->setMinimumSize(156,42);back->setToolTip(t("返回工具首页 · Esc","Back to tools · Esc"));v->addWidget(back,0,Qt::AlignLeft);if(action==702){auto launcher=new launcher_detail::Palette(launcher_detail::service(),false,page);launcher->back=[this]{tools_->setCurrentIndex(0);};v->addWidget(launcher,1);QTimer::singleShot(0,launcher,[launcher]{launcher->focus_search();});}else if(action==709)v->addWidget(new FocusPage,1);else if(action==708)v->addWidget(new FileWorkbench,1);else if(action==707)v->addWidget(new ClipboardPage,1);tools_->addWidget(page);tools_->setCurrentWidget(page); }
     void sync_combo(QComboBox* combo,UiSetting const& setting){QSignalBlocker block(combo);auto choices=s(setting.choices).split('|');bool changed=combo->count()!=setting.choice_count;for(int n=0;!changed&&n<setting.choice_count;++n)changed=combo->itemText(n)!=choices.value(n)||combo->itemData(n).toInt()!=setting.choice_values[n];if(changed){combo->clear();for(int n=0;n<setting.choice_count;++n)combo->addItem(choices.value(n),setting.choice_values[n]);}combo->setCurrentIndex(combo->findData(setting.value));combo->setToolTip(combo->currentText());}
     void cards() {
         if(!local_grid_)return;
-        if(album_.isEmpty()){local_grid_->set_items(items_,filter_,search_->text(),selected_);return;}
+        if(album_.isEmpty())local_grid_->set_items(items_,filter_,search_->text(),selected_);
+        else{
         QHash<QString,int> indices;
         for(int i=0;i<items_.size();++i)indices.insert(plus::assetId(items_[i].path),i);
         QList<LocalWallpaper> subset;
         for(auto id:albumsData_.value(album_).toString().split('\n',Qt::SkipEmptyParts))
             if(indices.contains(id))subset.append(items_.at(indices.value(id)));
         local_grid_->set_items(subset,filter_,search_->text(),selected_);
+        }
+        auto model=local_grid_->model();bool any=model->rowCount()>0;
+        local_grid_->setVisible(any);emptyLibrary_->setVisible(!any);
+        if(!any){
+            ++image_generation_;if(metadata_loader_)metadata_loader_->cancel();
+            if(selected_>=0&&local_visible())api.preview(-1,0);
+            selected_=-1;local_grid_->set_selected(-1);preview_->host->hide();preview_->play->hide();
+            preview_->image={};preview_->title.clear();preview_->type.clear();preview_->update();
+            for(auto info:{meta_,item_title_}){info->clear();info->setToolTip({});}
+            apply_wallpaper_->setProperty("metadataPending",false);apply_wallpaper_->setEnabled(false);
+            apply_wallpaper_->setToolTip({});update_context();
+        }else if(!local_grid_->contains_index(selected_)){
+            select(local_grid_->contains_index(state.selected)?state.selected:model->index(0,0).data(Qt::UserRole).toInt());
+        }
     }
     void select(int index) {
-        if(index<0||index>=items_.size()) return;if(local_visible())api.preview(-1,0);selected_=index;api.select_item(index);auto item=items_[index];item_title_->setText(item_title_->fontMetrics().elidedText(item.title,Qt::ElideRight,204));item_title_->setToolTip(item.title);local_grid_->set_selected(index);preview_->host->hide();preview_->title=item.title;preview_->type=item.kind==0?t("静态","Image"):item.kind==1?QString("GIF"):t("视频","Video");preview_->image=api.thumbnail?bitmap(api.thumbnail(index)):QImage{};preview_->play->setVisible(item.kind==2||(item.kind==1&&blocked_preview_path_==item.path));preview_->update();meta_->setToolTip({});meta_->setText((item.kind==0?t("静态图片","Still image"):item.kind==1?QString("GIF"):t("视频壁纸","Video wallpaper")));
+        if(index<0||index>=items_.size()||!local_grid_->contains_index(index)) return;if(local_visible())api.preview(-1,0);selected_=index;api.select_item(index);update_context();auto item=items_[index];item_title_->setText(item_title_->fontMetrics().elidedText(item.title,Qt::ElideRight,204));item_title_->setToolTip(item.title);local_grid_->set_selected(index);preview_->host->hide();preview_->title=item.title;preview_->type=item.kind==0?t("静态","Image"):item.kind==1?QString("GIF"):t("视频","Video");preview_->image=api.thumbnail?bitmap(api.thumbnail(index)):QImage{};preview_->play->setVisible(item.kind==2||(item.kind==1&&blocked_preview_path_==item.path));preview_->update();meta_->setToolTip({});meta_->setText((item.kind==0?t("静态图片","Still image"):item.kind==1?QString("GIF"):t("视频壁纸","Video wallpaper")));
         if(blocked_preview_path_!=item.path)blocked_preview_path_.clear();load_metadata(item);
         if(item.kind==1&&local_visible()) play_preview();
     }
@@ -334,7 +400,22 @@ class Main:public QMainWindow {
         layout->addWidget(label(t("轻块桌面","Light Block Desktop")+QString("  /  v" LB_VERSION_UTF8),"title",true));
         layout->addWidget(label(t("给桌面一点风景，给工作一点安静。","A little scenery for your desktop. A little calm for your work."),"section",true));
         layout->addWidget(label(t("纯属个人娱乐，有BUG随便提issues，自己用得不顺就改改","Made for personal enjoyment. Report bugs in Issues, or change what does not suit you."),"muted",true));
-        auto links=new QHBoxLayout;links->setSpacing(12);github_=button(t("GitHub 项目  ↗","GitHub project  ↗"),[]{QDesktopServices::openUrl(QUrl("https://github.com/GalokPeng/light-block-desktop"));});links->addWidget(github_);links->addWidget(button(t("打开配置与日志文件夹  ↗","Open settings and logs  ↗"),[]{api.action(704);}));links->addStretch();layout->addLayout(links);refresh_github_icon();
+        auto links=new QHBoxLayout;links->setSpacing(10);
+        auto web_link=[this,links](char const* id,QString title,QString path){
+            QUrl url("https://light-block-desktop.vercel.app"+path);
+            auto control=button(title,[this,url]{
+                if(!QDesktopServices::openUrl(url))
+                    QMessageBox::information(this,t("请在浏览器中打开","Open in your browser"),url.toString());
+            },nullptr,id);
+            control->setToolTip(url.toString());
+            links->addWidget(control);
+        };
+        web_link("aboutWebsite",t("官网  ↗","Website  ↗"),t("/?lang=zh","/en/"));
+        web_link("aboutGuide",t("教程  ↗","Guide  ↗"),t("/guide/","/en/guide/"));
+        github_=button(t("GitHub  ↗","GitHub  ↗"),[]{QDesktopServices::openUrl(QUrl("https://github.com/GalokPeng/light-block-desktop"));});
+        links->addWidget(github_);
+        links->addWidget(button(t("定位运行日志  ↗","Show log  ↗"),[this]{auto path=s(state.data)+"/native.log";if(QFileInfo(path).isFile())reveal_wallpaper(this,path);else api.action(704);}));
+        links->addStretch();layout->addLayout(links);refresh_github_icon();
         layout->addWidget(label(t("设置保存在本机。在线图库按需访问素材来源，无账户、无广告、无遥测。","Settings stay on your computer. Online wallpapers connect to their sources on demand. No accounts, ads or telemetry."),"muted",true));
         outer->addWidget(card);
         auto history=new QFrame;history->setObjectName("surface");
@@ -385,24 +466,49 @@ class Main:public QMainWindow {
     }
     void style() { QPalette palette;palette.setColor(QPalette::Window,QColor(state.dark?"#11151c":"#f3f6f4"));palette.setColor(QPalette::WindowText,QColor(state.dark?"#e9edf0":"#26343b"));palette.setColor(QPalette::Text,palette.color(QPalette::WindowText));palette.setColor(QPalette::ButtonText,palette.color(QPalette::WindowText));palette.setColor(QPalette::Base,QColor(state.dark?"#121a24":"#ffffff"));palette.setColor(QPalette::Button,QColor(state.dark?"#242d39":"#f6f8f7"));palette.setColor(QPalette::Highlight,QColor("#426855"));palette.setColor(QPalette::HighlightedText,QColor("#f4faf7"));qApp->setPalette(palette);QFile sheet(s(state.directory)+(state.dark?"/ui/dark.qss":"/ui/light.qss"));if(sheet.open(QIODevice::ReadOnly)) setStyleSheet(QString::fromUtf8(sheet.readAll())+QString("QSlider::groove:horizontal {height:4px;background:#354151;border-radius:2px;} QSlider::handle:horizontal {width:14px;margin:-5px 0;background:#a6e4ca;border-radius:7px;} QPlainTextEdit {background:%1;color:%2;border:1px solid %3;border-radius:8px;padding:10px;} QKeySequenceEdit {background:%1;color:%2;border:1px solid %3;border-radius:7px;padding:7px;} ").arg(state.dark?"#172330":"#ffffff",state.dark?"#e9edf0":"#26343b",state.dark?"#344253":"#c5d5cd"));BOOL dark=state.dark;HWND hwnd=reinterpret_cast<HWND>(winId());DwmSetWindowAttribute(hwnd,20,&dark,sizeof dark);COLORREF background=state.dark?RGB(17,21,28):RGB(243,246,244);DwmSetWindowAttribute(hwnd,35,&background,sizeof background); }
 public:
+    int forget_wallpaper(QString path){
+        auto prefs=plus::read(),updated=prefs;auto data=sets::read("albums");auto previous=data;
+        auto id=plus::assetId(path);bool empty=false;
+        for(auto key:data.keys()){
+            auto ids=data[key].toString().split('\n',Qt::SkipEmptyParts);
+            if(ids.removeAll(id))data[key]=ids.join('\n');
+        }
+        auto names=prefs["wallpaperNames"].toObject();
+        if(names.contains(plus::nameKey(path))){names.remove(plus::nameKey(path));updated["wallpaperNames"]=names;}
+        for(QString key:{"rotationSet","daySet","nightSet"}){
+            auto ids=plus::selectionIds(prefs.value(key).toString());
+            if(!ids.removeAll(id))continue;
+            updated[key]=ids.join('\n');
+            if(!ids.isEmpty())continue;
+            empty=true;updated[key+"Empty"]=1;
+            if(key=="rotationSet"){
+                updated.remove("albumLink");
+                if(updated.value("rotation").toInt()!=3)updated["rotation"]=0;
+            }
+        }
+        if(updated!=prefs&&!plus::save(updated,717,false))return 0;
+        if(data!=previous&&!sets::save(this,"albums",data))return 0;
+        albumsData_=data;
+        return empty?2:1;
+    }
     bool prepare_exit(bool closing) { if(!flush_pending()) return false;if(closing) {setEnabled(false);refresh_.stop();}return true; }
     void cancel_exit() {setEnabled(true);if(isVisible()) refresh_.start();}
 #include "snapshot.inc"
     Main() { setWindowTitle(s(state.english?LB_PRODUCT_ENGLISH:LB_PRODUCT_NAME));setWindowIcon(QIcon(s(state.directory)+"/assets/app.ico"));setMinimumSize(960,620);auto available=QGuiApplication::primaryScreen()?QGuiApplication::primaryScreen()->availableGeometry().size():QSize(1250,850);resize(QSize(1250,850).boundedTo(available-QSize(40,60)));setAcceptDrops(true);build();style();refresh_.setInterval(200);connect(&refresh_,&QTimer::timeout,this,[this]{refresh_state();});refresh_.start(); }
-    void navigate(int page) { if(!flush_pending()) return;if(page!=0) suspend_preview();page_=page;char const* headingsZh[]={"壁纸","美化","截屏与录屏","工具","设置","关于"};char const* headingsEn[]={"Wallpapers","Appearance","Capture and recording","Tools","Settings","About"};heading_->setText(t(headingsZh[page],headingsEn[page]));setWindowTitle(s(state.english?LB_PRODUCT_ENGLISH:LB_PRODUCT_NAME));pages_->setCurrentIndex(page);nav_[page]->setChecked(true);if(page==0) resume_gif();if(page==3) tools_->setCurrentIndex(0);import_->setVisible(page==0||page==3);import_->setText(page==3?t("＋  新建便签","＋  New note"):t("＋  导入壁纸","＋  Import"));disconnect(import_,nullptr,this,nullptr);connect(import_,&QPushButton::clicked,this,[this]{if(page_==3) api.action(700);else import_files();}); }
-    void show_tool_page(int action) { if(action==706){navigate(0);suspend_preview();library_stack_->setCurrentIndex(1);library_tabs_[1]->setChecked(true);}else{navigate(3);open_tool(action==702?0:action==707?1:action==708?3:action==710?5:4);}show_page(-1); }
+    void navigate(int page) { if(!flush_pending()) return;if(page!=0) suspend_preview();page_=page;update_context();char const* headingsZh[]={"壁纸","美化","截屏与录屏","工具","设置","关于"};char const* headingsEn[]={"Wallpapers","Appearance","Capture and recording","Tools","Settings","About"};heading_->setText(t(headingsZh[page],headingsEn[page]));setWindowTitle(s(state.english?LB_PRODUCT_ENGLISH:LB_PRODUCT_NAME));pages_->setCurrentIndex(page);nav_[page]->setChecked(true);if(page==0) resume_gif();if(page==3) tools_->setCurrentIndex(0);import_->setVisible(page==0||page==3);import_->setText(page==3?t("＋  新建便签","＋  New note"):t("＋  导入壁纸","＋  Import"));disconnect(import_,nullptr,this,nullptr);connect(import_,&QPushButton::clicked,this,[this]{if(page_==3) api.action(700);else import_files();}); }
+    void show_tool_page(int action) { if(action==710)open_media();else if(action==706){navigate(0);suspend_preview();library_stack_->setCurrentIndex(1);library_tabs_[1]->setChecked(true);}else{navigate(3);open_tool(action==702?0:action==707?1:action==708?3:4);}show_page(-1); }
     void show_page(int page) { release_after_close_=false;if(page>=0&&page<6) navigate(page);showNormal();ShowWindow(reinterpret_cast<HWND>(winId()),SW_RESTORE);raise();activateWindow();refresh_.start();refresh_state(); }
     uintptr_t preview_host() { return uintptr_t(preview_->host->winId()); }
     void show_notes() { navigate(3);auto page=notes_page();tools_->addWidget(page);tools_->setCurrentWidget(page); }
     void refresh_state() {
         if(rebuilding_) return;auto old=state;api.state(&state);if(state.english!=rendered_language_) { build();style();return; }if(state.dark!=old.dark) { style();for(int n=0;n<6;++n) nav_[n]->setIcon(icon(n,!state.dark));theme_->setIcon(icon(6,!state.dark));refresh_github_icon(); }
-        observe_wallpaper();if(pointer_settings_)pointer_settings_->refresh();status_->setText(s(state.status));importDetails_->setVisible(page_==0&&plus::backend()&&plus::backend()->import_report(-1,nullptr,0)>0);if(online_) online_->refresh(state);for(auto const& pair:fields_) { int id=pair.first;auto control=pair.second;UiSetting d{};if(!api.setting(id,&d)) continue;control->setEnabled(!d.disabled);if(d.kind==1&&id!=8){auto combo=static_cast<QComboBox*>(control);if(!combo->view()->isVisible())sync_combo(combo,d);values_[id]=d.value;continue;}if(pending_.contains(id)&&pending_[id]->isActive()) continue;if(values_.contains(id)&&values_[id]==d.value) continue;QSignalBlocker block(control);if(id==8)d.kind=2;if(d.kind==0) static_cast<QCheckBox*>(control)->setChecked(d.value);else if(d.kind==1) { auto combo=static_cast<QComboBox*>(control);combo->setCurrentIndex(combo->findData(d.value)); }else if(d.kind==2) { auto slider=qobject_cast<QSlider*>(control->property("slider").value<QObject*>());if(slider) { QSignalBlocker b(slider);slider->setValue(d.value);if(auto label=qobject_cast<QLabel*>(control->property("valueLabel").value<QObject*>())) label->setText(setting_value(id,d.value)); } }else if(d.kind==3) set_color(static_cast<QPushButton*>(control),d.value);else if(d.kind==5) static_cast<QKeySequenceEdit*>(control)->setKeySequence(sequence(d.value));values_[id]=d.value; }
+        observe_wallpaper();if(pointer_settings_)pointer_settings_->refresh();update_context();importDetails_->setVisible(page_==0&&plus::backend()&&plus::backend()->import_report(-1,nullptr,0)>0);if(online_) online_->refresh(state);for(auto const& pair:fields_) { int id=pair.first;auto control=pair.second;UiSetting d{};if(!api.setting(id,&d)) continue;control->setEnabled(!d.disabled);if(d.kind==1&&id!=8){auto combo=static_cast<QComboBox*>(control);if(!combo->view()->isVisible())sync_combo(combo,d);values_[id]=d.value;continue;}if(pending_.contains(id)&&pending_[id]->isActive()) continue;if(values_.contains(id)&&values_[id]==d.value) continue;QSignalBlocker block(control);if(id==8)d.kind=2;if(d.kind==0) static_cast<QCheckBox*>(control)->setChecked(d.value);else if(d.kind==1) { auto combo=static_cast<QComboBox*>(control);combo->setCurrentIndex(combo->findData(d.value)); }else if(d.kind==2) { auto slider=qobject_cast<QSlider*>(control->property("slider").value<QObject*>());if(slider) { QSignalBlocker b(slider);slider->setValue(d.value);if(auto label=qobject_cast<QLabel*>(control->property("valueLabel").value<QObject*>())) label->setText(setting_value(id,d.value)); } }else if(d.kind==3) set_color(static_cast<QPushButton*>(control),d.value);else if(d.kind==5) static_cast<QKeySequenceEdit*>(control)->setKeySequence(sequence(d.value));values_[id]=d.value; }
         for(auto pair:{std::pair{fit_,0},std::pair{monitor_,1}}) { UiSetting d{};api.setting(pair.second,&d);sync_combo(pair.first,d); }
         if(thumbnail_revision_!=state.thumbnail_revision){thumbnail_revision_=state.thumbnail_revision;if(local_grid_)local_grid_->thumbnails_changed();if(selected_>=0&&selected_<items_.size()&&items_[selected_].kind!=0&&preview_->host->isHidden()&&api.thumbnail){auto image=bitmap(api.thumbnail(selected_));if(!image.isNull()){preview_->image=image;preview_->update();}}}
         if(revision_!=state.library_revision||items_.size()!=state.count) { QString prior=selected_>=0&&selected_<items_.size()?items_[selected_].path:QString{};revision_=state.library_revision;items_.clear();auto names=plus::read()["wallpaperNames"].toObject();
             for(int n=0;n<state.count;++n) { UiItem item{};if(api.item(n,&item)){
                 auto entry=LocalWallpaper::from(item,n);entry.title=plus::displayName(entry,names);items_.push_back(entry);
-            }}int target=items_.isEmpty()?-1:std::clamp(state.selected,0,int(items_.size())-1);bool changed=target<0||prior!=items_[target].path;selected_=target;cards();if(changed&&target>=0) select(target);else if(target<0) { ++image_generation_;if(local_visible())api.preview(-1,0);preview_->host->hide();preview_->play->hide();preview_->image={};preview_->title.clear();preview_->update();item_title_->clear();meta_->clear();apply_wallpaper_->setProperty("metadataPending",false);apply_wallpaper_->setEnabled(false);apply_wallpaper_->setToolTip({}); } }else if(state.selected!=selected_&&state.selected>=0&&state.selected<items_.size()) select(state.selected);
+            }}int target=items_.isEmpty()?-1:std::clamp(state.selected,0,int(items_.size())-1);bool changed=target<0||prior!=items_[target].path;selected_=target;cards();if(changed&&target>=0&&selected_==target) select(target);else if(target<0) { ++image_generation_;if(local_visible())api.preview(-1,0);preview_->host->hide();preview_->play->hide();preview_->image={};preview_->title.clear();preview_->update();item_title_->clear();meta_->clear();apply_wallpaper_->setProperty("metadataPending",false);apply_wallpaper_->setEnabled(false);apply_wallpaper_->setToolTip({}); } }else if(state.selected!=selected_&&local_grid_->contains_index(state.selected))select(state.selected);
     }
     void closeEvent(QCloseEvent* event) override {
         event->ignore();
@@ -447,6 +553,7 @@ void hide() {
     main_window->hide();
     QTimer::singleShot(350,main_window.get(),[hwnd,previous]{if(IsWindow(hwnd))DwmSetWindowAttribute(hwnd,DWMWA_TRANSITIONS_FORCEDISABLED,&previous,sizeof previous);});
 }
+int forget_wallpaper(wchar_t const* path)try{return main_window&&path?main_window->forget_wallpaper(s(path)):0;}catch(...){return 0;}
 int capture_hidden(){return (!main_window||!main_window->isVisible())&&!QApplication::activePopupWidget();}
 uintptr_t preview_host() { return main_window?main_window->preview_host():0; }
 void show_tool(int action) {if(!main_window){api.state(&state);main_window=std::make_unique<Main>();}main_window->show_tool_page(action);}
@@ -457,12 +564,15 @@ extern "C" __declspec(dllexport) void LightBlockScheduleBackups(){
     auto schedule=[]{
         ui::OnlinePage::resume_saved_downloads();
         auto root=ui::s(ui::state.data);
-        if(!QFileInfo::exists(root+"/settings.ini"))ui::api.action(715);
-        (void)QtConcurrent::run([root]{ui::backup::daily(root);auto cfg=ui::plus::read(root);if(cfg["autoClean"].toInt(1))ui::plus::clean(root,cfg);});
+        auto native=ui::plus::backend();
+        bool canBackup=native&&ui::notes_flush_all()&&!native->flush_profile();
+        if(!canBackup)ui::backup::backupState=-2;
+        auto active=native?native->transfer_active:nullptr;
+        (void)QtConcurrent::run([root,canBackup,active]{if(canBackup)ui::backup::daily(root);auto cfg=ui::plus::read(root);if(cfg["autoClean"].toInt(1))ui::plus::clean(root,cfg,0,active);});
     };
     QTimer::singleShot(45000,qApp,schedule);
     auto timer=new QTimer(qApp);QObject::connect(timer,&QTimer::timeout,qApp,schedule);timer->start(3600000);
 }
 extern "C" __declspec(dllexport) UiExports const* LightBlockUiExports() {
-    static UiExports exports{LB_UI_ABI,sizeof(UiExports),ui::initialize,ui::run,ui::show,ui::hide,ui::preview_host,ui::note_open,ui::note_close,ui::notes_shutdown,ui::notes_manager,ui::snapshots,ui::show_launcher,ui::show_tool,ui::update_tests,ui::update_exit_failed,ui::prepare_exit,ui::capture_hidden};return &exports;
+    static UiExports exports{LB_UI_ABI,sizeof(UiExports),ui::initialize,ui::run,ui::show,ui::hide,ui::preview_host,ui::note_open,ui::note_close,ui::notes_shutdown,ui::notes_manager,ui::snapshots,ui::show_launcher,ui::show_tool,ui::update_tests,ui::update_exit_failed,ui::prepare_exit,ui::capture_hidden,ui::forget_wallpaper};return &exports;
 }

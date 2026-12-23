@@ -15,7 +15,7 @@
 | 鼠标与指针 | assets/cursors/{stream,outline,pixel}、src/cursor_art.cpp、ui/pointer_settings.hpp、src/particles_reference.cpp。系统、流线、棱镜、像素。指针色、大小 75–200%、独立粒子颜色、点点/飘落/轮廓光 | 使用正式 CUR 图像的像素和热点。依次经过桌面、链接、文字、拖动栏、截屏选区。进入和离开 iframe 无需点击授权；触摸可直接操作。 |
 | 截屏选区 | src/capture.cpp、ui/capture_controls.cpp。智能、手动、当前屏幕与取消；框选、移动、八点缩放、右键重选、Esc 退出 | 进入前隐藏设置窗。首次拉框不压暗，确定后才压暗选区外。选区旁的重选、全屏和移动按钮均可操作。 |
 | 截屏标注 | ui/capture_style.hpp 提供图标几何和颜色，ui/capture_controls.cpp 的七组为形状、画笔、线箭头、文字、序号、马赛克、橡皮。另有移动、撤销/重做、长图、录屏、贴图、保存、关闭和复制 | 选工具显示对应的第二行。验证填充、虚实线、宽度、圆角，行内文字与序号、两种马赛克、局部擦除。导出的 PNG 像素必须反映操作。 |
-| 贴图及长图 | src/capture.cpp、src/scroll_capture.cpp、ui/scroll_controls.cpp。原位贴图，滚轮透明度、Ctrl+滚轮缩放，右键编辑、边框及保存。长图滚动采样、下一屏、缩略图、完成后贴图 | 多次编辑检查位置、输出尺寸和透明度。采集一屏和多屏均可结束。 |
+| 贴图及长图 | src/capture.cpp、src/scroll_capture.cpp、ui/scroll_controls.cpp。原位贴图，滚轮缩放、Ctrl+滚轮调节不透明度、Shift+滚轮浏览长图，右键编辑、边框及保存。长图滚动采样、下一屏、缩略图、完成后贴图 | 多次编辑检查位置、输出尺寸和透明度。采集一屏和多屏均可结束。 |
 | 录制与媒体工作台 | src/recording.cpp、ui/recording_controls.cpp、ui/media_studio.hpp。区域录屏、系统声/麦克风、停止后贴屏回放、空间裁剪、双端时间轴、逐帧调节、标注、质量/帧率、MP4/GIF/MKV 导出 | 用虚拟画面录制、停止、播放并检查导出内容。明确标记浏览器实际提供的格式和音轨。 |
 | 工具 | ui/launcher.hpp、ui/clipboard.hpp、ui/notes.cpp、ui/file_tools.hpp、ui/focus.hpp。快速启动与计算、剪贴板固定/搜索、便签与任务、文件预览/校验/批量重命名、专注工作区与计时 | 使用虚拟文件和应用内剪贴板。编辑便签、调整大小/颜色、归档与提醒；工作区保存与恢复作用于演示桌面。 |
 | 设置、关于及更新 | src/settings.cpp、ui/frontend.cpp、ui/updates.hpp。播放、电源、登录恢复、后台工具、快捷键、系统夜间模式、项目与日志、版本检测及下载 | 可映射动作改变模拟会话。安装、系统登录、全局键盘钩子、Explorer 和硬件采集属于 Windows 集成，网页可显示安装入口及适用范围。 |

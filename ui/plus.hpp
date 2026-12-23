@@ -28,7 +28,15 @@ inline bool save(QJsonObject json,int action=717,bool warn=true){
     }
     auto data=QJsonDocument(json).toJson(QJsonDocument::Compact);
     QSaveFile file(root+"/preferences.json");
-    if(data.size()>1024*1024||!file.open(QIODevice::WriteOnly)||file.write(data)!=data.size()||!file.commit()){
+    QFile current(file.fileName());
+    bool safe=backup::readablePreferences(data);
+    if(safe&&current.exists()){
+        safe=current.open(QIODevice::ReadOnly);
+        auto prior=safe?current.read(1024*1024+1):QByteArray{};current.close();
+        safe=safe&&backup::readablePreferences(prior)&&
+            (prior==data||backup::save(current.fileName()+".previous",prior));
+    }
+    if(!safe||!file.open(QIODevice::WriteOnly)||file.write(data)!=data.size()||!file.commit()){
         if(warn)QMessageBox::warning(QApplication::activeWindow(),tr("设置","Settings"),tr("未能保存设置，请检查可用空间和写入权限。","Could not save the change. Check free space and write access."));
         return false;
     }
@@ -54,21 +62,21 @@ inline void row(QVBoxLayout* form,QString title,QWidget* widget){
 inline void tip(QVBoxLayout* form,QString text){form->addWidget(label(text,"muted",true));}
 inline void toggle(QVBoxLayout* form,QString title,QString key,int fallback=1){
     auto b=new Toggle;b->setChecked(read()[key].toInt(fallback));row(form,title,b);
-    QObject::connect(b,&QAbstractButton::toggled,b,[key](bool on){put(key,int(on));});
+    QObject::connect(b,&QAbstractButton::toggled,b,[key,b](bool on){if(!put(key,int(on))){QSignalBlocker block(b);b->setChecked(!on);}});
 }
 inline QSpinBox* spin(QVBoxLayout* form,QString title,QString key,int fallback,int low,int high,QString suffix={},int action=717){
     auto spin=new QSpinBox;spin->setRange(low,high);spin->setValue(read()[key].toInt(fallback));
     spin->setSuffix(suffix);spin->setMinimumHeight(34);spin->setKeyboardTracking(false);row(form,title,spin);
-    QObject::connect(spin,&QSpinBox::valueChanged,spin,[=](int n){put(key,n,action);});return spin;
+    QObject::connect(spin,&QSpinBox::valueChanged,spin,[=](int n){if(!put(key,n,action)){QSignalBlocker block(spin);spin->setValue(read()[key].toInt(fallback));}});return spin;
 }
 inline SettingsCombo* choice(QVBoxLayout* form,QString title,QString key,QStringList values,int fallback,int action=717){
     auto combo=new SettingsCombo;combo->addItems(values);combo->setCurrentIndex(read()[key].toInt(fallback));row(form,title,combo);
-    QObject::connect(combo,&QComboBox::activated,combo,[=](int n){put(key,n,action);});return combo;
+    QObject::connect(combo,&QComboBox::activated,combo,[=](int n){if(!put(key,n,action)){QSignalBlocker block(combo);combo->setCurrentIndex(read()[key].toInt(fallback));}});return combo;
 }
 inline void rules(QVBoxLayout* form,QString title,QString key,QString placeholder){
     auto box=new QLineEdit(read()[key].toString());box->setPlaceholderText(placeholder);box->setClearButtonEnabled(true);
     box->setMaxLength(8192);row(form,title,box);
-    QObject::connect(box,&QLineEdit::editingFinished,box,[=]{if(box->isModified()){put(key,box->text());box->setModified(false);}});
+    QObject::connect(box,&QLineEdit::editingFinished,box,[=]{if(box->isModified()){if(!put(key,box->text()))box->setText(read()[key].toString());box->setModified(false);}});
 }
 inline QVBoxLayout* section(QVBoxLayout* layout,QString heading){
     auto card=new QFrame;card->setObjectName("surface");card->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Maximum);
@@ -128,6 +136,7 @@ inline void rotation(QWidget* parent){
         auto pick=new QPushButton;
         auto sync=[=]{
             int count=read()[key].toString().split('\n',Qt::SkipEmptyParts).size();
+            if(!count&&read()[key+"Empty"].toInt()){pick->setText(tr("列表已空 · 重新选择…","List empty · Select…"));return;}
             pick->setText(count?tr("已选 %1 张…","%1 selected…").arg(count):tr("全部本地壁纸…","All local wallpapers…"));
         };
         sync();row(form,title,pick);
@@ -151,12 +160,28 @@ inline void rotation(QWidget* parent){
     });
     auto next=button(tr("立即切换","Next wallpaper"),[]{api.action(719);});
     form->addWidget(next);
-    auto sync=[=](int i){for(int n=1;n<=6;++n)form->itemAt(n)->widget()->setVisible(i==3?(n!=1&&n!=4):(n==1||n==4));next->setEnabled(i!=0);};
+    auto syncNext=[=]{
+        bool paused=backend()&&(backend()->status()&1024);
+        next->setEnabled(mode->currentIndex()!=0&&!paused);
+        next->setText(paused?tr("桌面播放已暂停，请先恢复播放或结束专注","Resume desktop playback or end focus pause first"):tr("立即切换","Next wallpaper"));
+    };
+    auto timer=new QTimer(next);QObject::connect(timer,&QTimer::timeout,next,syncNext);timer->start(500);
+    auto sync=[=](int i){for(int n=1;n<=6;++n)form->itemAt(n)->widget()->setVisible(i==3?(n!=1&&n!=4):(n==1||n==4));syncNext();};
     QObject::connect(mode,&QComboBox::currentIndexChanged,mode,sync);sync(mode->currentIndex());
     tip(form,tr("点亮的类型参与轮播。已勾选壁纸时，仅在勾选范围内播放。","Enabled types apply to your selection or the entire local library."));
     form->addStretch();form->addWidget(button(tr("完成","Done"),[&dialog]{dialog.accept();}));dialog.exec();
 }
-inline qint64 clean(QString root,QJsonObject settings,int category=0){
+// A queue stores hashes, not paths. Keep resumable fragments until the queue
+// is empty, including during catalog refresh or a corrupt queue recovery.
+inline bool transfer_protected(QString const& root,int (*active)()){
+    if(active&&active())return true;
+    QFile queue(root+"/download-queue.json");
+    if(!queue.exists())return false;
+    if(!storage::ordinary(queue.fileName())||!queue.open(QIODevice::ReadOnly)||queue.size()>16384)return true;
+    auto doc=QJsonDocument::fromJson(queue.readAll());
+    return !doc.isArray()||!doc.array().isEmpty();
+}
+inline qint64 clean(QString root,QJsonObject settings,int category=0,int (*active)()=nullptr){
     // Unverified originals, backups, recordings and clipboard data are never candidates.
     if(!storage::ordinary(root))return 0;
     QList<QFileInfo> list;qint64 total=0,removed=0;
@@ -172,7 +197,8 @@ inline qint64 clean(QString root,QJsonObject settings,int category=0){
             bool temporary=((folder=="previews"||folder=="online")&&name.endsWith(".partial"))
                 ||(folder=="conversions"&&name.startsWith("lb-")&&name.endsWith(".mp4"));
             bool preview=folder=="previews"&&!name.endsWith(".verified")&&QFileInfo::exists(path+".verified");
-            bool cover=storage::cache_name(folder,name);
+            bool cover=storage::eligible_cover(folder,file,!category);
+            if(name.endsWith(".partial")&&transfer_protected(root,active))continue;
             if(!temporary&&!preview&&!cover)continue;
             int group=temporary?2:preview?1:3;
             if(category&&group!=category)continue;
@@ -186,7 +212,11 @@ inline qint64 clean(QString root,QJsonObject settings,int category=0){
         if(!category&&total<=budget&&file.lastModified().daysTo(now)<days)continue;
         auto path=file.absoluteFilePath();
         if(!storage::ordinary(path)||QFileInfo(path).lastModified()!=file.lastModified())continue;
-        if(QFile::remove(path)){removed+=file.size();total-=file.size();if(path.contains("/previews/"))QFile::remove(path+".verified");}
+        auto folder=QDir(root).relativeFilePath(file.absolutePath());
+        if(file.fileName().endsWith(".partial")&&transfer_protected(root,active))continue;
+        bool deleted=storage::cache_name(folder,file.fileName())?
+            storage::remove_cover(root,{folder,file.fileName(),file.size(),file.lastModified().toMSecsSinceEpoch()}):QFile::remove(path);
+        if(deleted){removed+=file.size();total-=file.size();if(path.contains("/previews/"))QFile::remove(path+".verified");}
     }
     return removed;
 }
@@ -250,25 +280,65 @@ inline void settings(QVBoxLayout* layout,QWidget* parent){
     choice(form,tr("性能模式","Performance mode"),"power",tr("低功耗|均衡|高画质","Low power|Balanced|High quality").split('|'),1);
     toggle(form,tr("桌面完全被遮挡时暂停","Pause when fully covered"),"coverPause");
     tip(form,tr("低功耗降低进程调度优先级及 GIF 刷新频率。高画质使用原始帧率。","Low power reduces scheduling priority and GIF paints. High quality follows the original frame rate."));
-    form->addWidget(button(tr("配置壁纸自动轮播…","Wallpaper rotation…"),[=]{rotation(parent);}));
+    auto rotationLink=button("",[=]{rotation(parent);});
+    auto summary=[=]{
+        auto modes=tr("关闭|顺序|随机|昼夜","Off|Sequential|Shuffle|Day/night").split('|');
+        auto text=tr("壁纸轮播 · %1  ›","Wallpaper rotation · %1  ›").arg(modes.value(backend()?((backend()->status()>>11)&3):0));
+        if(text!=rotationLink->text())rotationLink->setText(text);
+    };
+    summary();auto watch=new QTimer(rotationLink);QObject::connect(watch,&QTimer::timeout,rotationLink,[=]{if(rotationLink->isVisible())summary();});watch->start(1200);
+    form->addWidget(rotationLink);
     form=section(layout,tr("剪贴板隐私","Clipboard privacy"));
     toggle(form,tr("严格隐私 · 跳过来源不明的内容","Strict privacy · Skip unknown sources"),"clipStrict",0);
     rules(form,tr("不记录以下应用","Ignore applications"),"clipExclude","KeePass.exe; KeePassXC.exe");
-    spin(form,tr("历史记录上限","History limit"),"clipCount",80,10,500);
+    auto historyLimit=spin(form,tr("历史记录上限","History limit"),"clipCount",80,10,500);
     spin(form,tr("过期时间","Expiration"),"clipDays",0,0,365,tr(" 天"," days"))->setSpecialValueText(tr("不按时间清除","No expiry"));
     tip(form,tr("使用分号分隔程序文件名。置顶项目不自动清除。暂停期间不会写入历史。","Separate executable names with semicolons. Pinned items are retained. Pause stops new history entries."));
+    auto budget=label("","muted",true);form->addWidget(budget);
+    auto capacity=[=]{
+        int count=0,bytes=0;auto p=backend();if(!p)return;
+        auto pinned=p->clipboard_usage(&count,&bytes);int limit=historyLimit->value();
+        auto message=pinned<0?tr("开启历史记录后显示容量","Capacity available when recording history"):
+            tr("已用 %1 / %2 条 · 固定 %3 条 · 可滚动更新 %4 条 · %5 / 32 MiB","%1 / %2 used · %3 pinned · %4 rotating slots · %5 / 32 MiB")
+            .arg(count).arg(limit).arg(pinned).arg(qMax(0,limit-pinned)).arg(bytes/1048576.,0,'f',1);
+        if(pinned>=limit)message+=tr("。固定项已占满，请提高上限或取消固定。"," · Unpin an item or raise the limit to resume.");
+        budget->setText(message);
+    };
+    QObject::connect(historyLimit,&QSpinBox::valueChanged,budget,[capacity](int){capacity();});capacity();
+    auto stats=new QTimer(budget);QObject::connect(stats,&QTimer::timeout,budget,[=]{if(budget->isVisible())capacity();});stats->start(2000);
+    if(auto p=backend();p&&!p->validate_preferences(nullptr,0)){
+        tip(form,tr("设置文件异常，剪贴板记录已暂停。可恢复上一份设置或导入备份。","Preferences unreadable. History paused. Recover previous settings or import a backup."));
+        form->addWidget(button(tr("恢复上次设置","Recover previous settings"),[=]{
+            auto path=s(state.data)+"/preferences.json";auto prev=backup::read(path+".previous",1024*1024);
+            if(!backup::readablePreferences(prev)){
+                auto selected=dialogs::open(parent,tr("从备份恢复偏好设置","Recover preferences from backup"),s(state.data)+"/backups","Light Block (*.lbbackup)");
+                if(selected.isEmpty())return;
+                prev=backup::processFiles(parent,[selected]{
+                    backup::Files files;
+                    if(!backup::decode(backup::read(selected,backup::MaxEncoded),files))return QByteArray{};
+                    return files.value("preferences.json");
+                });
+            }
+            if(!backup::readablePreferences(prev)||!backup::plain(path)||
+               (QFileInfo::exists(path)&&!QFile::copy(path,path+".invalid-"+QString::number(QDateTime::currentMSecsSinceEpoch())))||
+               !backup::save(path,prev)){QMessageBox::warning(parent,tr("设置","Settings"),tr("无法恢复，请导入备份。","Recovery failed. Import a backup."));return;}
+            api.action(717);
+            QMessageBox::information(parent,tr("设置","Settings"),tr("已恢复上次设置，请重新启动以刷新所有选项。","Restored. Restart to refresh all controls."));
+        }));
+    }
     auto pause=new QPushButton;
     auto update=[=]{pause->setText(read()["pauseUntil"].toInt()>QDateTime::currentSecsSinceEpoch()?tr("继续记录","Resume history"):tr("暂停记录 15 分钟","Pause for 15 minutes"));};
     QObject::connect(pause,&QPushButton::clicked,pause,[=]{auto now=int(QDateTime::currentSecsSinceEpoch());put("pauseUntil",read()["pauseUntil"].toInt()>now?0:now+900);update();});
     update();form->addWidget(pause);auto timer=new QTimer(pause);QObject::connect(timer,&QTimer::timeout,pause,[=]{if(pause->isVisible())update();});timer->start(15000);
-    form=section(layout,tr("自动空间回收","Automatic cleanup"));toggle(form,tr("每小时检查可清理缓存","Check caches hourly"),"autoClean");
+    form=section(layout,tr("存储空间与自动回收","Storage and cleanup"));form->addWidget(new storage::Panel);toggle(form,tr("每小时检查可清理缓存","Check caches hourly"),"autoClean");
     spin(form,tr("缓存预算","Cache budget"),"cacheMiB",256,32,8192," MiB");spin(form,tr("保留时间","Retention"),"cacheDays",14,1,365,tr(" 天"," days"));
-    tip(form,tr("保护最近使用的缓存。临时文件至少保留 24 小时，便于续传。原始壁纸和录屏不参与清理。","Recent caches are protected. Temporary files are kept for at least 24 hours for resumption. Originals and recordings are excluded."));
+    tip(form,tr("保护最近使用的缓存。临时文件至少保留 24 小时，下载队列未清空时保留续传文件。原始壁纸和录屏不参与清理。","Recent caches are protected. Temporary files are kept for at least 24 hours for resumption. Originals and recordings are excluded."));
     auto status=label("","muted",true);
-    for(int group:{1,2,3})form->addWidget(button(group==1?tr("清理预览缓存","Clear previews"):group==2?tr("清理过期临时文件","Clear stale temporary files"):tr("清理封面","Clear covers"),[=]{
+    for(int group:{1,2})form->addWidget(button(group==1?tr("清理预览缓存","Clear previews"):tr("清理过期临时文件","Clear stale temporary files"),[=]{
         auto task=new QFutureWatcher<qint64>(status);auto root=s(state.data);
         QObject::connect(task,&QFutureWatcher<qint64>::finished,status,[=]{status->setText(tr("已释放 %1 MiB","Freed %1 MiB").arg(task->result()/1048576.,0,'f',1));task->deleteLater();});
-        task->setFuture(QtConcurrent::run([=]{return clean(root,read(root),group);}));
+        auto active=backend()?backend()->transfer_active:nullptr;
+        task->setFuture(QtConcurrent::run([=]{return clean(root,read(root),group,active);}));
     }));
     form->addWidget(status);section(layout,tr("诊断与修复","Diagnostics and repair"))->addWidget(button(tr("故障诊断中心","Diagnostics"),[=]{diagnostics(parent);}));
 }
@@ -287,6 +357,10 @@ inline bool fixtures(QJsonObject& report){
         QFile file(dir.filePath(path));if(!file.open(QIODevice::WriteOnly)||file.write("test")!=4||!file.flush())return false;
         if(!file.fileName().endsWith("active.mp4.partial")&&!file.setFileTime(QDateTime::currentDateTimeUtc().addDays(-15),QFileDevice::FileModificationTime))return false;
     }
+    if(!backup::save(root+"/download-queue.json",R"(["pending"])")||clean(root,{},2)!=0||
+       !backup::save(root+"/download-queue.json","invalid")||clean(root,{},2)!=0||
+       !backup::save(root+"/download-queue.json","[]")||clean(root,{},2,[]{return 1;})!=0)return false;
+    report["queued_and_active_partial_files_kept"]=dir.exists("online/test.mp4.partial");
     bool cleanup=clean(root,{},1)==4&&dir.exists("thumbnails/123.png")&&clean(root,{},2)==4&&clean(root,{})==4
         &&dir.exists("previews/private.mp4")&&dir.exists("online/active.mp4.partial")&&dir.exists("recordings/clip.mp4")&&dir.exists("media/keep.gif")&&!dir.exists("previews/item.mp4.verified");
     report["safe_cache_expiration_and_categories"]=cleanup;

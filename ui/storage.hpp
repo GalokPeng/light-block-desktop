@@ -34,6 +34,10 @@ inline bool cache_name(QString const& folder,QString const& name){
     static QRegularExpression local("^[0-9]{1,20}[.]png$"),online("^[0-9a-f]{64}[.]png$");
     return (folder=="thumbnails"&&local.match(name).hasMatch())||(folder=="online/covers"&&online.match(name).hasMatch());
 }
+inline bool eligible_cover(QString const& folder,QFileInfo const& file,bool automatic=false){
+    return cache_name(folder,file.fileName())&&ordinary(file.absoluteFilePath())&&
+        file.lastModified().secsTo(QDateTime::currentDateTimeUtc())>=(automatic?3600:60);
+}
 inline Usage scan(QString install,QString profile){
     Usage result;
     install=QDir(install).absolutePath();profile=QDir(profile).absolutePath();
@@ -47,7 +51,7 @@ inline Usage scan(QString install,QString profile){
         if(!ordinary(profile)||(folder.startsWith("online/")&&!ordinary(profile+"/online"))||!ordinary(path))continue;
         result.covers+=measure(path,{},result);
         for(auto const& file:QDir(path).entryInfoList(QDir::Files|QDir::NoSymLinks,QDir::NoSort)){
-            if(!cache_name(folder,file.fileName())||!ordinary(file.absoluteFilePath()))continue;
+            if(!eligible_cover(folder,file))continue;
             result.candidates.append({folder,file.fileName(),file.size(),file.lastModified().toMSecsSinceEpoch()});
             result.reclaimable+=file.size();
         }
@@ -62,7 +66,7 @@ inline bool remove_cover(QString const& root,Candidate const& file){
     auto hold=[&](QString const& path,bool directory){
         DWORD flags=FILE_FLAG_OPEN_REPARSE_POINT|(directory?FILE_FLAG_BACKUP_SEMANTICS:0);
         HANDLE h=CreateFileW(w(QDir::toNativeSeparators(path)),FILE_READ_ATTRIBUTES|(directory?0:DELETE),
-            directory?FILE_SHARE_READ|FILE_SHARE_WRITE:FILE_SHARE_READ,nullptr,OPEN_EXISTING,flags,nullptr);
+            directory?FILE_SHARE_READ|FILE_SHARE_WRITE:0,nullptr,OPEN_EXISTING,flags,nullptr);
         if(h==INVALID_HANDLE_VALUE)return false;
         held.append(h);BY_HANDLE_FILE_INFORMATION info{};
         return GetFileInformationByHandle(h,&info)&&!(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&bool(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)==directory;
@@ -73,7 +77,7 @@ inline bool remove_cover(QString const& root,Candidate const& file){
     path+="/"+file.name;
     if(!hold(path,false))return false;
     QFileInfo current(path);
-    if(current.size()!=file.bytes||current.lastModified().toMSecsSinceEpoch()!=file.modified)return false;
+    if(!eligible_cover(file.folder,current)||current.size()!=file.bytes||current.lastModified().toMSecsSinceEpoch()!=file.modified)return false;
     FILE_DISPOSITION_INFO disposition{TRUE};
     return SetFileInformationByHandle(held.last(),FileDispositionInfo,&disposition,sizeof disposition);
 }
@@ -89,6 +93,10 @@ inline bool fixture_tests(){
                    "online/movie.mp4","thumbnails/123.png","thumbnails/keep.png"})
         if(!create(profile+"/"+name))return false;
     if(!create(temp.path()+"/program.exe"))return false;
+    if(scan(temp.path(),profile).reclaimable)return false;
+    QFile aged(profile+"/thumbnails/123.png");
+    if(!aged.open(QIODevice::ReadWrite)||!aged.setFileTime(QDateTime::currentDateTimeUtc().addSecs(-200),QFileDevice::FileModificationTime))return false;
+    aged.close();
     auto usage=scan(temp.path(),profile);
     if(usage.program!=4||usage.wallpapers!=8||usage.recordings!=4||usage.clipboard!=4||usage.previews!=4||
        usage.covers!=8||usage.reclaimable!=4||usage.candidates.size()!=1)return false;

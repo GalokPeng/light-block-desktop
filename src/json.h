@@ -15,6 +15,7 @@ struct Json {
     }
     void clear() noexcept { std::free(data);std::free(tokens);data=nullptr;tokens=nullptr;length=count=capacity=error=0;token_limit=16384; }
 };
+BOOL json_parse_limited(Json*,const char*,size_t,int);
 BOOL json_parse(Json *json,const char *data,size_t bytes);
 BOOL json_file(Json *json,const wchar_t *path,DWORD limit,int token_limit=16384);
 void json_free(Json *json);

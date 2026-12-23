@@ -32,6 +32,7 @@ static void report_download_result() {
     }
     log_line(L"Online wallpaper download ended: id=%s preview=%d HRESULT=0x%08lX",online.items&&online.job<online.count?online.items[online.job].id:L"unknown",int(online.preview_job),static_cast<unsigned long>(online.result));
     if(online.result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) set_status(L"已取消下载。",L"Download cancelled.");
+    else if(online.stage==5)set_status(L"原文件已保留，无法保存校验记录。请检查权限后重试本地校验。",L"File kept. Check permissions and retry local verification.");
     else set_status(L"在线壁纸未能下载或校验未通过，可以重试。",L"Wallpaper download failed or validation did not match. Try again.");
 }
 static BOOL get_string(const Json *j,int object,const char *key,wchar_t *value,size_t capacity) { return json_string(j,json_property(j,object,key),value,capacity); }
@@ -43,6 +44,16 @@ static std::wstring receipt(OnlineItem const& item,wchar_t const* path=nullptr) 
 static BOOL downloaded(OnlineItem const& item,wchar_t const* file=nullptr) {
     auto expected=receipt(item,file);if(expected.empty()) return FALSE;std::wstring path=std::wstring(file?file:item.local)+L".verified";
     std::unique_ptr<wchar_t,decltype(&free)> actual(read_utf8_file(path.c_str(),512),free);return actual&&expected==actual.get();
+}
+static bool local_match(OnlineItem const& item,wchar_t const* file){
+    auto attrs=GetFileAttributesW(file);
+    if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||receipt(item,file).empty())return false;
+    wchar_t actual[41]{};
+    return hash_file(file,L"SHA1",actual,41)&&!_wcsicmp(actual,item.sha1);
+}
+static bool confirm_receipt(OnlineItem const& item,wchar_t const* file){
+    auto metadata=receipt(item,file);
+    return !metadata.empty()&&write_utf8_atomic((std::wstring(file)+L".verified").c_str(),metadata.c_str())&&downloaded(item,file);
 }
 static BOOL catalog_host(const wchar_t *url) {
     if(!safe_https_url(url)) return FALSE;
@@ -106,6 +117,12 @@ bool online_catalog_refresh_tests(wchar_t const* directory){
         if(!catalog_host(L"https://svs.gsfc.nasa.gov/vis/aurora.gif")||!catalog_host(L"https://SVS.GSFC.NASA.GOV/vis/moon.mp4")||catalog_host(L"https://svs.gsfc.nasa.gov.evil.example/a.gif")||catalog_host(L"https://svs.gsfc.nasa.gov@evil.example/a.gif")||catalog_host(L"http://svs.gsfc.nasa.gov/a.gif"))return false;
         std::filesystem::path root(directory);if(!ensure_directory(root.c_str()))return false;auto seed=std::filesystem::path(g_app.directory)/L"assets"/L"online-wallpapers-v2.json";auto valid=root/L"valid.json";if(!CopyFileW(seed.c_str(),valid.c_str(),TRUE))return false;
         std::vector<OnlineItem> expected;if(!parse_catalog(seed.c_str(),expected)||!install_catalog(valid.c_str())||online.count!=expected.size())return false;auto before=catalog_loaded_path;auto count=online.count;wchar_t digest[65]{},after[65]{};if(!hash_file(before.c_str(),L"SHA256",digest,65))return false;
+        auto sample=root/L"test-receipt.bin";OnlineItem sampleItem{};
+        if(!write_utf8_atomic(sample.c_str(),L"fixture")||!hash_file(sample.c_str(),L"SHA1",sampleItem.sha1,41))return false;
+        sampleItem.bytes=std::filesystem::file_size(sample);auto marker=sample.wstring()+L".verified";
+        if(!CreateDirectoryW(marker.c_str(),nullptr)||confirm_receipt(sampleItem,sample.c_str())||downloaded(sampleItem,sample.c_str()))return false;
+        if(!RemoveDirectoryW(marker.c_str())||!local_match(sampleItem,sample.c_str())||!confirm_receipt(sampleItem,sample.c_str()))return false;
+        if(!write_utf8_atomic(sample.c_str(),L"changed")||local_match(sampleItem,sample.c_str()))return false;
         auto bad=root/L"invalid.json";if(!write_utf8_atomic(bad.c_str(),L"{\"schema_version\":4,\"entries\":[]}")||install_catalog(bad.c_str())||online.count!=count||before!=catalog_loaded_path)return false;
         if(!hash_file(before.c_str(),L"SHA256",after,65)||wcscmp(digest,after))return false;
         auto saved=online.thread;online.thread=reinterpret_cast<HANDLE>(1);bool refused=install_catalog(valid.c_str())==0;online.thread=saved;if(!refused)return false;
@@ -131,10 +148,15 @@ static void progress(uint64_t received,uint64_t total,void*) {
 }
 static void stage_changed(DownloadStage stage,void*){online.stage=int(stage);online.activity=GetTickCount64();}
 static void reset_progress(uint64_t total){online.received=0;online.total=total;online.started=online.activity=GetTickCount64();online.stage=int(DownloadStage::connecting);online.percent=0;}
+static std::atomic_bool transferring{};
+int online_transfer_active(){return transferring.load();}
 static DWORD WINAPI download_thread(void *unused) {
+    transferring=true;lb::scope_exit finish_transfer([]{transferring=false;});
     (void)unused;OnlineItem *item=&online.items[online.job];
     auto cached=std::filesystem::path(g_app.data)/L"previews"/item->filename;bool reused=false;
-    if(!online.preview_job&&downloaded(*item,cached.c_str())) {
+    // Revalidate on the transfer worker, including after a receipt-only failure.
+    if(local_match(*item,online.job_path)){reused=true;progress(item->bytes,item->bytes,nullptr);}
+    if(!reused&&!online.preview_job&&downloaded(*item,cached.c_str())) {
         auto temporary=std::wstring(online.job_path)+L".partial";wchar_t actual[41]{};
         if(CopyFileW(cached.c_str(),temporary.c_str(),FALSE)&&hash_file(temporary.c_str(),L"SHA1",actual,41)&&!_wcsicmp(actual,item->sha1)&&!InterlockedCompareExchange(&online.cancel,0,0))reused=MoveFileExW(temporary.c_str(),online.job_path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
         if(!reused)DeleteFileW(temporary.c_str());
@@ -148,7 +170,9 @@ static DWORD WINAPI download_thread(void *unused) {
            online.result==HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)||online.result==HRESULT_FROM_WIN32(ERROR_DISK_FULL))break;
         log_line(L"catalog transfer attempt %d failed hr=0x%08lx",attempt+1,DWORD(online.result));
     }
-    if(SUCCEEDED(online.result)) { auto metadata=receipt(*item,online.job_path);if(!metadata.empty()) write_utf8_atomic((std::wstring(online.job_path)+L".verified").c_str(),metadata.c_str()); }
+    if(SUCCEEDED(online.result)&&!confirm_receipt(*item,online.job_path)){
+        online.result=HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);online.stage=5;
+    }
     PostMessageW(online.window?online.window:g_app.window,WM_ONLINE_DONE,0,0);return 0;
 }
 static void start_download(BOOL preview) {

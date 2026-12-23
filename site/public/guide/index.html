@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>轻块桌面使用教程</title>
+  <meta name="description" content="轻块桌面分类教程，查找壁纸、桌面收纳、任务栏、截屏录屏、便签和文件工具的操作步骤、快捷键及解决办法。">
+  <link rel="icon" href="/media/icon.png">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/site.css">
+  <link rel="stylesheet" href="/guide/guide.css">
+  <script src="/guide/guide.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#manual">跳到正文</a>
+  <header>
+    <div class="nav wrap">
+      <a class="brand" href="/?lang=zh"><img src="/media/icon.png" alt="" width="34" height="34">轻块桌面</a>
+      <nav aria-label="主导航">
+        <a class="section-link" href="/?lang=zh">官网</a>
+        <a href="/?lang=zh#download">下载</a>
+        <div class="theme-controls" role="group" aria-label="外观">
+          <button class="theme-control" type="button" data-theme-toggle aria-label="切换明暗主题" title="切换明暗主题"><svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.1A8.7 8.7 0 0 1 9.9 3.5 8.7 8.7 0 1 0 20.5 14.1Z"/></svg><svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+          <button class="theme-control" type="button" data-theme-system aria-label="跟随系统主题" title="跟随系统主题" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></button>
+        </div>
+        <a class="lang" href="/en/guide/" lang="en">English</a>
+      </nav>
+    </div>
+  </header>
+  <div class="wrap manual-layout">
+  <aside>
+    <div class="lookup">
+      <button id="menu" aria-expanded="false" aria-controls="chapters" hidden>目录 ☰</button>
+      <label><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="find" type="search" placeholder="搜索教程" aria-label="搜索教程" autocomplete="off" aria-controls="results"></label>
+    </div>
+    <nav id="chapters" aria-label="教程分类">
+      <h2>入门</h2>
+      <a href="#start"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8v10h-6v-7H9v7H3Z"/></svg>快速上手</a>
+      <h2>我的桌面</h2>
+      <a href="#wallpaper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3z M3 16l5-5 4 4 3-3 6 6 M16 8h.01"/></svg>壁纸与在线图库</a>
+      <a href="#rotation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6 M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6"/></svg>自动轮播与性能</a>
+      <a href="#organizer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"/></svg>桌面收纳与分组</a>
+      <a href="#appearance"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 10-7 1-4 6z M15 15l4 6"/></svg>任务栏与鼠标指针</a>
+      <h2>截屏与录屏</h2>
+      <a href="#capture"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4 M7 8h10v8H7z"/></svg>截屏、标注与识别</a>
+      <a href="#pins"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8l-1 7 4 4H5l4-4z M12 14v7"/></svg>贴图与滚动长截图</a>
+      <a href="#recording"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h12v12H3z M15 10l6-3v10l-6-3"/></svg>录屏与媒体工作台</a>
+      <h2>效率工具</h2>
+      <a href="#notes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h16v12l-6 6H4z M14 21v-6h6 M8 8h8 M8 12h4"/></svg>便签、待办与专注</a>
+      <a href="#tools"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z M3 10h18"/></svg>快速启动与文件工具</a>
+      <a href="#clipboard"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H5v16h14V5h-4 M9 3h6v4H9z M8 12h8 M8 16h5"/></svg>剪贴板与隐私</a>
+      <h2>参考与帮助</h2>
+      <a href="#shortcuts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h20v14H2z M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg>快捷键速查</a>
+      <a href="#settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v15H4z M8 5v6h8V5 M8 20v-5h8v5"/></svg>备份、更新与存储</a>
+      <a href="#help"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 .01 0 M9 9a3 3 0 1 1 4 3c-1 1-1 1-1 2 M12 17h.01"/></svg>常见问题与恢复</a>
+    </nav>
+  </aside>
+  <main id="manual" tabindex="-1">
+    <div id="results" hidden><h1 aria-live="polite"></h1><div></div></div>
+    <article id="start">
+      <div class="chapter-head"><h1>轻块桌面使用教程</h1>
+        <p>从换壁纸到录制视频，按步骤学会桌面上的常用操作。</p><a href="#install">开始使用 ↓</a></div>
+      <section id="install">
+        <h2><a href="#install">安装与首次启动</a></h2>
+        <ol>
+          <li>在 Windows 10 或 11 的 x64 电脑上，从<a href="/?lang=zh#download">官网下载</a>安装包，或在 Microsoft Store 搜索「轻块桌面-LightBlock」。已安装的用户沿用原来的更新渠道。</li>
+          <li>运行安装包并按提示完成安装。使用免安装版时，先将 ZIP 完整解压到固定目录，再运行 轻块桌面.exe。请保留同目录下的组件。</li>
+          <li>在「壁纸」选一张内置图片，选择「填充屏幕」，点击「应用到桌面」。想看全图时改选「完整显示」，再应用一次。</li>
+        </ol>
+        <p class="note">刚开始可以先用内置图片。想换回原来的桌面，在壁纸设置里点恢复系统壁纸，轮播也会停止。</p>
+      </section>
+      <section id="everyday">
+        <h2><a href="#everyday">设置、托盘与退出</a></h2>
+        <ol>
+          <li>右上角的太阳或月亮可切换明暗主题，语言按钮可在简体中文和英文之间切换。</li>
+          <li>打开「设置」，在顶部搜索「开机启动」或「收纳」。点搜索结果可跳到对应选项，改动会自动保存。</li>
+          <li>关闭主窗口仍会保留托盘服务。点击任务栏右边的隐藏图标箭头，右键轻块桌面图标，可重新打开设置或选择退出。</li>
+        </ol>
+      </section>
+      <section id="choose">
+        <h2><a href="#choose">接下来想做什么？</a></h2>
+        <p class="jump"><a href="#organizer">整理桌面图标</a> · <a href="#rotation">轮换壁纸</a> · <a href="#pins">截屏后贴到屏幕</a> · <a href="#recording">录一段带声音的视频</a> · <a href="#shortcuts">查看快捷键</a></p>
+      </section>
+    </article>
+    <article id="wallpaper">
+      <div class="chapter-head"><h1>设置桌面壁纸</h1>
+        <p>从本地或在线图库添加图片、GIF 和视频。预览满意后再应用到桌面。</p></div>
+      <section id="local">
+        <h2><a href="#local">导入、预览和选择屏幕</a></h2>
+        <ol>
+          <li>进入「壁纸 → 本地壁纸」，点击「导入壁纸」多选文件，也可直接拖入。查看「导入明细」确认每个文件的结果。</li>
+          <li>点击卡片，在上方预览。视频需点「播放预览」。填充屏幕可能裁掉边缘，完整显示可能留边，拉伸会改变比例。</li>
+          <li>设置 GIF 或视频时，选择「动态壁纸的显示器」，再点击「应用到桌面」。离开预览后可在桌面检查播放效果。</li>
+        </ol>
+        <figure><a href="/media/wallpaper-zh-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/wallpaper-zh-light.webp" data-theme-image="/media/wallpaper-zh" alt="本地壁纸的预览与应用位置" loading="lazy"><figcaption>本地壁纸的预览与应用位置 · 查看大图 ↗</figcaption></a></figure>
+      </section>
+      <section id="online">
+        <h2><a href="#online">在线预览与下载</a></h2>
+        <ol>
+          <li>切换到「在线壁纸」，按静态、GIF 或视频筛选。选中作品后可查看作者、许可和作品来源。</li>
+          <li>点「开始预览」等待加载，再点「下载原文件」。等待校验完成，看到「已下载」后在本地图库中选择并应用。</li>
+          <li>连接慢时先看队列状态。确认网络能打开作品来源，再重试失败项。离线时可继续用已下载的素材。</li>
+        </ol>
+      </section>
+      <section id="compress">
+        <h2><a href="#compress">整理图库与压缩视频</a></h2>
+        <ol>
+          <li>右键壁纸可重命名、打开所在位置或加入合集。重命名修改图库里的显示名。</li>
+          <li>需要降低播放负担时，右键可压缩的素材，选择「压缩壁纸 → 压缩为副本」。完成后回到「全部」查找副本，比较细节、流畅度与声音。</li>
+        </ol>
+        <p class="note">压缩可能损失画质。选「压缩并替换」或「删除壁纸」前，先保留独立原件。内置壁纸可隐藏。</p>
+      </section>
+    </article>
+    <article id="rotation">
+      <div class="chapter-head"><h1>让壁纸按时切换</h1>
+        <p>为白天和晚上准备两套壁纸，或从同一组收藏里随机选取。</p></div>
+      <section id="album">
+        <h2><a href="#album">从收藏或自选合集开始</a></h2>
+        <ol>
+          <li>右键本地壁纸，点击收藏，或用「加入 / 移出合集」创建并整理合集。在「所有合集」切换收藏夹、最近使用和自建合集。</li>
+          <li>选择一个合集，点「用此合集轮播」。也可以直接打开「自动轮播」，点轮播图库逐项勾选。</li>
+          <li>选择顺序或随机，设定切换间隔。静态图、动态图和视频可多选，亮起的类型参与轮播。点击「立即切换」验证，再点「完成」。</li>
+        </ol>
+      </section>
+      <section id="day-night">
+        <h2><a href="#day-night">昼夜切换</a></h2>
+        <ol>
+          <li>把播放方式改成「昼夜切换」。设置白天与夜晚的开始时间，如 07:00 和 19:00。</li>
+          <li>分别选择白天图库和夜晚图库，确认每组都有符合类型的素材。只想停用轮播时将播放方式设为「关闭」。</li>
+        </ol>
+      </section>
+      <section id="performance">
+        <h2><a href="#performance">降低耗电，控制壁纸声音</a></h2>
+        <ol>
+          <li>在设置中搜索「性能模式」，按需要选择低功耗、均衡或高画质。笔记本可开启使用电池暂停、全屏暂停或桌面完全被遮挡时暂停。</li>
+          <li>视频声音默认关闭。在壁纸页打开声音并确认。若播放卡顿，可先关闭声音，再试<a href="#compress">压缩副本</a>。</li>
+        </ol>
+      </section>
+    </article>
+    <article id="organizer">
+      <div class="chapter-head"><h1>把桌面整理成一排图标</h1>
+        <p>把常用内容留在手边，通过搜索、分组和规则管理其余项目。</p></div>
+      <section id="shelf">
+        <h2><a href="#shelf">开启与查找图标</a></h2>
+        <ol>
+          <li>打开「美化 → 桌面收纳」。选择显示器、居上、居中或居下，并用滑块选择小、中、大。背景与图标底板可分别调色和调整不透明度。</li>
+          <li>点放大镜展开搜索，输入文件名、分组名或拼音首字母。用方向键选中结果，按 Enter 打开。没有结果时修改或清空关键词。</li>
+          <li>右键图标可查看属性或使用文件菜单。只想把项目放回桌面时选择还原，删除文件会影响实际文件。</li>
+        </ol>
+        <figure><a href="/media/organizer-zh-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/organizer-zh-light.webp" data-theme-image="/media/organizer-zh" alt="收纳与展开后的桌面图标" loading="lazy"><figcaption>收纳与展开后的桌面图标 · 查看大图 ↗</figcaption></a></figure>
+      </section>
+      <section id="groups">
+        <h2><a href="#groups">分组与规则预演</a></h2>
+        <ol>
+          <li>将排列方式改为「分组」。在「分组管理」添加分组、命名并选择颜色。右键项目指定分组，或把选中项拖到目标组。</li>
+          <li>按名称、类型或修改时间设置收纳规则。先预演并检查匹配项，再应用。分错后使用撤销，删除分组会保留文件。</li>
+        </ol>
+      </section>
+      <section id="new-files">
+        <h2><a href="#new-files">新建内容多久后收起？</a></h2>
+        <ol>
+          <li>开启「自动收纳新增内容」，设置保留时间，或指定排除项。新项目会暂留桌面。鼠标移到提示上，点「点击直接收纳」可提前收起。</li>
+          <li>要手动整理，关闭自动收纳，右键新项目选择放入收纳或放入指定分组。图标未更新时，在收纳框空白处右键选择「重新同步桌面」。</li>
+        </ol>
+      </section>
+    </article>
+    <article id="appearance">
+      <div class="chapter-head"><h1>调整任务栏和鼠标指针</h1>
+        <p>任务栏、指针与粒子可以独立开启，也可以一起保存为美化方案。</p></div>
+      <section id="taskbar">
+        <h2><a href="#taskbar">让窗口铺满屏幕</a></h2>
+        <ol>
+          <li>在支持的 Windows 11 电脑上，打开「美化 → 原生任务栏」。调节圆角、颜色和背景不透明度。</li>
+          <li>开启「其他窗口铺满」后才能调整「自动隐藏」。需要用到屏幕底部时开启两项，移动鼠标到底边可唤出任务栏。想一直看见任务栏可关闭自动隐藏。</li>
+          <li>为经常使用的应用设置前台时保持显示或优先隐藏。若托盘异常，先<a href="#repair">单独恢复任务栏</a>。</li>
+        </ol>
+      </section>
+      <section id="cursor">
+        <h2><a href="#cursor">选择指针和粒子</a></h2>
+        <ol>
+          <li>在「鼠标与指针」选择流线、棱镜或像素。看预览，调整指针大小与颜色。选择系统默认可还原指针。</li>
+          <li>打开鼠标粒子，试试点点、飘落或光芒。粒子颜色单独设置。需要减少干扰时只关闭粒子即可。</li>
+        </ol>
+        <figure><a href="/media/cursor-glow-zh-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/cursor-glow-zh-light.webp" data-theme-image="/media/cursor-glow-zh" alt="光芒效果与指针预览" loading="lazy"><figcaption>光芒效果与指针预览 · 查看大图 ↗</figcaption></a></figure>
+      </section>
+      <section id="presets">
+        <h2><a href="#presets">保存美化方案</a></h2>
+        <ol>
+          <li>在「美化 → 管理方案」选择保存当前美化方案，取一个易辨认的名字。</li>
+          <li>重新选择方案即可套用收纳、任务栏、指针和粒子设置。要保留整个配置，请另做<a href="#backup">配置备份</a>。</li>
+        </ol>
+      </section>
+    </article>
+    <article id="capture">
+      <div class="chapter-head"><h1>截屏、标注与打码</h1>
+        <p>用一张截图说明问题，或把图里的文字提取出来。</p></div>
+      <section id="screenshot">
+        <h2><a href="#screenshot">选区和输出</a></h2>
+        <ol>
+          <li>按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd>，或打开「截屏 → 开始截屏 / 录屏」。指向窗口使用智能识别，或按住左键拖出矩形。</li>
+          <li>拖动边框调整范围，点「当前屏幕」选整屏。要重新开始，选择「重新选区」。</li>
+          <li>按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 复制，到聊天窗口按 <kbd>Ctrl</kbd> + <kbd>V</kbd> 粘贴。也可按 <kbd>Ctrl</kbd> + <kbd>S</kbd> 保存为 PNG，或点图钉<a href="#pins">贴到屏幕</a>。</li>
+        </ol>
+        <figure><a href="/media/capture-zh-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/capture-zh-light.webp" data-theme-image="/media/capture-zh" alt="选区下方的标注与输出工具" loading="lazy"><figcaption>选区下方的标注与输出工具 · 查看大图 ↗</figcaption></a></figure>
+      </section>
+      <section id="draw">
+        <h2><a href="#draw">箭头、文字与精细调整</a></h2>
+        <ol>
+          <li>铅笔用于自由绘制。打开直线工具的下拉菜单切换箭头。选择颜色盘可混合自定义颜色，矩形可调圆角。</li>
+          <li>选文字后单击空白处输入。完成后拖动文字移动，双击重新输入。选中标注后按方向键微调。</li>
+          <li>用橡皮擦涂过标注，滚轮改变橡皮大小。<kbd>Ctrl</kbd> + <kbd>Z</kbd> 撤销，<kbd>Ctrl</kbd> + <kbd>Y</kbd> 重做。橡皮不会擦掉截图原有的内容。</li>
+        </ol>
+      </section>
+      <section id="ocr">
+        <h2><a href="#ocr">识别文字、二维码与敏感信息</a></h2>
+        <ol>
+          <li>选中清晰区域后按 <kbd>Ctrl</kbd> + <kbd>R</kbd> 打开本地识别，检查识别结果再复制。缺少识别语言时，检查 Windows 对应语言的 OCR 组件。</li>
+          <li>打开马赛克，可框选、调整圆角或自由涂抹。点「智能打码」可查找手机号、邮箱和身份证号，勾选需要遮挡的项目后执行遮挡。</li>
+        </ol>
+        <p class="note">识别可能漏掉敏感内容。分享前放大检查整张图，特别是头像、姓名和二维码，需要时用实心色块盖住。</p>
+      </section>
+    </article>
+    <article id="pins">
+      <div class="chapter-head"><h1>把截图留在屏幕上</h1>
+        <p>把参考图贴在窗口上方，随时缩放、调整透明度，或继续编辑。</p></div>
+      <section id="pin">
+        <h2><a href="#pin">试一试贴图滚轮</a></h2>
+        <ol>
+          <li>截屏后点图钉。贴图会出现在选区附近，拖动可移动。滚动鼠标滚轮，以指针为中心缩放。</li>
+          <li>按住 <kbd>Ctrl</kbd> 滚动，每格改变 5% 不透明度，范围为 25% 到 100%。右键点「恢复不透明」可重置。</li>
+        </ol>
+        <div id="practice" hidden>
+          <div id="canvas"><img alt="练习贴图" draggable="false" src="/media/wallpapers/night-drive.webp"></div>
+          <div class="sliders"><label>缩放 <input type="range" id="zoom" min="40" max="180" step="1" value="100"><output for="zoom">100%</output></label><label>不透明度 <input type="range" id="opacity" min="25" max="100" step="5" value="100"><output for="opacity">100%</output></label><button type="button">重置</button></div>
+        </div>
+      </section>
+      <section id="edit-pin">
+        <h2><a href="#edit-pin">在原处编辑和关闭</a></h2>
+        <ol>
+          <li>右键贴图选择「编辑」，使用原来的标注工具。普通贴图在编辑时滚轮调节标注大小，<kbd>Shift</kbd> 加滚轮可缩放贴图。</li>
+          <li>裁剪时按 <kbd>Enter</kbd> 确认，<kbd>Esc</kbd> 取消。右键「完成编辑」保留贴图。可从右键菜单隐藏边框、复制、保存或关闭。</li>
+        </ol>
+      </section>
+      <section id="scroll">
+        <h2><a href="#scroll">把滚动页面拼成长图</a></h2>
+        <ol>
+          <li>选中页面正文，尽量避开固定标题和悬浮按钮。点「滚动长截图」，在框内逐步向下滚动，观察累计缩略图。</li>
+          <li>切到另一页并等内容稳定后，点「采集下一屏」。有重叠会自动拼接，没有重叠会追加整页。重复或接错时先撤销，再缩小滚动距离。</li>
+          <li>点「完成」直接生成贴图。<kbd>Shift</kbd> 加滚轮浏览长图，<kbd>Home</kbd> 和 <kbd>End</kbd> 跳到首尾，普通滚轮仍缩放。复制或保存可得到整张长图。</li>
+        </ol>
+      </section>
+    </article>
+    <article id="recording">
+      <div class="chapter-head"><h1>录制和剪辑视频</h1>
+        <p>从一次短录制开始，确认画面与声音，再录制完整过程。</p></div>
+      <section id="record">
+        <h2><a href="#record">录制系统声音和麦克风</a></h2>
+        <ol>
+          <li>按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd> 选区，点摄像机图标。在准备栏按需勾选系统声音、麦克风或两者，检查音量与预计剩余时间。</li>
+          <li>如需切换设备，在「截屏 → 录屏编码与音频」分别选择输出和录音设备，调整音量、噪声门及硬件编码偏好。</li>
+          <li>点击「开始」后再演示。点击「结束录屏」等音轨合并，预览里点试听检查声音。静音预览不会删除导出音轨。</li>
+        </ol>
+        <figure><a href="/media/recording-zh-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/recording-zh-light.webp" data-theme-image="/media/recording-zh" alt="录制区域与控制栏" loading="lazy"><figcaption>录制区域与控制栏 · 查看大图 ↗</figcaption></a></figure>
+      </section>
+      <section id="trim">
+        <h2><a href="#trim">截取片段并导出 GIF 或视频</a></h2>
+        <ol>
+          <li>点击进度条跳转，按空格播放或暂停。拖动左右手柄选取时间范围，选中手柄后用方向键微调。画面裁剪单独控制保留的区域。</li>
+          <li>用画笔或高亮笔补充说明，点「置顶播放」可悬浮查看。返回编辑后选择格式、画质与帧率，按 <kbd>Ctrl</kbd> + <kbd>S</kbd> 保存。</li>
+        </ol>
+        <p class="note">日常分享选 MP4。GIF 没有声音，最多 256 色，缩短时长、降低宽度和帧率可减小体积。无损 MKV 适合保留画质，需要更多空间。</p>
+      </section>
+      <section id="drafts">
+        <h2><a href="#drafts">继续草稿或找回中断录制</a></h2>
+        <ol>
+          <li>进入「截屏 → 媒体工作台 → 草稿箱」，选中录制点「继续编辑」。保留原录屏，移动或清理源文件可能使草稿无法恢复。</li>
+          <li>异常退出后，查看「工作文件」，优先尝试找回中断录屏并导出可用片段，再清理不需要的内容。损坏的文件可能无法恢复。</li>
+          <li>已有视频或 GIF 可直接用「选择素材」打开，调整时间与画面范围后「导出新文件」。</li>
+        </ol>
+      </section>
+    </article>
+    <article id="notes">
+      <div class="chapter-head"><h1>从记一件事到完成它</h1>
+        <p>把提醒留在桌面，用清单拆解步骤，用计时器留出专注时间。</p></div>
+      <section id="sticky">
+        <h2><a href="#sticky">新建便签并贴到桌面</a></h2>
+        <ol>
+          <li>在「工具 → 便签与任务」新建便签，输入标题和正文，选预设颜色或调色板，点击「贴到桌面」。安装版还可查看桌面右键菜单，Windows 11 可能需要「显示更多选项」。</li>
+          <li>拖动标题移动便签，拖动边角改变大小。在正文上滚动可查看长内容。回到便签列表可按标题或正文查找。</li>
+        </ol>
+        <figure><a href="/media/notes-zh-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/notes-zh-light.webp" data-theme-image="/media/notes-zh" alt="桌面便签的编辑与管理" loading="lazy"><figcaption>桌面便签的编辑与管理 · 查看大图 ↗</figcaption></a></figure>
+      </section>
+      <section id="focus">
+        <h2><a href="#focus">清单、专注与提醒</a></h2>
+        <ol>
+          <li>打开便签的清单，逐条添加要做的事。选择任务开始专注并设置分钟数。要单独计时，可进「工具 → 专注与工作区」设置专注和休息。</li>
+          <li>设置到期提醒，临时有事可选择稍后提醒。保持轻块在托盘运行，完成后标记完成或归档，稍后从列表筛选查看。</li>
+        </ol>
+      </section>
+    </article>
+    <article id="tools">
+      <div class="chapter-head"><h1>快速打开应用和整理文件</h1>
+        <p>用短关键词打开应用，或在批量改名前检查每一项的变化。</p></div>
+      <section id="launch">
+        <h2><a href="#launch">快速启动和计算</a></h2>
+        <ol>
+          <li>进入「工具 → 快速启动」。搜索桌面或开始菜单项目，支持拼音首字母。常用应用可设置别名或关键词，选中结果后打开。</li>
+          <li>输入 12*(3+4) 可直接查看结果 84。按 <kbd>Esc</kbd> 或点「返回工具」离开。要从其他窗口打开，先开启<a href="#shortcuts">工具快捷键</a>。</li>
+        </ol>
+      </section>
+      <section id="files">
+        <h2><a href="#files">预览文件与批量改名</a></h2>
+        <ol>
+          <li>进入「工具 → 文件工作台」，选择目录并查看目标文件。需要比对文件内容时，查看文件摘要。</li>
+          <li>选中要改名的项目，设置规则，核对原名、目标名和冲突提示。先用少量副本试一次，确认后再批量执行。常用规则可保存为预设。</li>
+        </ol>
+        <p class="note">操作会改动磁盘上的文件名。需要撤销时，先不要移动、删除或再次改名，回到工作台查看可撤销的记录。</p>
+      </section>
+    </article>
+    <article id="clipboard">
+      <div class="chapter-head"><h1>找回复制过的内容</h1>
+        <p>只想使用截图复制和粘贴时，无需开启历史记录。</p></div>
+      <section id="history">
+        <h2><a href="#history">记录、查找和再次粘贴</a></h2>
+        <ol>
+          <li>进入「工具 → 剪贴板历史」。自动记录默认关闭。需要连续保留复制内容时，开启本地剪贴板记录。</li>
+          <li>复制文字或图片后，在列表中搜索并预览。选中记录复制，切回目标窗口按 <kbd>Ctrl</kbd> + <kbd>V</kbd>。常用项可固定。</li>
+          <li>要编辑刚复制的图片，可在「截屏」里选择「编辑剪贴板图片」。完成标注后再复制或保存。</li>
+        </ol>
+      </section>
+      <section id="privacy">
+        <h2><a href="#privacy">排除应用与清理历史</a></h2>
+        <ol>
+          <li>在「设置 → 剪贴板隐私」添加不记录的应用，开启严格隐私可跳过无法判断来源的内容。处理机密资料前还可暂停记录 15 分钟，或关闭记录。</li>
+          <li>设置历史上限与过期时间。清理前核对搜索结果，「清空未固定项」会保留固定内容。需要清除的固定项请单独检查。</li>
+        </ol>
+        <p class="note">这些选项只管理轻块桌面的记录。Windows 剪贴板历史和其他剪贴板工具请分别检查。</p>
+      </section>
+    </article>
+    <article id="shortcuts">
+      <div class="chapter-head"><h1>快捷键速查</h1>
+        <p>截屏快捷键可以修改。其他全局快捷键需要在「设置 → 工具偏好」中开启。</p></div>
+      <section id="global">
+        <h2><a href="#global">全局操作</a></h2>
+        <dl>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd></dt><dd>开始截屏，默认组合键</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>R</kbd></dt><dd>开始或结束录屏</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd></dt><dd>打开快速启动</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd></dt><dd>打开剪贴板历史</dd></div>
+        </dl>
+      </section>
+      <section id="editing">
+        <h2><a href="#editing">截屏与标注</a></h2>
+        <dl>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>S</kbd></dt><dd>复制 / 保存</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>R</kbd></dt><dd>识别文字与二维码</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Z</kbd> / <kbd>Ctrl</kbd> + <kbd>Y</kbd></dt><dd>撤销 / 重做</dd></div>
+          <div><dt><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></dt><dd>微调选中标注的位置</dd></div>
+          <div><dt><kbd>Enter</kbd> / <kbd>Esc</kbd></dt><dd>确认 / 取消裁剪</dd></div>
+        </dl>
+      </section>
+      <section id="mouse">
+        <h2><a href="#mouse">贴图和长图</a></h2>
+        <dl>
+          <div><dt>滚轮</dt><dd>以鼠标位置为中心缩放</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + 滚轮</dt><dd>滚动调整不透明度</dd></div>
+          <div><dt><kbd>Shift</kbd> + 滚轮</dt><dd>长图上下浏览，普通贴图编辑时缩放</dd></div>
+          <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>跳到长图顶部 / 底部</dd></div>
+          <div><dt><kbd>Page Up</kbd> / <kbd>Page Down</kbd></dt><dd>上下翻页</dd></div>
+        </dl>
+        <p class="note">无法注册快捷键时，检查其他截屏应用占用，改用含 Ctrl、Alt 或 Win 的组合。请避开 F12 和上面的工具快捷键。</p>
+      </section>
+    </article>
+    <article id="settings">
+      <div class="chapter-head"><h1>维护本机数据</h1>
+        <p>换机或更新前先备份，清理磁盘前先检查录屏源文件和壁纸。</p></div>
+      <section id="backup">
+        <h2><a href="#backup">备份和恢复配置</a></h2>
+        <ol>
+          <li>打开「设置 → 备份与恢复」，查看最近备份时间，点「导出备份」并另存到安全位置。</li>
+          <li>恢复时点「导入备份」，核对校验结果和恢复预览。确认后按提示从托盘退出，再重新启动。</li>
+        </ol>
+        <p class="note">配置备份不能代替文件备份。请另存壁纸原件、录屏源文件和需要保留的导出成果。</p>
+      </section>
+      <section id="storage">
+        <h2><a href="#storage">清理空间</a></h2>
+        <ol>
+          <li>在设置中打开「存储空间与自动回收」。查看空间占用，设置缓存预算与保留时间，先清理预览缓存、图库封面或过期临时文件。</li>
+          <li>录屏工作文件请到<a href="#drafts">媒体工作台</a>逐项核对。清理前确认已经导出并且不再需要继续编辑。</li>
+        </ol>
+      </section>
+      <section id="update">
+        <h2><a href="#update">检查版本并升级</a></h2>
+        <ol>
+          <li>在「关于」查看当前版本和更新日志。官网下载的安装版可在主窗口检查更新，等待下载校验和安装向导启动。</li>
+          <li>Microsoft Store 用户在商店的库或下载页面检查更新。商店审核和分发可能晚于官网。免安装版请先退出程序，备份后完整解压新包。</li>
+        </ol>
+      </section>
+    </article>
+    <article id="help">
+      <div class="chapter-head"><h1>常见问题与恢复</h1>
+        <p>先定位受影响的功能。只恢复任务栏时，其他美化设置可以保留。</p></div>
+      <section id="repair">
+        <h2><a href="#repair">任务栏或桌面图标不见了</a></h2>
+        <ol>
+          <li>先将指针移到屏幕底边。若任务栏出现，检查<a href="#taskbar">自动隐藏和应用规则</a>。仍不正常时，到「设置 → 诊断与修复 → 故障诊断中心」选择「仅恢复系统任务栏」。</li>
+          <li>桌面图标不见时，先清空收纳搜索，再尝试重新同步，或关闭桌面收纳查看原桌面。多屏用户同时检查收纳框显示器。</li>
+          <li>需要整体还原时，使用「设置 → 恢复系统桌面 → 一键恢复桌面」。此操作涉及收纳、任务栏、指针和壁纸，确认范围后再继续。</li>
+        </ol>
+      </section>
+      <section id="playback">
+        <h2><a href="#playback">动态壁纸为什么停了？</a></h2>
+        <ol>
+          <li>检查是否处在全屏、使用电池或桌面被遮挡的状态。返回桌面，核对目标显示器与<a href="#performance">性能模式</a>，再点播放。</li>
+          <li>若只有一项不可用，右键打开壁纸所在位置，确认文件能读取。在线素材先完成下载，再从本地图库应用。</li>
+        </ol>
+      </section>
+      <section id="trouble-record">
+        <h2><a href="#trouble-record">录屏无声或无法导出</a></h2>
+        <ol>
+          <li>先区分预览静音与录制无声。确认录制前选择了正确设备，检查 Windows 麦克风权限，录一段短 MP4 试听。GIF 本身不带声音。</li>
+          <li>检查目标磁盘空间。若提示录制组件缺失，重新安装或完整解压官方软件包，保留已有工作文件。</li>
+        </ol>
+      </section>
+      <section id="report">
+        <h2><a href="#report">仍然遇到问题</a></h2>
+        <ol>
+          <li>在「设置 → 诊断与修复 → 故障诊断中心」查看错误原因并导出脱敏报告。可从「关于」定位运行日志。</li>
+          <li>提交前检查报告、路径和截图，去掉私人内容。在<a href="https://github.com/GalokPeng/light-block-desktop/issues">反馈页面</a>附上版本号、Windows 版本、复现步骤和实际结果。</li>
+        </ol>
+      </section>
+    </article>
+    <nav id="pager" aria-label="前后章节"></nav>
+    <p class="feedback">还需要帮助？ <a href="https://github.com/GalokPeng/light-block-desktop/issues">反馈问题 ↗</a></p>
+  </main>
+  </div>
+</body>
+</html>

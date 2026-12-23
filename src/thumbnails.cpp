@@ -22,19 +22,97 @@ std::deque<std::wstring> recent;
 std::set<std::wstring> failed;
 void touch(std::wstring const& path){auto it=std::find(recent.begin(),recent.end(),path);if(it!=recent.end())recent.erase(it);recent.push_back(path);while(recent.size()>cache_limit){auto oldest=std::move(recent.front());recent.pop_front();for(auto& item:g_app.items)if(oldest==item.path&&item.thumb){DeleteObject(item.thumb);item.thumb=nullptr;++g_app.thumbnail_revision;break;}}}
 
+// image_thumbnail returns a bounded, top-down PBGRA DIB. Test content,
+// not just average luma: a small patch of lights can be a valid night scene.
+bool visible_frame(HBITMAP bitmap){
+    BITMAP info{};
+    if(!bitmap||!GetObjectW(bitmap,sizeof info,&info)||!info.bmBits||info.bmBitsPixel!=32||
+       info.bmWidth<=0||info.bmHeight<=0||info.bmWidth>400||info.bmHeight>225)return false;
+    int pixels=info.bmWidth*info.bmHeight,light=0,highlights=0;
+    for(int y=0;y<info.bmHeight;++y){
+        auto row=static_cast<BYTE const*>(info.bmBits)+y*info.bmWidthBytes;
+        for(int x=0;x<info.bmWidth;++x,row+=4){
+            int peak=std::max({row[0],row[1],row[2]});
+            light+=peak;highlights+=peak>=56;
+        }
+    }
+    return light>=pixels*12||highlights*500>=pixels;
+}
+std::filesystem::path cache_path(std::wstring const& path){
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info))return {};
+    uint64_t key=14695981039346656037ull;
+    for(wchar_t ch:path)key=(key^uint64_t(towlower(ch)))*1099511628211ull;
+    key^=(uint64_t(info.ftLastWriteTime.dwHighDateTime)<<32)|info.ftLastWriteTime.dwLowDateTime;
+    key^=(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
+    return std::filesystem::path(g_app.data)/L"thumbnails"/(std::to_wstring(key)+L".png");
+}
+// Reuse the first decode's container header. No extra probe process or full
+// video scan, including for files too short to seek a whole second into.
+int duration_ms(std::filesystem::path const& log){
+    std::unique_ptr<wchar_t,decltype(&free)> text(read_utf8_file(log.c_str(),131072),free);
+    auto duration=text?wcsstr(text.get(),L"Duration: "):nullptr;
+    unsigned hours{},minutes{},seconds{},hundredths{};
+    if(!duration||swscanf(duration,L"Duration: %3u:%2u:%2u.%2u",&hours,&minutes,&seconds,&hundredths)!=4||
+       hours>=24||minutes>=60||seconds>=60)return 0;
+    return int(((hours*60+minutes)*60+seconds)*1000+hundredths*10);
+}
 unique_gdi<HBITMAP> load(std::wstring const& path,media::Control &control) {
-    if(media_kind(path.c_str())!=MEDIA_VIDEO) return unique_gdi<HBITMAP>(image_thumbnail(path.c_str(),400,225));
-    WIN32_FILE_ATTRIBUTE_DATA information{};if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&information)) return {};
-    uint64_t key=14695981039346656037ull;for(wchar_t ch:path) key=(key^uint64_t(towlower(ch)))*1099511628211ull;
-    key^=(uint64_t(information.ftLastWriteTime.dwHighDateTime)<<32)|information.ftLastWriteTime.dwLowDateTime;key^=(uint64_t(information.nFileSizeHigh)<<32)|information.nFileSizeLow;
-    auto directory=std::filesystem::path(g_app.data)/L"thumbnails";if(!ensure_directory(directory.c_str())) return {};
-    auto cached=directory/(std::to_wstring(key)+L".png");
-    if(GetFileAttributesW(cached.c_str())!=INVALID_FILE_ATTRIBUTES) { auto bitmap=unique_gdi<HBITMAP>(image_thumbnail(cached.c_str(),400,225));if(bitmap) return bitmap; }
-    auto temporary=cached;temporary+=L".partial";
-    scope_exit clean([&]{std::error_code ignored;std::filesystem::remove(temporary,ignored);});
-    control.timeout_ms=6000;auto result=media::run({L"-i",path,L"-an",L"-frames:v",L"1",L"-vf",L"scale=400:225:force_original_aspect_ratio=decrease",L"-update",L"1",L"-f",L"image2",L"-c:v",L"png",temporary.wstring()},directory/L"decoder.log",control);
-    if(FAILED(result.error)) return {};if(!MoveFileExW(temporary.c_str(),cached.c_str(),MOVEFILE_REPLACE_EXISTING)) return {};
-    return unique_gdi<HBITMAP>(image_thumbnail(cached.c_str(),400,225));
+    if(control.cancel)return {};
+    if(media_kind(path.c_str())!=MEDIA_VIDEO)return unique_gdi<HBITMAP>(image_thumbnail(path.c_str(),400,225));
+    auto cached=cache_path(path);
+    if(cached.empty()||!ensure_directory(cached.parent_path().c_str()))return {};
+    bool black_cache=false;
+    if(GetFileAttributesW(cached.c_str())!=INVALID_FILE_ATTRIBUTES){
+        unique_gdi<HBITMAP> bitmap(image_thumbnail(cached.c_str(),400,225));
+        if(visible_frame(bitmap.get()))return bitmap;
+        black_cache=bool(bitmap);
+    }
+
+    auto stem=cached.wstring()+L"."+std::to_wstring(GetCurrentProcessId());
+    auto temp=stem+L".partial",log=stem+L".log";
+    auto prior_timeout=control.timeout_ms;
+    scope_exit clean([&]{control.timeout_ms=prior_timeout;DeleteFileW(temp.c_str());DeleteFileW(log.c_str());});
+    // All seeks share a single deadline and the existing cancellable worker.
+    auto deadline=GetTickCount64()+6000;
+    // Skip fades and out-of-focus title transitions when the first frame is blank.
+    constexpr int intro_ms=3000;
+    int times[]={black_cache?intro_ms:0,black_cache?250:intro_ms,5000,15000};
+    for(unsigned n=0;n<ARRAYSIZE(times);++n){
+        int at=times[n];
+        if(std::find(times,times+n,at)!=times+n)continue;
+        auto now=GetTickCount64();
+        if(control.cancel||now>=deadline)return {};
+        control.timeout_ms=DWORD(deadline-now);
+        // FFmpeg can exit successfully without writing a frame at EOF.
+        if(!DeleteFileW(temp.c_str())&&GetLastError()!=ERROR_FILE_NOT_FOUND)return {};
+        std::vector<std::wstring> args{L"-loglevel",n?L"error":L"info",L"-threads",L"2"};
+        if(at>0)args.insert(args.end(),{L"-ss",std::to_wstring(at)+L"ms"});
+        args.insert(args.end(),{L"-i",path,L"-map",L"0:V:0",L"-an",L"-frames:v",L"1",L"-vf",
+            L"scale=400:225:force_original_aspect_ratio=decrease",L"-update",L"1",L"-f",L"image2",L"-c:v",L"png",temp});
+        auto result=media::run(args,log,control);
+        if(control.cancel||result.error==HRESULT_FROM_WIN32(ERROR_TIMEOUT))return {};
+        if(SUCCEEDED(result.error)){
+            unique_gdi<HBITMAP> frame(image_thumbnail(temp.c_str(),400,225));
+            if(visible_frame(frame.get())){
+                if(control.cancel||cache_path(path)!=cached)return {};
+                // A cache in use by another process must not prevent displaying the cover.
+                MoveFileExW(temp.c_str(),cached.c_str(),MOVEFILE_REPLACE_EXISTING);
+                return frame;
+            }
+        }
+        if(n==0){
+            int ms=duration_ms(log);
+            if(!ms&&FAILED(result.error)&&!black_cache)return {};
+            if(ms>0){
+                times[1]=black_cache?ms/3:std::min(intro_ms,ms/3);
+                times[2]=ms/2;
+                times[3]=ms*4/5;
+            }
+        }
+    }
+    // A genuinely blank video keeps the UI placeholder, never a cached black tile.
+    return {};
 }
 }
 void start() {
@@ -76,6 +154,32 @@ void receive() {
 }
 HBITMAP get(int index){if(index<0||index>=int(g_app.count))return nullptr;auto& item=g_app.items[index];if(item.thumb){touch(item.path);return item.thumb;}request(item.path);return nullptr;}
 bool cache_tests(){if(queue||!g_app.items.empty())return false;auto closing=g_app.close_requested;g_app.close_requested=TRUE;request(L"late-shutdown-request.png");start();g_app.close_requested=closing;if(queue)return false;auto count=g_app.count;auto revision=g_app.thumbnail_revision;scope_exit restore([&]{for(auto& item:g_app.items)if(item.thumb)DeleteObject(item.thumb);g_app.items.clear();g_app.count=count;g_app.thumbnail_revision=revision;recent.clear();});for(int n=0;n<140;++n){Item item{};item.path=L"cache-fixture-"+std::to_wstring(n);item.thumb=CreateBitmap(1,1,1,32,nullptr);if(!item.thumb)return false;g_app.items.push_back(item);++g_app.count;if(!get(n))return false;}size_t held=0;for(auto& item:g_app.items)held+=item.thumb!=nullptr;return held==cache_limit&&!g_app.items.front().thumb&&g_app.items.back().thumb&&recent.size()==cache_limit;}
+bool video_cover_tests()try{
+    if(queue)return false;
+    auto root=std::filesystem::path(g_app.data)/L"cover-fixture";
+    if(!ensure_directory(root.c_str()))return false;
+    // This clip ends before the usual seek point. Its first two frames are black.
+    auto path=(root/L"短片 dark intro.mp4").wstring();
+    media::Control control;int runs=0;control.started=[&]{++runs;};control.timeout_ms=8000;
+    auto make=media::run({L"-f",L"lavfi",L"-i",L"color=black:size=160x90:rate=10",
+        L"-f",L"lavfi",L"-i",L"testsrc2=size=160x90:rate=10",L"-filter_complex",L"overlay=enable='gte(t,0.15)'",
+        L"-t",L"0.6",L"-an",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-f",L"mp4",path},root/L"make.log",control);
+    auto cached=cache_path(path);
+    if(FAILED(make.error)||cached.empty()||!ensure_directory(cached.parent_path().c_str()))return false;
+    auto cover=load(path,control);
+    if(!visible_frame(cover.get())||control.timeout_ms!=8000)return false;
+    auto old=media::run({L"-i",path,L"-frames:v",L"1",L"-update",L"1",L"-f",L"image2",L"-c:v",L"png",cached.wstring()},root/L"old.log",control);
+    unique_gdi<HBITMAP> first(image_thumbnail(cached.c_str(),400,225));
+    if(FAILED(old.error)||!first||visible_frame(first.get()))return false;
+    control.cancel=true;int before=runs;
+    if(load(path,control)||runs!=before)return false;
+    control.cancel=false;
+    auto repaired=load(path,control);
+    if(!visible_frame(repaired.get())||runs<=before||runs-before>4)return false;
+    before=runs;
+    auto warm=load(path,control);
+    return visible_frame(warm.get())&&runs==before;
+}catch(...){return false;}
 bool shutdown() {
     if(!queue) return true;{ std::lock_guard lock(queue->mutex);queue->stop=true;queue->control.cancel=true; }queue->changed.notify_all();if(!queue->done) return false;if(queue->thread.joinable()) queue->thread.join();queue.reset();recent.clear();failed.clear();return true;
 }

@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Light Block Desktop guide</title>
+  <meta name="description" content="Step-by-step help for wallpapers, icons, the Windows taskbar, screenshots, recording, notes and desktop tools.">
+  <link rel="icon" href="/media/icon.png">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/site.css">
+  <link rel="stylesheet" href="/guide/guide.css">
+  <script src="/guide/guide.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#manual">Skip to content</a>
+  <header>
+    <div class="nav wrap">
+      <a class="brand" href="/en/"><img src="/media/icon.png" alt="" width="34" height="34">Light Block Desktop</a>
+      <nav aria-label="Main navigation">
+        <a class="section-link" href="/en/">Website</a>
+        <a href="/en/#download">Download</a>
+        <div class="theme-controls" role="group" aria-label="Appearance">
+          <button class="theme-control" type="button" data-theme-toggle aria-label="Switch color theme" title="Switch color theme"><svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.1A8.7 8.7 0 0 1 9.9 3.5 8.7 8.7 0 1 0 20.5 14.1Z"/></svg><svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+          <button class="theme-control" type="button" data-theme-system aria-label="Use system theme" title="Use system theme" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></button>
+        </div>
+        <a class="lang" href="/guide/" lang="zh-CN">简体中文</a>
+      </nav>
+    </div>
+  </header>
+  <div class="wrap manual-layout">
+  <aside>
+    <div class="lookup">
+      <button id="menu" aria-expanded="false" aria-controls="chapters" hidden>Topics ☰</button>
+      <label><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="find" type="search" placeholder="Search the guide" aria-label="Search the guide" autocomplete="off" aria-controls="results"></label>
+    </div>
+    <nav id="chapters" aria-label="Guide topics">
+      <h2>Basics</h2>
+      <a href="#start"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8v10h-6v-7H9v7H3Z"/></svg>Getting started</a>
+      <h2>Desktop</h2>
+      <a href="#wallpaper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3z M3 16l5-5 4 4 3-3 6 6 M16 8h.01"/></svg>Wallpaper library</a>
+      <a href="#rotation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6 M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6"/></svg>Rotation and playback</a>
+      <a href="#organizer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"/></svg>Desktop organizer</a>
+      <a href="#appearance"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 10-7 1-4 6z M15 15l4 6"/></svg>Taskbar and pointer</a>
+      <h2>Capture</h2>
+      <a href="#capture"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4 M7 8h10v8H7z"/></svg>Capture and OCR</a>
+      <a href="#pins"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8l-1 7 4 4H5l4-4z M12 14v7"/></svg>Pins and long captures</a>
+      <a href="#recording"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h12v12H3z M15 10l6-3v10l-6-3"/></svg>Recording and media</a>
+      <h2>Tools</h2>
+      <a href="#notes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h16v12l-6 6H4z M14 21v-6h6 M8 8h8 M8 12h4"/></svg>Notes and focus</a>
+      <a href="#tools"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z M3 10h18"/></svg>Launcher and files</a>
+      <a href="#clipboard"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H5v16h14V5h-4 M9 3h6v4H9z M8 12h8 M8 16h5"/></svg>Clipboard and privacy</a>
+      <h2>Reference</h2>
+      <a href="#shortcuts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h20v14H2z M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg>Shortcut reference</a>
+      <a href="#settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v15H4z M8 5v6h8V5 M8 20v-5h8v5"/></svg>Backup and updates</a>
+      <a href="#help"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 .01 0 M9 9a3 3 0 1 1 4 3c-1 1-1 1-1 2 M12 17h.01"/></svg>Troubleshooting</a>
+    </nav>
+  </aside>
+  <main id="manual" tabindex="-1">
+    <div id="results" hidden><h1 aria-live="polite"></h1><div></div></div>
+    <article id="start">
+      <div class="chapter-head"><h1>Light Block Desktop guide</h1>
+        <p>Set your first wallpaper, organize your desktop and capture what matters.</p><a href="#install">Get started ↓</a></div>
+      <section id="install">
+        <h2><a href="#install">Install and open the app</a></h2>
+        <ol>
+          <li>On a Windows 10 or 11 x64 PC, <a href="/en/#download">download Setup</a> or search for “轻块桌面-LightBlock” in Microsoft Store. If already installed, keep the same update channel.</li>
+          <li>Run Setup and follow the prompts. For the portable version, extract the entire ZIP to a permanent folder and run 轻块桌面.exe. Keep all included files together.</li>
+          <li>Under Wallpapers, select a built-in picture, choose Fill and click Apply to desktop. To see the whole image instead, choose Fit and apply again.</li>
+        </ol>
+        <p class="note">Try a built-in picture first. Restoring the system wallpaper from wallpaper settings also stops rotation.</p>
+      </section>
+      <section id="everyday">
+        <h2><a href="#everyday">Settings and the system tray</a></h2>
+        <ol>
+          <li>Use the sun or moon at the top right to change the theme. The language button switches between English and Simplified Chinese.</li>
+          <li>Open Settings and search for “startup” or “organizer”. Select a result to jump to the control. Changes save automatically.</li>
+          <li>Closing the window keeps the tray service running. Open the hidden icons at the right of the taskbar and right-click the app icon to reopen settings or exit.</li>
+        </ol>
+      </section>
+      <section id="choose">
+        <h2><a href="#choose">What would you like to do next?</a></h2>
+        <p class="jump"><a href="#organizer">Organize icons</a> · <a href="#rotation">Rotate wallpapers</a> · <a href="#pins">Pin a screenshot</a> · <a href="#recording">Record with audio</a> · <a href="#shortcuts">See shortcuts</a></p>
+      </section>
+    </article>
+    <article id="wallpaper">
+      <div class="chapter-head"><h1>Set your wallpaper</h1>
+        <p>Add photos, GIFs or videos from your PC or the online library. Preview before applying.</p></div>
+      <section id="local">
+        <h2><a href="#local">Import, preview and choose a display</a></h2>
+        <ol>
+          <li>Open Wallpapers → Local and use Import wallpapers to select one or several files, or drag files in. Check the import details for each result.</li>
+          <li>Select a card to preview it above the library. For video, press Play preview. Fill may crop edges, Fit may leave bars and Stretch can distort the image.</li>
+          <li>For GIFs and videos, choose the target display for motion wallpapers, then apply. Leave the preview to check the desktop.</li>
+        </ol>
+        <figure><a href="/media/wallpaper-en-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/wallpaper-en-light.webp" data-theme-image="/media/wallpaper-en" alt="Local wallpaper preview and controls" loading="lazy"><figcaption>Local wallpaper preview and controls · View full size ↗</figcaption></a></figure>
+      </section>
+      <section id="online">
+        <h2><a href="#online">Preview and download online</a></h2>
+        <ol>
+          <li>Open Online wallpapers and filter by image, GIF or video. Select a work to see the creator, license and original source.</li>
+          <li>Start the preview and let it load, then download the original. Once verification finishes and the item shows as downloaded, select it in the local library and apply.</li>
+          <li>Check the queue if progress stalls. Make sure the source is reachable, then retry failed items. Downloaded files remain available offline.</li>
+        </ol>
+      </section>
+      <section id="compress">
+        <h2><a href="#compress">Manage files and compress videos</a></h2>
+        <ol>
+          <li>Right-click a wallpaper to rename its library entry, open its location or add it to a collection.</li>
+          <li>For lighter playback, right-click a supported item and compress it as a copy. Return to All and compare the copy with the original for detail, motion and sound.</li>
+        </ol>
+        <p class="note">Compression can reduce quality. Keep a separate original before replacing or deleting a library item. Built-in wallpapers can be hidden.</p>
+      </section>
+    </article>
+    <article id="rotation">
+      <div class="chapter-head"><h1>Rotate your wallpapers</h1>
+        <p>Use separate day and night libraries or shuffle a selection of favorites.</p></div>
+      <section id="album">
+        <h2><a href="#album">Start with a collection</a></h2>
+        <ol>
+          <li>Right-click a local wallpaper to mark it as a favorite or add it to a collection. Use All collections to view favorites, recent items and your collections.</li>
+          <li>Select a collection and choose to rotate it. Alternatively, open Auto rotation and pick individual wallpapers from the library.</li>
+          <li>Choose sequential or random playback and set the interval. Highlight any combination of images, GIFs and videos. Switch now to check the selection, then finish.</li>
+        </ol>
+      </section>
+      <section id="day-night">
+        <h2><a href="#day-night">Day and night</a></h2>
+        <ol>
+          <li>Choose Day and night and set the two start times, for example 07:00 and 19:00.</li>
+          <li>Choose a library for each period. Each needs at least one matching item. To stop rotation alone, switch playback mode to Off.</li>
+        </ol>
+      </section>
+      <section id="performance">
+        <h2><a href="#performance">Save power and control sound</a></h2>
+        <ol>
+          <li>Find Performance mode in Settings. Choose power saving, balanced or high quality. On a laptop, enable pause on battery, fullscreen or complete desktop coverage.</li>
+          <li>Video sound starts muted. Enable it on the wallpaper page and confirm. If playback stutters, mute it and try a <a href="#compress">compressed copy</a>.</li>
+        </ol>
+      </section>
+    </article>
+    <article id="organizer">
+      <div class="chapter-head"><h1>Organize desktop icons</h1>
+        <p>Keep frequently used items within reach and find the rest by search or group.</p></div>
+      <section id="shelf">
+        <h2><a href="#shelf">Enable and search the organizer</a></h2>
+        <ol>
+          <li>Open Appearance → Desktop organizer. Choose the monitor and shelf position. Use the size slider and adjust the color and opacity of the shelf and icon backgrounds separately.</li>
+          <li>Click the magnifier and type a filename, group or pinyin initials. Select a result with the arrow keys and press Enter. Edit or clear the query if there are no matches.</li>
+          <li>Right-click an icon for file actions and properties. Use the restore action to return it to the desktop. Deleting a file affects the actual file.</li>
+        </ol>
+        <figure><a href="/media/organizer-en-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/organizer-en-light.webp" data-theme-image="/media/organizer-en" alt="Desktop icons in the organizer" loading="lazy"><figcaption>Desktop icons in the organizer · View full size ↗</figcaption></a></figure>
+      </section>
+      <section id="groups">
+        <h2><a href="#groups">Groups and rule previews</a></h2>
+        <ol>
+          <li>Switch sorting to Groups. Add, name and color groups in group management. Assign an item from its menu or drag selected items to a group.</li>
+          <li>Set rules by name, type or modification time. Preview matches before applying, and undo misclassifications. Deleting a group keeps its files.</li>
+        </ol>
+      </section>
+      <section id="new-files">
+        <h2><a href="#new-files">When are new items collected?</a></h2>
+        <ol>
+          <li>Enable automatic collection, set the delay and specify any exclusions. New items stay visible temporarily. Hover over the notice and click to collect immediately.</li>
+          <li>To organize manually, disable auto collection and right-click a new item to assign it to the shelf or a group. If an icon is missing, right-click the shelf background to resync.</li>
+        </ol>
+      </section>
+    </article>
+    <article id="appearance">
+      <div class="chapter-head"><h1>Customize the taskbar and pointer</h1>
+        <p>Set up the taskbar, cursor and particles independently, then save the combination as a preset.</p></div>
+      <section id="taskbar">
+        <h2><a href="#taskbar">Use the full display</a></h2>
+        <ol>
+          <li>On compatible Windows 11 PCs, open Appearance → Native taskbar. Adjust corner radius, color and background opacity.</li>
+          <li>Enable the option to let other windows fill the screen before changing auto-hide. Turn on both to reclaim the bottom edge, then move the pointer there to reveal the taskbar. Turn auto-hide off to keep it visible.</li>
+          <li>Set foreground app preferences to keep the bar visible or favor hiding it. If tray icons disappear, <a href="#repair">restore the taskbar</a>.</li>
+        </ol>
+      </section>
+      <section id="cursor">
+        <h2><a href="#cursor">Choose a cursor and particles</a></h2>
+        <ol>
+          <li>In Mouse and pointer, preview Stream, Outline or Pixel. Adjust size and color. Choose System to restore the default cursor.</li>
+          <li>Enable particles and try Dots, Fall or Contour glow. Set the effect color separately. Turn off particles alone for a quieter desktop.</li>
+        </ol>
+        <figure><a href="/media/cursor-glow-en-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/cursor-glow-en-light.webp" data-theme-image="/media/cursor-glow-en" alt="Cursor preview with contour glow" loading="lazy"><figcaption>Cursor preview with contour glow · View full size ↗</figcaption></a></figure>
+      </section>
+      <section id="presets">
+        <h2><a href="#presets">Save a preset</a></h2>
+        <ol>
+          <li>In Appearance, open preset management and save your current style with a recognizable name.</li>
+          <li>Select the preset again to apply shelf, taskbar, cursor and particle settings. <a href="#backup">Back up your profile</a> separately for a wider restore.</li>
+        </ol>
+      </section>
+    </article>
+    <article id="capture">
+      <div class="chapter-head"><h1>Capture, annotate and redact</h1>
+        <p>Explain a problem with a marked-up screenshot or extract text from an image.</p></div>
+      <section id="screenshot">
+        <h2><a href="#screenshot">Select an area and save</a></h2>
+        <ol>
+          <li>Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd> or start a capture from Capture. Point to a window for automatic selection or drag a rectangle.</li>
+          <li>Drag the edges to refine the area. Choose the current screen for a full display or reselect to start over.</li>
+          <li>Copy with <kbd>Ctrl</kbd> + <kbd>C</kbd> and paste into a chat with <kbd>Ctrl</kbd> + <kbd>V</kbd>. Save a PNG with <kbd>Ctrl</kbd> + <kbd>S</kbd> or <a href="#pins">pin the image</a> with the pushpin.</li>
+        </ol>
+        <figure><a href="/media/capture-en-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/capture-en-light.webp" data-theme-image="/media/capture-en" alt="Annotation and output controls below a selection" loading="lazy"><figcaption>Annotation and output controls below a selection · View full size ↗</figcaption></a></figure>
+      </section>
+      <section id="draw">
+        <h2><a href="#draw">Arrows, text and precise edits</a></h2>
+        <ol>
+          <li>Use the pencil for freehand strokes. Open the line menu to select an arrow. Pick a custom color from the color wheel or adjust the corner radius of a rectangle.</li>
+          <li>With Text selected, click an empty spot and type. Drag finished text to move it or double-click to edit. Nudge a selected annotation with the arrow keys.</li>
+          <li>Drag the eraser across annotations and scroll to change its size. Undo with <kbd>Ctrl</kbd> + <kbd>Z</kbd> and redo with <kbd>Ctrl</kbd> + <kbd>Y</kbd>. The original image remains intact.</li>
+        </ol>
+      </section>
+      <section id="ocr">
+        <h2><a href="#ocr">Read text, QR codes and sensitive details</a></h2>
+        <ol>
+          <li>Press <kbd>Ctrl</kbd> + <kbd>R</kbd> with a clear area selected to run local recognition. Check the result before copying. If a language is missing, check its Windows OCR component.</li>
+          <li>Use Mosaic for a rounded selection or brush strokes. Smart redaction looks for phone numbers, emails and Chinese ID numbers. Review the matches, select the relevant ones and mask them.</li>
+        </ol>
+        <p class="note">Recognition may miss private details. Zoom in to check the full image, including names, faces and QR codes. Cover sensitive areas with solid fills when needed.</p>
+      </section>
+    </article>
+    <article id="pins">
+      <div class="chapter-head"><h1>Keep a capture in view</h1>
+        <p>Pin a reference above your windows, adjust its size and opacity or keep editing.</p></div>
+      <section id="pin">
+        <h2><a href="#pin">Try the pin controls</a></h2>
+        <ol>
+          <li>Click the pushpin after selecting an area. Drag the pin to move it. Roll the wheel to zoom around the pointer.</li>
+          <li>Hold <kbd>Ctrl</kbd> and scroll to adjust opacity in 5% steps between 25% and 100%. Right-click and choose Restore opacity to reset it.</li>
+        </ol>
+        <div id="practice" hidden>
+          <div id="canvas"><img alt="Practice pin" draggable="false" src="/media/wallpapers/night-drive.webp"></div>
+          <div class="sliders"><label>Zoom <input type="range" id="zoom" min="40" max="180" step="1" value="100"><output for="zoom">100%</output></label><label>Opacity <input type="range" id="opacity" min="25" max="100" step="5" value="100"><output for="opacity">100%</output></label><button type="button">Reset</button></div>
+        </div>
+      </section>
+      <section id="edit-pin">
+        <h2><a href="#edit-pin">Edit in place and close</a></h2>
+        <ol>
+          <li>Right-click a pin and choose Edit to reopen the tools. On a regular pin, the wheel now resizes annotations and <kbd>Shift</kbd> plus the wheel zooms the pin.</li>
+          <li>Confirm a crop with <kbd>Enter</kbd> or cancel with <kbd>Esc</kbd>. Right-click and finish editing to keep the pin. The menu also lets you hide the border, copy, save or close.</li>
+        </ol>
+      </section>
+      <section id="scroll">
+        <h2><a href="#scroll">Stitch a scrolling page</a></h2>
+        <ol>
+          <li>Select the page content, excluding fixed headers and floating buttons where possible. Start a scrolling capture. Scroll down gradually inside the frame and watch the thumbnail grow.</li>
+          <li>After switching pages, wait for the content to settle and capture the next screen. Overlaps are joined automatically and distinct pages are appended. Undo a bad join and try a smaller scroll.</li>
+          <li>Finish to create a pin. Hold <kbd>Shift</kbd> and scroll to browse it. Use <kbd>Home</kbd> and <kbd>End</kbd> for the ends. The wheel alone zooms. Copy or save the whole capture.</li>
+        </ol>
+      </section>
+    </article>
+    <article id="recording">
+      <div class="chapter-head"><h1>Record and edit video</h1>
+        <p>Make a short test recording and check both the picture and sound before a longer session.</p></div>
+      <section id="record">
+        <h2><a href="#record">Record desktop and microphone audio</a></h2>
+        <ol>
+          <li>Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd>, select a region and click the video camera. Choose system audio, the microphone or both. Check the levels and estimated remaining time.</li>
+          <li>To change devices, use the encoding and audio section of Capture. Choose output and input devices, adjust volume and noise gate, and set the hardware encoding preference.</li>
+          <li>Click Start before demonstrating. Stop recording, wait for audio processing, then listen in preview. Muting preview does not remove exported audio.</li>
+        </ol>
+        <figure><a href="/media/recording-en-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/recording-en-light.webp" data-theme-image="/media/recording-en" alt="Recording area and controls" loading="lazy"><figcaption>Recording area and controls · View full size ↗</figcaption></a></figure>
+      </section>
+      <section id="trim">
+        <h2><a href="#trim">Trim and export a GIF or video</a></h2>
+        <ol>
+          <li>Click the timeline to seek. Press Space to play or pause. Drag the two trim handles and fine-tune the selected handle with the arrow keys. Crop separately to restrict the visible area.</li>
+          <li>Add pen strokes or highlights. Pin playback to watch in a floating window. Return to editing, choose format, quality and frame rate, then press <kbd>Ctrl</kbd> + <kbd>S</kbd>.</li>
+        </ol>
+        <p class="note">Choose MP4 for sharing. GIF is silent and limited to 256 colors. Reduce duration, width and frame rate to save space. Lossless MKV preserves detail but needs more space.</p>
+      </section>
+      <section id="drafts">
+        <h2><a href="#drafts">Resume drafts or recover interrupted recordings</a></h2>
+        <ol>
+          <li>Open Capture → Media studio → Drafts. Select a recording and resume editing. Keep the original recording in place or the draft may no longer open.</li>
+          <li>After an interruption, inspect working files. Try recovering the recording and export usable footage before cleaning up. Damaged recordings may be unrecoverable.</li>
+          <li>For an existing video or GIF, choose a source in Media studio, trim and crop it, then export a new file.</li>
+        </ol>
+      </section>
+    </article>
+    <article id="notes">
+      <div class="chapter-head"><h1>Turn a note into a finished task</h1>
+        <p>Keep reminders on your desktop, split work into steps and set aside time to focus.</p></div>
+      <section id="sticky">
+        <h2><a href="#sticky">Create a desktop note</a></h2>
+        <ol>
+          <li>Open Tools → Notes and tasks. Create a note, enter a title and text, choose a color and pin it to the desktop. The installer may also offer a desktop menu entry under Show more options.</li>
+          <li>Drag the title to move the note or an edge to resize it. Scroll over the text to read a long note. Search by title or content in the notes list.</li>
+        </ol>
+        <figure><a href="/media/notes-en-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/notes-en-light.webp" data-theme-image="/media/notes-en" alt="Desktop notes and editing" loading="lazy"><figcaption>Desktop notes and editing · View full size ↗</figcaption></a></figure>
+      </section>
+      <section id="focus">
+        <h2><a href="#focus">Checklists, focus and reminders</a></h2>
+        <ol>
+          <li>Open a checklist and add tasks one at a time. Start a focus session for a task and choose a duration. For an independent timer, use Tools → Focus and workspaces.</li>
+          <li>Set a due reminder or snooze it. Keep the app running in the tray. Mark finished tasks complete or archive them, and use the list filters to find them again.</li>
+        </ol>
+      </section>
+    </article>
+    <article id="tools">
+      <div class="chapter-head"><h1>Launch apps and organize files</h1>
+        <p>Use short keywords to launch apps or check every proposed change before a batch rename.</p></div>
+      <section id="launch">
+        <h2><a href="#launch">Find apps and calculate</a></h2>
+        <ol>
+          <li>Go to Tools → Quick launcher. Search desktop and Start menu items by name or pinyin initials. Give frequent items aliases or keywords, then open a result.</li>
+          <li>Type 12*(3+4) to see 84. Press <kbd>Esc</kbd> or go back to Tools. To open the launcher from another app, enable <a href="#shortcuts">tool shortcuts</a>.</li>
+        </ol>
+      </section>
+      <section id="files">
+        <h2><a href="#files">Preview files and rename in batches</a></h2>
+        <ol>
+          <li>Open Tools → File workbench. Choose a folder and inspect the target files. Use file digests to compare contents.</li>
+          <li>Select the files, set the rule and check the old names, proposed names and conflicts. Test a few copies first. Apply the batch and save frequent rules as presets.</li>
+        </ol>
+        <p class="note">This changes names on disk. To undo, return to the workbench before moving, deleting or renaming those files again.</p>
+      </section>
+    </article>
+    <article id="clipboard">
+      <div class="chapter-head"><h1>Reuse copied content</h1>
+        <p>You can copy and paste screenshots without turning on history.</p></div>
+      <section id="history">
+        <h2><a href="#history">Record, find and paste</a></h2>
+        <ol>
+          <li>Open Tools → Clipboard history. Automatic recording starts off. Enable local history if you want to keep future copies.</li>
+          <li>Copy some text or an image, search and preview it in the list, then copy the entry. Switch to the destination and press <kbd>Ctrl</kbd> + <kbd>V</kbd>. Pin frequently used entries.</li>
+          <li>To edit the current image, open Capture and choose Edit clipboard image. Annotate it, then copy or save the result.</li>
+        </ol>
+      </section>
+      <section id="privacy">
+        <h2><a href="#privacy">Exclude apps and clean up</a></h2>
+        <ol>
+          <li>In Settings → Clipboard privacy, exclude specific apps. Strict privacy skips items with an unknown source. Before handling sensitive material, pause recording for 15 minutes or turn it off.</li>
+          <li>Set a history limit and retention period. Review search results before deletion. Clearing unpinned items keeps pinned entries, so check those separately.</li>
+        </ol>
+        <p class="note">These controls apply only to this app. Review Windows clipboard history and any other clipboard managers separately.</p>
+      </section>
+    </article>
+    <article id="shortcuts">
+      <div class="chapter-head"><h1>Shortcut reference</h1>
+        <p>Customize the capture shortcut in Capture. Enable other global shortcuts in Settings → Tool preferences.</p></div>
+      <section id="global">
+        <h2><a href="#global">Global controls</a></h2>
+        <dl>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd></dt><dd>Start a capture, by default</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>R</kbd></dt><dd>Start or stop recording</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd></dt><dd>Open the launcher</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd></dt><dd>Open clipboard history</dd></div>
+        </dl>
+      </section>
+      <section id="editing">
+        <h2><a href="#editing">Screenshots and annotations</a></h2>
+        <dl>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>S</kbd></dt><dd>Copy / save</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>R</kbd></dt><dd>Read text and QR codes</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + <kbd>Z</kbd> / <kbd>Ctrl</kbd> + <kbd>Y</kbd></dt><dd>Undo / redo</dd></div>
+          <div><dt><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></dt><dd>Nudge a selected annotation</dd></div>
+          <div><dt><kbd>Enter</kbd> / <kbd>Esc</kbd></dt><dd>Confirm / cancel crop</dd></div>
+        </dl>
+      </section>
+      <section id="mouse">
+        <h2><a href="#mouse">Pinned screenshots</a></h2>
+        <dl>
+          <div><dt>Wheel</dt><dd>Zoom around the pointer</dd></div>
+          <div><dt><kbd>Ctrl</kbd> + Wheel</dt><dd>Scroll to adjust opacity</dd></div>
+          <div><dt><kbd>Shift</kbd> + Wheel</dt><dd>Scroll a long pin or zoom a regular pin while editing</dd></div>
+          <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>Go to the top / bottom of a long capture</dd></div>
+          <div><dt><kbd>Page Up</kbd> / <kbd>Page Down</kbd></dt><dd>Move up or down a page</dd></div>
+        </dl>
+        <p class="note">If a shortcut is taken, check other capture apps. Try a combination with Ctrl, Alt or Win. Avoid F12 and the tool shortcuts above.</p>
+      </section>
+    </article>
+    <article id="settings">
+      <div class="chapter-head"><h1>Manage your local data</h1>
+        <p>Back up before moving or updating. Check original recordings and wallpapers before freeing space.</p></div>
+      <section id="backup">
+        <h2><a href="#backup">Back up or restore settings</a></h2>
+        <ol>
+          <li>Go to Settings → Backup and restore, check the latest backup and export a copy to a safe location.</li>
+          <li>Import the backup, review the validation and restore preview, then confirm. Exit through the tray and restart when prompted.</li>
+        </ol>
+        <p class="note">A settings backup cannot replace a file backup. Keep separate copies of wallpaper originals, source recordings and exports.</p>
+      </section>
+      <section id="storage">
+        <h2><a href="#storage">Free up space</a></h2>
+        <ol>
+          <li>Open storage and cleanup in Settings. Review usage and set a cache budget and retention period. Start with preview caches, covers or expired temporary files.</li>
+          <li>Review recording files individually in <a href="#drafts">Media studio</a>. Check exports and drafts before deleting any source.</li>
+        </ol>
+      </section>
+      <section id="update">
+        <h2><a href="#update">Check your version and update</a></h2>
+        <ol>
+          <li>See your installed version and release notes in About. For a website installation, check for updates in the main window and wait for verification and Setup.</li>
+          <li>For a Microsoft Store installation, check for updates in the Store library or downloads. Store availability may lag behind the website. For a portable installation, exit and back up before extracting the full new package.</li>
+        </ol>
+      </section>
+    </article>
+    <article id="help">
+      <div class="chapter-head"><h1>Troubleshooting</h1>
+        <p>Start with the affected feature. Restoring only the taskbar lets you keep other customizations.</p></div>
+      <section id="repair">
+        <h2><a href="#repair">Missing taskbar or desktop icons</a></h2>
+        <ol>
+          <li>Move the pointer to the bottom edge. If the bar returns, check <a href="#taskbar">auto-hide and app rules</a>. Otherwise use the diagnostics section in Settings to restore just the system taskbar.</li>
+          <li>For missing icons, clear the organizer search, resync or disable the shelf to inspect the desktop. On multiple displays check which monitor hosts the organizer.</li>
+          <li>For a full reset, use Settings → Restore system desktop. Check the confirmation first. This affects the organizer, taskbar, pointer and wallpaper.</li>
+        </ol>
+      </section>
+      <section id="playback">
+        <h2><a href="#playback">Why did my wallpaper stop?</a></h2>
+        <ol>
+          <li>Check fullscreen, battery and desktop visibility settings. Return to the desktop, check the display and <a href="#performance">performance mode</a>, then resume playback.</li>
+          <li>If only one item fails, open its location and check that it is readable. Finish downloading online media before applying it from your local library.</li>
+        </ol>
+      </section>
+      <section id="trouble-record">
+        <h2><a href="#trouble-record">Silent recordings or failed exports</a></h2>
+        <ol>
+          <li>Check whether preview is muted. Verify the devices before recording and check Windows microphone access. Test a short MP4. GIF has no audio.</li>
+          <li>Check free space. If recording components are missing, reinstall or extract the complete official package. Keep existing working files.</li>
+        </ol>
+      </section>
+      <section id="report">
+        <h2><a href="#report">Get more help</a></h2>
+        <ol>
+          <li>Review errors in Settings → Diagnostics and export a redacted report. Locate the runtime log from About.</li>
+          <li>Review reports, paths and screenshots for private information. On the <a href="https://github.com/GalokPeng/light-block-desktop/issues">issue tracker</a>, include your app and Windows versions, steps to reproduce and what happened.</li>
+        </ol>
+      </section>
+    </article>
+    <nav id="pager" aria-label="Adjacent topics"></nav>
+    <p class="feedback">Need more help? <a href="https://github.com/GalokPeng/light-block-desktop/issues">Report an issue ↗</a></p>
+  </main>
+  </div>
+</body>
+</html>

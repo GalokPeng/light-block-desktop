@@ -118,9 +118,9 @@ bool snapshots(QString const& directory) {
                     }
                     QTimer::singleShot(50,this,[&]{
                         auto picker=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!picker)return;
-                        auto list=picker->findChild<QListWidget*>("rotationGallery");
-                        if(list&&list->count()>1){
-                            list->item(0)->setCheckState(Qt::Checked);gallery=true;
+                        auto list=picker->findChild<QListView*>("rotationGallery");
+                        if(list&&list->model()->rowCount()>1){
+                            auto m=list->model();gallery=m->setData(m->index(0,0),Qt::Checked,Qt::CheckStateRole)&&m->index(0,0).data(Qt::CheckStateRole).toInt()==Qt::Checked;
                             picker->grab().save(directory+"/gallery.png");
                         }
                         picker->accept();
@@ -143,7 +143,23 @@ bool snapshots(QString const& directory) {
                 report["conversion_locked_source_waits"]=releasePending;check=check&&releasePending;
                 QElapsedTimer elapsed;elapsed.start();
                 while(check&&plus::backend()->retire(w(old),0)==0&&elapsed.elapsed()<10000){qApp->processEvents();QThread::msleep(12);}
-                check=check&&plus::backend()->retire(w(old),1)==1;refresh_state();check=check&&!QFileInfo::exists(old)&&hasCopy()<0&&selected_>=0&&items_[selected_].path==dest&&items_[selected_].kind==0;
+                auto from=plus::assetId(old),to=plus::assetId(dest);
+                QJsonObject links{{"*",from},{"~",from},{"+one",from},{"+two",from}};
+                auto prefs=plus::read();prefs["albumLink"]="+one";
+                for(auto key:{"rotationSet","daySet","nightSet"})prefs[key]=from;
+                check=check&&sets::save(this,"albums",links)&&plus::save(prefs);
+                bool rollback=false;
+                auto runConversion=[&](bool commit){
+                    return plus::commitConversion(old,dest,"Fixture","Fixture","Fixture",true,1,rollback,
+                        [&](int phase){return commit?plus::backend()->retire(w(old),phase):-1;});
+                };
+                check=check&&!runConversion(false)&&rollback&&sets::read("albums")==links&&plus::read()==prefs&&QFileInfo::exists(old);
+                check=check&&runConversion(true);
+                albumsData_=sets::read("albums");
+                for(auto k:links.keys())check=check&&albumsData_.value(k)==to;
+                for(auto key:{"rotationSet","daySet","nightSet"})check=check&&plus::read().value(key)==to;
+                report["album_replacement_rollback_and_commit"]=check;
+                refresh_state();check=check&&!QFileInfo::exists(old)&&hasCopy()<0&&selected_>=0&&items_[selected_].path==dest&&items_[selected_].kind==0;
             }
         }
         if(testMode=="replace"&&check){
@@ -213,6 +229,40 @@ bool snapshots(QString const& directory) {
     if(items_.size()>5) { select(5);preview_->host->show();preview_->play->hide();suspend_preview();bool reset=preview_->host->isHidden()&&!preview_->play->isHidden();report["hidden_preview_restores_play_action"]=reset;ok=reset&&ok;select(0); }
     auto focusPage=new FocusPage;focusPage->resize(880,610);focusPage->ensurePolished();focusPage->layout()->activate();bool focus=focusPage->fixture_tests(directory);delete focusPage;report["focus_ui"]=focus;ok=focus&&ok;
     auto filePage=new FileWorkbench;bool files=filePage->fixture_tests(directory);delete filePage;report["file_previews"]=files;ok=files&&ok;
+    {
+        bool scalable=true;QJsonArray timings;
+        for(int count:{100,1000,10000}){
+            plus::RotationModel model;QElapsedTimer timer;timer.start();
+            for(int i=0;i<count;++i)model.add(QString::number(i),"C:/Demo/"+QString::number(i)+".jpg",i,i%3,{});
+            QSortFilterProxyModel proxy;proxy.setSourceModel(&model);proxy.setDynamicSortFilter(false);
+            auto build=timer.nsecsElapsed()/1000;timer.restart();
+            proxy.setFilterFixedString(QString::number(count-1));scalable&=proxy.rowCount()==1;
+            auto search=timer.nsecsElapsed()/1000;timer.restart();
+            scalable&=proxy.setData(proxy.index(0,0),Qt::Checked,Qt::CheckStateRole)&&model.total()==1;
+            auto check=timer.nsecsElapsed()/1000;
+            proxy.setFilterFixedString("");scalable&=proxy.rowCount()==count&&model.files().size()==1;
+            model.clearSelection();scalable&=model.total()==0;
+            timings.append(QJsonObject{{"items",count},{"build_us",int(build)},{"search_us",int(search)},{"toggle_us",int(check)}});
+        }
+        report["rotation_costs"]=timings;report["rotation_model"]=scalable;ok=scalable&&ok;
+        auto old=plus::assetId("test.png"),next=plus::assetId("new.jpg");
+        QJsonObject original{{"*",old},{"~",old+"\n"+next},{"+one",old},{"+two",old}};
+        auto moved=plus::relinkAlbums(original,old,next);bool relink=original["*"].toString()==old;
+        for(auto key:original.keys())relink&=moved[key].toString()==next;
+        report["album_relink"]=relink;ok=relink&&ok;
+        bool scoped=true;
+        for(int page:{1,2,3,4,5,0}){
+            navigate(page);update_context();
+            if(page&&status_->text().contains("选择壁纸"))scoped&=status_->isHidden();
+        }
+        auto prior=selected_;
+        for(int n=0;n<items_.size();++n){
+            selected_=n;update_context();scoped&=(monitor_->isHidden()==(items_[n].kind==0));
+            if(n>=10)break;
+        }
+        selected_=prior;update_context();report["wallpaper_scoped_controls"]=scoped;ok=scoped&&ok;
+    }
+    navigate(1);
     bool backup_ok=backup::fixture_tests();report["backup_roundtrip_reject_traversal_and_rollback"]=backup_ok;ok=backup_ok&&ok;
     auto title=pages_->widget(5)->findChild<QToolButton*>("releaseHistory");
     bool history=title&&title->isChecked();
@@ -230,13 +280,33 @@ bool snapshots(QString const& directory) {
         bool valid=n==21&&apiLook(look,n,1)==1;
         look[1]=999;valid=valid&&apiLook(look,n,1)==0;report["appearance_schema_and_reject_invalid"]=valid;ok=valid&&ok;
         auto restoreAlbum=albumsData_;auto prior=plus::read();
+        // A replacement test may have already favorited this asset.
+        albumsData_.remove("*");albumsData_.remove("+qa");
+        bool isolated=sets::save(this,"albums",albumsData_);
         auto id=plus::assetId(items_.first().path);
         auto linked=prior;linked["rotation"]=0;linked["albumLink"]="+qa";linked["rotationSet"]="";plus::save(linked,718);
         change_album("+qa",id);
-        bool playlist=sets::read("albums").value("+qa").toString()==id&&plus::read()["rotationSet"].toString()==id;
-        change_album("+qa",id);playlist=playlist&&!plus::read().contains("albumLink")&&plus::read()["rotationSet"].toString().isEmpty();
+        bool playlist=isolated&&sets::read("albums").value("+qa").toString()==id&&plus::read()["rotationSet"].toString()==id;
+        auto daily=plus::read();daily["rotation"]=3;daily["daySet"]=id;daily["nightSet"]="@1111111111111111";plus::save(daily,717);
+        change_album("+qa",id);
+        bool preserved=plus::read()["rotation"].toInt()==3&&plus::read()["daySet"]==id;
+        report["day_night_independent_from_album"]=preserved;ok=ok&&preserved;
+        playlist=playlist&&!plus::read().contains("albumLink")&&plus::read()["rotationSet"].toString().isEmpty();
         change_album("*",id);album_="*";cards();playlist=playlist&&local_grid_->model()->rowCount()==1;album_.clear();
+        auto source=items_.first().path;
+        auto prefs=plus::read();prefs["wallpaperNames"]=QJsonObject{{plus::nameKey(source),"fixture"}};
+        prefs["rotationSet"]=id;prefs["albumLink"]="*";plus::save(prefs,717);
+        auto data=albumsData_;data["~"]=id;data["+qa"]=id;sets::save(this,"albums",data);
+        bool erased=forget_wallpaper(source)==2;auto now=plus::read();
+        erased=erased&&now["rotation"].toInt()==3&&now["daySetEmpty"].toInt()==1&&now["nightSet"].toString()=="@1111111111111111"
+            &&now["rotationSetEmpty"].toInt()==1&&!now.contains("albumLink")&&now["wallpaperNames"].toObject().isEmpty();
+        for(auto key:{"*","~","+qa"})erased=erased&&sets::read("albums").value(key).toString().isEmpty();
+        report["deleted_wallpaper_no_dangling_references"]=erased;ok=ok&&erased;
         albumsData_=restoreAlbum;sets::save(this,"albums",albumsData_);cards();plus::save(prior,718);
+        auto query=search_->text();search_->setText("__never_matches_any_local_wallpaper__");refresh_state();
+        bool empty=selected_==-1&&!apply_wallpaper_->isEnabled()&&preview_->title.isEmpty()&&!emptyLibrary_->isHidden();
+        search_->setText(query);cards();empty=empty&&local_grid_->contains_index(selected_)&&emptyLibrary_->isHidden();
+        report["filtered_library_clears_stale_selection"]=empty;ok=ok&&empty;
         report["favorites_and_live_album_rotation"]=playlist;ok=playlist&&ok;
         QJsonObject patterns{{"Batch","{n:03}-{name}{ext}"}};
         bool presets=sets::save(this,"rename-presets",patterns)&&sets::read("rename-presets")==patterns;
@@ -287,6 +357,7 @@ bool snapshots(QString const& directory) {
     // a theme switch, exercise geometry and glyph coverage rather than just hashes.
     bool originalEnglish=state.english,originalDark=state.dark,chrome=true,titles=true,glyphs=true,sections=true,discrete=true,rowsAligned=true;QJsonArray variants;
     auto checkRows=[&](QWidget* page){qApp->processEvents(QEventLoop::ExcludeUserInputEvents);for(auto frame:page->findChildren<QFrame*>())if(auto row=dynamic_cast<SettingsRow*>(frame);row&&row->isVisibleTo(page)){auto name=row->name;auto value=row->value;auto labelRect=QRect(name->mapTo(row,QPoint()),name->size());auto valueRect=QRect(value->mapTo(row,QPoint()),value->size());rowsAligned=rowsAligned&&row->minimumHeight()>=64&&labelRect.right()<valueRect.left()&&valueRect.right()<row->width();}};
+    bool aboutLinks=true;
     for(bool english:{false,true})for(bool dark:{true,false}){
         if(bool(state.english)!=english){api.action(602);refresh_state();}
         if(bool(state.dark)!=dark){api.action(601);refresh_state();}
@@ -297,10 +368,20 @@ bool snapshots(QString const& directory) {
         auto sizeSlider=qobject_cast<QSlider*>(fields_[8]->property("slider").value<QObject*>());discrete=discrete&&sizeSlider&&sizeSlider->minimum()==0&&sizeSlider->maximum()==2&&sizeSlider->singleStep()==1&&sizeSlider->orientation()==Qt::Horizontal;
         auto raw=QRawFont::fromFont(heading_->font());glyphs=glyphs&&raw.isValid();for(auto ch:heading_->text())if(ch.unicode()>=0x4e00&&ch.unicode()<=0x9fff)glyphs=glyphs&&raw.supportsCharacter(ch);
         QStringList zhTitles{"壁纸","美化","截屏与录屏","工具","设置","关于"},enTitles{"Wallpapers","Appearance","Capture and recording","Tools","Settings","About"};for(int n=0;n<6;++n){navigate(n);titles=titles&&heading_->text()==(english?enTitles:zhTitles)[n];}
-        navigate(1);snapshot("appearance-"+variant);auto appearance=qobject_cast<QScrollArea*>(pages_->widget(1));for(auto button:appearance->findChildren<QToolButton*>())if(auto title=dynamic_cast<SectionButton*>(button))title->setChecked(true);appearance->verticalScrollBar()->setValue(0);snapshot("appearance-expanded-"+variant);checkRows(pages_->widget(1));navigate(2);snapshot("capture-settings-"+variant);checkRows(pages_->widget(2));navigate(4);snapshot("settings-"+variant);checkRows(pages_->widget(4));navigate(5);snapshot("about-"+variant);navigate(3);open_tool(5);snapshot("media-studio-"+variant);
+        navigate(1);snapshot("appearance-"+variant);auto appearance=qobject_cast<QScrollArea*>(pages_->widget(1));for(auto button:appearance->findChildren<QToolButton*>())if(auto title=dynamic_cast<SectionButton*>(button))title->setChecked(true);appearance->verticalScrollBar()->setValue(0);snapshot("appearance-expanded-"+variant);checkRows(pages_->widget(1));navigate(2);snapshot("capture-settings-"+variant);checkRows(pages_->widget(2));navigate(4);snapshot("settings-"+variant);checkRows(pages_->widget(4));navigate(5);snapshot("about-"+variant);
+        auto home=pages_->widget(5)->findChild<QPushButton*>("aboutWebsite");
+        auto guide=pages_->widget(5)->findChild<QPushButton*>("aboutGuide");
+        aboutLinks=aboutLinks&&home&&guide&&home->isVisibleTo(pages_->widget(5))&&guide->isVisibleTo(pages_->widget(5))
+            &&home->toolTip()==(english?"https://light-block-desktop.vercel.app/en/":"https://light-block-desktop.vercel.app/?lang=zh")
+            &&guide->toolTip()==(english?"https://light-block-desktop.vercel.app/en/guide/":"https://light-block-desktop.vercel.app/guide/")
+            &&home->geometry().right()<guide->geometry().left()&&guide->geometry().right()<github_->geometry().left();
+        open_media();snapshot("media-studio-"+variant);
+        auto back=tool_pages_[710]->findChild<QPushButton*>("toolBack");if(back)back->click();
+        bool origin=back&&page_==2&&pages_->currentIndex()==2;report["media_returns_to_capture"]=origin;ok=ok&&origin;
         variants.append(QJsonObject{{"language",english?"en":"zh"},{"theme",dark?"dark":"light"},{"device_pixel_ratio",devicePixelRatioF()},{"font_family",QFontInfo(heading_->font()).family()}});
     }
     if(bool(state.english)!=originalEnglish){api.action(602);refresh_state();}if(bool(state.dark)!=originalDark){api.action(601);refresh_state();}
+    report["about_localized_website_guide"]=aboutLinks;ok=aboutLinks&&ok;
     report["settings_rows_left_label_right_control"]=rowsAligned;ok=rowsAligned&&ok;bool distinctSettings=!fields_.contains(0)&&!fields_.contains(1);int mediaCards=0;for(auto label:tools_->widget(0)->findChildren<QLabel*>())if(label->text()==t("媒体工作台","Media studio"))++mediaCards;report["wallpaper_options_not_duplicated_in_settings"]=distinctSettings;report["media_entry_only_on_capture_page"]=mediaCards==0;ok=distinctSettings&&mediaCards==0&&ok;report["theme_language_variants"]=variants;report["compact_controls_fit"]=chrome;report["github_logo_available"]=github_&&!github_->icon().isNull();ok=ok&&github_&&!github_->icon().isNull();report["page_specific_headings"]=titles;report["cjk_heading_glyphs_present"]=glyphs;report["section_left_title_right_toggle"]=sections;report["organizer_size_discrete_slider"]=discrete;ok=chrome&&titles&&glyphs&&sections&&discrete&&ok;
     // Rebuild language while hidden: no live gallery cover requests or media
     // playback are needed to verify navigation/filter/selection restoration.

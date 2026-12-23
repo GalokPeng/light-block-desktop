@@ -1,3 +1,14 @@
+# v2.3.2 · 分类教程与贴图操作 / User guide and pinned screenshots
+
+- 在「关于」中新增官网和教程入口。教程按功能分类，支持搜索步骤、查看快捷键和排查常见问题。
+- 截屏贴图改为滚轮围绕指针缩放，Ctrl + 滚轮调整透明度。长图用 Shift + 滚轮上下浏览。普通贴图编辑时，滚轮仍可调节标注大小。
+- 改善视频壁纸封面选帧，减少片头黑屏造成的全黑缩略图。优化图库导入、压缩副本和壁纸轮播操作。
+- 改进剪贴板历史、录屏草稿与配置恢复的可靠性，完善保存失败时的提示。
+- Open the website and searchable feature guides from About. Find steps, shortcuts and troubleshooting tips in English or Chinese.
+- Scroll to zoom a pinned screenshot around the pointer. Use Ctrl + wheel for opacity and Shift + wheel to scroll long captures. The wheel still resizes annotations while editing a regular pin.
+- Improved cover selection for videos that start with dark frames, library imports, compressed copies and wallpaper rotation.
+- Improved reliability of clipboard history, recording drafts and profile recovery, with clearer feedback when saving fails.
+
 # v2.3.1 · 桌面收纳与搜索优化 / Smoother desktop organization and search
 
 - 优化收纳框展开、收起、滚动和图标悬停，减少图标较多时的重复绘制。修复大量图标的收纳配置在重启后可能读取失败的问题。

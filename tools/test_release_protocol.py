@@ -85,6 +85,19 @@ class StableReleaseContract(unittest.TestCase):
             os.environ["GITHUB_REF"] = "refs/tags/v" + version
             self.assertEqual(release.verify_source_ref(version), sha)
 
+    def test_cross_module_regressions_run_in_checks_and_release(self):
+        workflows = release.ROOT / ".github" / "workflows"
+        for name in ("checks.yml", "release.yml"):
+            text = (workflows / name).read_text(encoding="utf-8")
+            for gate in ("test.ps1 -SkipBuild", "test_organizer.ps1", "test_wallpaper_library.ps1"):
+                self.assertIn(gate, text)
+            self.assertNotIn("LIGHTBLOCK_TEST_SCOPE", text)
+        checks = (workflows / "checks.yml").read_text(encoding="utf-8")
+        self.assertIn("schedule:", checks)
+        self.assertIn("test_performance.ps1 -SkipBuild", checks)
+        self.assertIn("test_soak.ps1", checks)
+        self.assertNotIn("release.ps1", checks)
+
     def test_every_release_checkout_pins_trigger_sha(self):
         text = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertNotIn("ref: ${{ github.ref }}", text)

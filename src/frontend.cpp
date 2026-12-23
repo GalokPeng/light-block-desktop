@@ -43,9 +43,9 @@ int restore_profile(){
     if(GetFileAttributesW((root/L"pending-restore.lbbackup").c_str())==INVALID_FILE_ATTRIBUTES&&
        GetFileAttributesW((root/L"restore-journal.lbbackup").c_str())==INVALID_FILE_ATTRIBUTES)return 1;
     if(!load_module())return -1;
-    auto restore=reinterpret_cast<int(*)(wchar_t const*)>(GetProcAddress(module,"LightBlockRestoreProfile"));
+    auto restore=reinterpret_cast<int(*)(wchar_t const*,UiPlusApi const*)>(GetProcAddress(module,"LightBlockRestoreProfileV2"));
     if(!restore)return -1;
-    auto result=restore(g_app.data);if(result>=0)load_config();return result;
+    auto result=restore(g_app.data,plus_api());if(result>=0)load_config();return result;
 }
 bool recognize(HBITMAP bitmap,uint64_t ticket,int redact){
     if(!module||!exports||!bitmap)return false;
@@ -84,6 +84,7 @@ bool show_tool(int action) {if(!exports||!exports->show_tool)return false;export
 bool update_tests(wchar_t const* directory) {return exports&&exports->update_tests(directory)!=0;}
 void update_exit_failed() {if(exports)exports->update_exit_failed();}
 bool prepare_exit(bool closing) { return !exports||exports->prepare_exit(closing)!=0; }
+int forget_wallpaper(wchar_t const* path){return exports&&exports->forget_wallpaper?exports->forget_wallpaper(path):0;}
 bool capture_hidden() {return !exports||exports->capture_hidden()!=0;}
 
 }
