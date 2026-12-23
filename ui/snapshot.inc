@@ -83,13 +83,23 @@ bool snapshots(QString const& directory) {
     report["toggle_blocked_refresh_reversal_idle_settle"]=Toggle::fixture_tests();ok=report["toggle_blocked_refresh_reversal_idle_settle"].toBool()&&ok;
     for(int page=0;page<6;++page) { navigate(page);root_->layout()->activate();qApp->processEvents();QImage frame(size(),QImage::Format_ARGB32);frame.fill(Qt::transparent);render(&frame);ok=frame.save(directory+QString("/cpp-page-%1.png").arg(page))&&ok; }
     if(QFileInfo(s(state.data)).fileName().startsWith("lb-gallery-fixture-")&&qEnvironmentVariableIsSet("LB_TEST_GALLERY")){
+        // Use the real language switch here: isolated tests reject pre-existing settings.ini.
+        const auto locale=qEnvironmentVariable("LB_TEST_GALLERY_LANGUAGE");
+        if(locale=="en"||locale=="zh"){
+            const bool english=locale=="en";
+            if(bool(state.english)!=english){api.action(602);refresh_state();}
+            if(bool(state.english)!=english)return false;
+        }
         navigate(0);auto sizeBefore=size();resize(960,620);qApp->processEvents();
         grab().save(directory+"/compact.png");
         bool fits=preview_->mapTo(root_,QPoint(0,preview_->height())).y()<filter_group_->button(0)->mapTo(root_,QPoint(0,0)).y();
         report["compact_wallpaper_layout"]=fits;ok=fits&&ok;
         auto testMode=qEnvironmentVariable("LB_TEST_GALLERY");
+        // Match the localized copy name in both the creation and cold-start phases.
+        const auto copyTitle=t("Fixture · 压缩副本","Fixture · Compressed copy");
+        report["gallery_expected_copy_title"]=copyTitle;
         auto hasCopy=[&]{
-            for(auto const& entry:items_)if(entry.title=="Fixture · 压缩副本"&&entry.kind==2&&QFileInfo(entry.path).size()>0)return entry.index;
+            for(auto const& entry:items_)if(entry.title==copyTitle&&entry.kind==2&&QFileInfo(entry.path).size()>0)return entry.index;
             return -1;
         };
         bool check=false;
@@ -107,6 +117,7 @@ bool snapshots(QString const& directory) {
                 QElapsedTimer elapsed;elapsed.start();
                 while(hasCopy()<0&&elapsed.elapsed()<30000){qApp->processEvents();QThread::msleep(12);}
                 check=hasCopy()>=0&&selected_==hasCopy()&&filter_==-1&&search_->text().isEmpty()&&QFileInfo::exists(original);
+                report["gallery_copy_selected"]=check;
                 grab().save(directory+"/copy.png");
                 bool multi=false,gallery=false;
                 QTimer::singleShot(1,this,[&]{
@@ -127,7 +138,10 @@ bool snapshots(QString const& directory) {
                     });
                     plus::pickRotation(d,"Gallery","rotationSet");d->accept();
                 });
-                plus::rotation(this);check=check&&multi&&gallery&&!plus::read()["rotationSet"].toString().isEmpty();
+                plus::rotation(this);
+                report["gallery_rotation_types"]=multi;
+                report["gallery_rotation_picker"]=gallery;
+                check=check&&multi&&gallery&&!plus::read()["rotationSet"].toString().isEmpty();
             }
         }else{
             bool renamed=false;for(auto const& entry:items_)if(entry.builtin==4&&entry.title=="Fixture")renamed=true;

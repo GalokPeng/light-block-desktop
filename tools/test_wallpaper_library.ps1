@@ -1,10 +1,13 @@
 # Run after build.ps1. Use separate disposable profiles for cold-start verification.
+param([ValidateSet('system','en','zh')][string]$Language='system')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'dist/LightBlockDesktop/轻块桌面.exe'
 $dest = Join-Path $root ('.local/wallpaper-' + [Guid]::NewGuid().ToString('N'))
 $previous = $env:LB_TEST_GALLERY
+$previousLanguage = $env:LB_TEST_GALLERY_LANGUAGE
 try {
+    $env:LB_TEST_GALLERY_LANGUAGE = $Language
     foreach ($phase in @('new','replace')) {
         $data = Join-Path $dest ('lb-gallery-fixture-' + $phase)
         New-Item -ItemType Directory -Path $data | Out-Null
@@ -28,4 +31,7 @@ try {
         }
         Write-Output "Passed $phase in $dest"
     }
-} finally { $env:LB_TEST_GALLERY = $previous }
+} finally {
+    $env:LB_TEST_GALLERY = $previous
+    $env:LB_TEST_GALLERY_LANGUAGE = $previousLanguage
+}
