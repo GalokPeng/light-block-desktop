@@ -1,5 +1,7 @@
 #include "ui.hpp"
 #include "capture_style.hpp"
+#include "recording_ink.hpp"
+#include <memory>
 #include "../src/recording_ui_api.h"
 #include <cmath>
 #include <algorithm>
@@ -73,6 +75,59 @@ public:
     QProgressBar* progress{};
     QShortcut* play_shortcut{};
     QList<QShortcut*> confirm_shortcuts;
+    QFrame* capture_row{};
+    capture_ui::ComboBox *capture_rate{},*record_mode{};
+    QToolButton *pause_record{},*ink_toggle{};
+    QFrame *ink_bar{};
+    std::unique_ptr<RecordingInk> ink;
+    RecordingInk::Kind ink_kind=RecordingInk::Pen;
+    int ink_index=0;
+    QColor ink_color()const{
+        static const QColor colors[]={QColor("#ff626e"),QColor("#f9c84f"),QColor("#65e1bd"),QColor("#69aaff"),QColor("#ffffff")};
+        return colors[ink_index];
+    }
+    void enable_ink(bool active){
+        if(active){
+            if(!ink)ink=std::make_unique<RecordingInk>(state.english!=0);
+            ink->tool=ink_kind;ink->color=ink_color();ink->dismiss=[this]{ink_toggle->setChecked(false);};
+            ink->setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));
+            ink->show();
+        }else if(ink){
+            ink->finishStroke();ink->hide();
+        }
+        ink_bar->setVisible(active);
+        fit_content();
+        if(positioned){
+            place(anchor,allowed_visible);
+            if(active&&!testAttribute(Qt::WA_DontShowOnScreen)){
+                auto h=HWND(ink->winId());
+                SetWindowPos(h,HWND_TOPMOST,anchor.left+2,anchor.top+2,anchor.right-anchor.left-4,anchor.bottom-anchor.top-4,SWP_SHOWWINDOW);
+                SetWindowPos(HWND(winId()),HWND_TOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+                ink->activateWindow();ink->setFocus();
+            }
+        }
+    }
+    void make_ink_bar(QVBoxLayout* outer){
+        ink_bar=capture_ui::strip(this);auto row=capture_ui::row(ink_bar);
+        auto group=new QButtonGroup(this);
+        auto option=[&](RecordingInk::Kind tool,QString key,QString name){
+            auto button=capture_ui::button(key,name,this);button->setCheckable(true);button->setChecked(tool==ink_kind);
+            group->addButton(button);row->addWidget(button);
+            connect(button,&QToolButton::clicked,this,[this,tool]{
+                ink_kind=tool;if(ink){ink->finishStroke();ink->tool=tool;}
+            });
+        };
+        option(RecordingInk::Pen,"pen",t("铅笔","Pen"));option(RecordingInk::Box,"rect",t("矩形","Rectangle"));
+        option(RecordingInk::Ellipse,"ellipse",t("椭圆","Ellipse"));option(RecordingInk::Arrow,"arrow",t("箭头","Arrow"));
+        option(RecordingInk::Text,"text",t("文字","Text"));option(RecordingInk::Badge,"number",t("序号","Number"));
+        option(RecordingInk::Erase,"erase",t("橡皮擦","Eraser"));
+        auto undoInk=capture_ui::button("undo",t("撤销标注","Undo stroke"),this);row->addWidget(undoInk);
+        connect(undoInk,&QToolButton::clicked,this,[this]{if(ink)ink->undo();});
+        auto color=capture_ui::button("",t("切换标注颜色","Cycle ink color"),this);row->addWidget(color);
+        auto swatch=[this,color]{color->setStyleSheet("QToolButton{background:"+ink_color().name()+";border:4px solid #242c36;border-radius:15px;}");};
+        swatch();connect(color,&QToolButton::clicked,this,[this,swatch]{ink_index=(ink_index+1)%5;swatch();if(ink)ink->color=ink_color();});
+        outer->addWidget(ink_bar);ink_bar->hide();
+    }
     QFrame* audio_bar{};QCheckBox *system_audio{},*microphone{};QToolButton *prepare_cancel{},*preview_sound{};
     TrimTimeline* timeline{};
     RECT anchor{};
@@ -81,10 +136,28 @@ public:
     explicit RecordingPanel(UiRecordingState const& initial,UiRecordingCallback listener,void* ctx):QWidget(nullptr,Qt::Tool|Qt::FramelessWindowHint|Qt::WindowStaysOnTopHint),state(initial),callback(listener),context(ctx) {
         setAttribute(Qt::WA_TranslucentBackground);setAttribute(Qt::WA_ShowWithoutActivating);setWindowTitle(t("轻块桌面 · 录屏工具栏","Light Block · Recording tools"));capture_ui::apply(this);
         auto outer=new QVBoxLayout(this);outer->setContentsMargins(0,0,0,0);outer->setSpacing(4);
-        record=capture_ui::strip(this);auto row=capture_ui::row(record);auto dot=new QLabel;indicator=dot;dot->setFixedWidth(12);dot->setText("●");dot->setStyleSheet("color:#ff6975;font-size:13px;");row->addWidget(dot);timer=new QLabel;timer->setMinimumWidth(108);row->addWidget(timer,1);stop=new QPushButton(t("结束录屏","Stop"));stop->setIcon(capture_ui::icon("stop"));stop->setIconSize(QSize(16,16));stop->setFixedHeight(30);stop->setStyleSheet("QPushButton{background:#c75360;color:#fff;border:1px solid #e16a77;border-radius:7px;padding:0 10px;}QPushButton:hover{background:#dd6470;}QPushButton:disabled{color:#b89b9e;background:#51383c;border-color:#665056;}");QObject::connect(stop,&QPushButton::clicked,this,[this]{send(state.phase==0?27:state.phase==1?1:9);});row->addWidget(stop);prepare_cancel=add(row,"cancel",t("取消录屏","Cancel recording"),9);outer->addWidget(record);
+        record=capture_ui::strip(this);auto row=capture_ui::row(record);auto dot=new QLabel;indicator=dot;dot->setFixedWidth(12);dot->setText("●");dot->setStyleSheet("color:#ff6975;font-size:13px;");row->addWidget(dot);timer=new QLabel;timer->setMinimumWidth(108);row->addWidget(timer,1);stop=new QPushButton(t("结束录屏","Stop"));stop->setIcon(capture_ui::icon("stop"));stop->setIconSize(QSize(16,16));stop->setFixedHeight(30);stop->setStyleSheet("QPushButton{background:#c75360;color:#fff;border:1px solid #e16a77;border-radius:7px;padding:0 10px;}QPushButton:hover{background:#dd6470;}QPushButton:disabled{color:#b89b9e;background:#51383c;border-color:#665056;}");QObject::connect(stop,&QPushButton::clicked,this,[this]{send(state.phase==0?27:state.phase==1?1:9);});ink_toggle=capture_ui::button("pen",t("实时标注 · 标注会录入视频，右键或 Esc 返回操作","Live ink is recorded · Right click or Esc to return"),this);
+        ink_toggle->setCheckable(true);row->addWidget(ink_toggle);
+        connect(ink_toggle,&QToolButton::toggled,this,[this](bool active){enable_ink(active);});
+        pause_record=add(row,"pause",t("暂停录制","Pause recording"),39);
+        row->addWidget(stop);prepare_cancel=add(row,"cancel",t("取消录屏","Cancel recording"),9);outer->addWidget(record);make_ink_bar(outer);
+        capture_row=capture_ui::strip(this);row=capture_ui::row(capture_row);
+        capture_rate=new capture_ui::ComboBox;capture_rate->setAccessibleName(t("采集帧率","Capture frame rate"));
+        for(auto rate:{5,12,15,16,24,30,60})capture_rate->addItem(QString::number(rate)+" FPS",rate);
+        capture_rate->setFixedWidth(90);row->addWidget(capture_rate);
+        record_mode=new capture_ui::ComboBox;
+        record_mode->addItem(t("普通录制","Normal"),0);record_mode->addItem(t("快速录制","Quick MP4"),1);
+        record_mode->setAccessibleName(t("录制模式","Recording mode"));
+        record_mode->setToolTip(t("普通沿用设置。快速使用 MP4 软件编码，降低码率，保留预览。","Normal uses your preferences. Quick uses software MP4 at lower quality and keeps preview."));
+        row->addWidget(record_mode,1);
+        for(auto [box,action]:{std::pair{capture_rate,37},std::pair{record_mode,38}})
+            connect(box,&QComboBox::currentIndexChanged,this,[this,box,action]{if(state.phase==0)notify({action,box->currentData().toInt(),0,0,0,0});});
+        add(row,"move",t("移动录制区 · 方向键或鼠标移动，回车确定","Move region · Arrows or mouse, Enter to finish"),41);
+        add(row,"reset",t("重新框选录制区域","Reselect recording region"),40);
+        outer->addWidget(capture_row);
         audio_bar=capture_ui::strip(this);row=capture_ui::row(audio_bar);system_audio=new QCheckBox(t("系统声音","System audio"));microphone=new QCheckBox(t("麦克风","Microphone"));for(auto control:{system_audio,microphone}){control->setCursor(Qt::PointingHandCursor);control->setMinimumHeight(30);row->addWidget(control,1);}system_audio->setToolTip(t("录制默认播放设备的系统声音；开始前可开关。","Record the default playback device. Choose before starting."));microphone->setToolTip(t("仅开始录屏后访问默认麦克风，结束时立即释放。","The default microphone opens only on Start and is released on Stop."));QObject::connect(system_audio,&QCheckBox::toggled,this,[this](bool checked){notify({25,checked,0,0,0,0});});QObject::connect(microphone,&QCheckBox::toggled,this,[this](bool checked){notify({26,checked,0,0,0,0});});auto remember=new QPushButton(t("记住选择","Remember"),audio_bar);
         remember->setObjectName("rememberAudio");remember->setToolTip(t("默认仅本次生效。点击后将两项音源保存为下次录屏的默认值。","Audio choices are temporary. Click to save both as defaults."));
-        QObject::connect(remember,&QPushButton::clicked,this,[this]{notify({27,0,0,0,0,0});});row->addWidget(remember);outer->addWidget(audio_bar);
+        QObject::connect(remember,&QPushButton::clicked,this,[this]{notify({42,0,0,0,0,0});});row->addWidget(remember);outer->addWidget(audio_bar);
         actions=capture_ui::strip(this);row=capture_ui::row(actions);play=add(row,"pause",t("暂停 / 播放 · 空格","Pause / play · Space"),6);move=add(row,"move",t("拖动画面移动预览","Drag the picture to move preview"),35);row->addWidget(capture_ui::divider());draw=add(row,"pen",t("画笔标注","Pen"),30);highlight=add(row,"highlight",t("高亮笔","Highlighter"),31);eraser=add(row,"erase",t("局部橡皮擦","Eraser"),32);crop=add(row,"crop",t("裁剪画面","Crop frame"),11);row->addWidget(capture_ui::divider());undo=add(row,"undo",t("撤销 · Ctrl+Z","Undo · Ctrl+Z"),33);redo=add(row,"redo",t("重做 · Ctrl+Y","Redo · Ctrl+Y"),34);reset=add(row,"reset",t("清除标注与画面裁剪","Clear annotations and frame crop"),12);row->addStretch();dimensions=new QLabel;dimensions->setStyleSheet("color:#929da9;padding:0 8px;");row->addWidget(dimensions);row->addWidget(capture_ui::divider());
         pin=add(row,"pin",t("置顶播放","Pin video"),36);pin->setCheckable(true);
         cancel=add(row,"cancel",t("关闭预览 · Esc","Close preview · Esc"),9);outer->addWidget(actions);
@@ -106,7 +179,7 @@ public:
         // Measure each visible strip at its actual width, including wrapped
         // status text, before positioning the native window.
         ensurePolished();int height=0,count=0;
-        for(auto bar:{record,audio_bar,actions,crop_bar,timeline_bar,exports,status_bar}) {
+        for(auto bar:{record,ink_bar,capture_row,audio_bar,actions,crop_bar,timeline_bar,exports,status_bar}) {
             if(bar->isHidden())continue;
             auto margins=bar->contentsMargins();auto row=bar->layout();row->invalidate();
             int available=std::max(1,width()-margins.left()-margins.right());
@@ -142,7 +215,24 @@ public:
         if(play_shortcut)play_shortcut->setEnabled(state.phase==3);
         for(auto shortcut:confirm_shortcuts)shortcut->setEnabled(state.phase==0||cropping);
         timer->setText(state.phase==0?t("准备录屏","Ready to record"):state.phase==10?t("正在合并音轨…","Combining audio…"):state.phase==8?t("正在读取素材…","Reading media…"):state.phase==2||state.phase==9?t("正在准备预览…","Preparing preview…"):state.stopping?t("正在完成录制…","Finishing…"):state.elapsed_ms<0?t("正在启动录屏…","Starting…"):fine_clock(state.elapsed_ms));stop->setText(state.phase==0?t("开始","Start"):state.phase==1?t("结束录屏","Stop"):t("取消","Cancel"));stop->setIcon(capture_ui::icon(state.phase==0?"record":"stop"));stop->setToolTip(state.stop_hotkey?t("结束录屏 · Ctrl+Alt+R","Stop recording · Ctrl+Alt+R"):QString());stop->setEnabled(state.phase!=1||!state.stopping);indicator->setStyleSheet(state.phase==1&&state.elapsed_ms>=0?"color:#ff6975;font-size:13px;":"color:#8ccdb4;font-size:13px;");
-        if(state.phase==1&&state.elapsed_ms>=0&&state.disk_seconds>0){
+        capture_row->setVisible(state.phase==0);
+        if(state.phase==0){
+            QSignalBlocker a(capture_rate),b(record_mode);
+            capture_rate->setCurrentIndex(capture_rate->findData(state.capture_rate?state.capture_rate:24));
+            record_mode->setCurrentIndex(state.quick?1:0);
+        }
+        ink_toggle->setVisible(state.phase==1);
+        bool safe_area=!positioned||(anchor.right-anchor.left>4&&anchor.bottom-anchor.top>4&&
+            int64_t(anchor.right-anchor.left-4)*(anchor.bottom-anchor.top-4)<=16777216);
+        ink_toggle->setEnabled(safe_area&&state.phase==1&&!state.stopping&&!state.record_paused&&state.elapsed_ms>=0);
+        if(!ink_toggle->isEnabled())ink_toggle->setChecked(false);
+        if(state.phase!=1)ink.reset();
+        pause_record->setVisible(state.phase==1);pause_record->setEnabled(!state.stopping&&(state.record_paused||state.elapsed_ms>0));
+        pause_record->setIcon(capture_ui::icon(state.record_paused?"play":"pause"));
+        pause_record->setToolTip(state.record_paused?t("继续录制","Resume"):t("暂停录制","Pause"));
+        pause_record->setAccessibleName(pause_record->toolTip());
+        if(state.phase==1&&state.record_paused)timer->setText(t("已暂停 ","Paused ")+fine_clock(state.elapsed_ms));
+        if(state.phase==1&&!state.record_paused&&state.elapsed_ms>=0&&state.disk_seconds>0){
             auto minutes=std::min(120,state.disk_seconds/60);
             auto hint=state.disk_seconds>=60?t("磁盘约可录 %1 分钟","Disk · ~%1 min").arg(minutes):t("磁盘约剩 %1 秒","Disk · ~%1 s").arg(state.disk_seconds);
             timer->setToolTip(hint);
@@ -163,11 +253,15 @@ public:
         for(auto item:{std::pair{format,state.format},std::pair{resolution,state.resolution},std::pair{fps,state.fps},std::pair{gif_speed,state.gif_fast?0:1}}) { QSignalBlocker block(item.first);item.first->setCurrentIndex(std::clamp(item.second,0,item.first->count()-1));item.first->setEnabled(!busy); }
         gif_speed->setVisible(state.format==1);cancel->setToolTip(state.phase==4?t("取消导出","Cancel export"):t("关闭预览 · Esc","Close preview · Esc"));
         QString message=QString::fromWCharArray(state.status);if(state.low_space){message=t("磁盘空间不足，已提前停止录制。","Low disk space. Recording stopped early.")+" "+message;}status_bar->setVisible(state.low_space||(!recording&&!cropping&&(busy||!message.isEmpty()))||(state.phase==0&&!message.isEmpty()));status_label->setText(message);status_label->setToolTip(message);progress->setVisible(state.phase==4);progress->setRange(0,state.progress_percent<0?0:100);progress->setValue(std::clamp(state.progress_percent,0,100));
-        setFixedWidth(recording?(state.english?330:300):state.pinned?344:(state.english?660:624));fit_content();if(positioned&&(resizing||isVisible())) place(anchor,allowed_visible);
+        setFixedWidth(recording?(state.english?408:368):state.pinned?344:(state.english?660:624));fit_content();if(positioned&&(resizing||isVisible())) place(anchor,allowed_visible);
     }
     void place(RECT rect,bool visible) {
         anchor=rect;positioned=true;allowed_visible=visible;
-        if(!visible) { if(isVisible()) hide();return; }bool revealed=!isVisible();fit_content();if(revealed) show();HWND native=reinterpret_cast<HWND>(winId());MONITORINFO info{};info.cbSize=sizeof info;GetMonitorInfoW(MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST),&info);double ratio=GetDpiForWindow(native)/96.;int w=int(std::ceil(width()*ratio)),h=int(std::ceil(height()*ratio));int x=int((rect.left+rect.right-w)/2),y=rect.bottom+8;x=std::max(int(info.rcWork.left)+6,std::min(x,int(info.rcWork.right)-w-6));if(y+h>info.rcWork.bottom) y=rect.top-h-8;if(y<info.rcWork.top) y=std::max(int(info.rcWork.top)+6,int(info.rcWork.bottom)-h-6);
+        if(!visible) { if(ink_toggle->isChecked())ink_toggle->setChecked(false);if(isVisible()) hide();return; }bool revealed=!isVisible();fit_content();if(revealed) show();HWND native=reinterpret_cast<HWND>(winId());MONITORINFO info{};info.cbSize=sizeof info;GetMonitorInfoW(MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST),&info);
+        // Match the capture toolbar: Qt's effective scale can differ from the HWND DPI.
+        const auto ratio=devicePixelRatioF();
+        const int w=qRound(width()*ratio),h=qRound(height()*ratio);
+        int x=int((rect.left+rect.right-w)/2),y=rect.bottom+8;x=std::max(int(info.rcWork.left)+6,std::min(x,int(info.rcWork.right)-w-6));if(y+h>info.rcWork.bottom) y=rect.top-h-8;if(y<info.rcWork.top) y=std::max(int(info.rcWork.top)+6,int(info.rcWork.bottom)-h-6);
         if(native_owner&&IsWindow(HWND(native_owner))&&GetWindow(native,GW_OWNER)!=HWND(native_owner))SetWindowLongPtrW(native,GWLP_HWNDPARENT,LONG_PTR(native_owner));bool native_hidden=!testAttribute(Qt::WA_DontShowOnScreen)&&!IsWindowVisible(native);RECT actual{};GetWindowRect(native,&actual);bool top=state.phase<=2||state.phase==6||state.phase==8||state.phase==9||state.phase==10||state.pinned;
         bool reorder=top!=bool(GetWindowLongPtrW(native,GWL_EXSTYLE)&WS_EX_TOPMOST);
         if(reorder||revealed||native_hidden||actual.left!=x||actual.top!=y||actual.right-actual.left!=w||actual.bottom-actual.top!=h) SetWindowPos(native,top?HWND_TOPMOST:HWND_NOTOPMOST,x,y,w,h,SWP_NOACTIVATE|(reorder?0:SWP_NOZORDER)|(testAttribute(Qt::WA_DontShowOnScreen)?0:SWP_SHOWWINDOW));
@@ -193,13 +287,36 @@ bool audio_ui_test(QString const& folder){
     auto receive=[](void* context,UiRecordingCommand const* command){static_cast<QList<UiRecordingCommand>*>(context)->append(*command);};
     RecordingPanel panel(state,receive,&commands);panel.setAttribute(Qt::WA_DontShowOnScreen);panel.show();QApplication::processEvents();
     bool defaults=!panel.system_audio->isChecked()&&!panel.microphone->isChecked()&&panel.system_audio->isEnabled()&&panel.microphone->isEnabled();
+    panel.capture_rate->setCurrentIndex(panel.capture_rate->findData(16));
+    defaults=defaults&&panel.rect().contains(panel.audio_bar->geometry())&&panel.rect().contains(panel.capture_row->geometry())&&panel.capture_row->isVisible()&&panel.capture_rate->count()==7&&!commands.empty()&&commands.last().action==37&&commands.last().value==16;
+    panel.record_mode->setCurrentIndex(1);
+    defaults=defaults&&!commands.empty()&&commands.last().action==38&&commands.last().value==1;
     panel.system_audio->click();bool system=!commands.empty()&&commands.last().action==25&&commands.last().value==1;
     panel.microphone->click();bool microphone=commands.last().action==26&&commands.last().value==1;
     auto remember=panel.findChild<QPushButton*>("rememberAudio");if(!remember)return false;
-    remember->click();microphone=microphone&&commands.last().action==27;
+    remember->click();microphone=microphone&&commands.last().action==42;
     panel.stop->click();bool start=commands.last().action==27;panel.prepare_cancel->click();bool cancel=commands.last().action==9;
     state.system_audio=state.microphone=1;panel.set_state(state);QImage image(panel.size()*panel.devicePixelRatioF(),QImage::Format_ARGB32_Premultiplied);image.setDevicePixelRatio(panel.devicePixelRatioF());image.fill(Qt::transparent);panel.render(&image);bool rendered=image.save(folder+"/recording-ready.png");
-    state.phase=1;panel.set_state(state);bool locked=!panel.system_audio->isEnabled()&&!panel.microphone->isEnabled()&&panel.system_audio->isChecked()&&panel.microphone->isChecked();
+    state.phase=1;state.elapsed_ms=2250;panel.set_state(state);bool locked=!panel.system_audio->isEnabled()&&!panel.microphone->isEnabled()&&panel.system_audio->isChecked()&&panel.microphone->isChecked();
+    panel.ink_toggle->click();auto canvas=panel.ink.get();
+    if(!canvas||!canvas->isVisible()||!panel.rect().contains(panel.ink_bar->geometry()))return false;
+    canvas->resize(540,310);
+    for(int i=0;i<7;++i){
+        canvas->tool=RecordingInk::Kind(i);
+        QPointF a(20+i*70,60),b(70+i*70,150);
+        QMouseEvent down(QEvent::MouseButtonPress,a,a,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QMouseEvent up(QEvent::MouseButtonRelease,b,b,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        qApp->sendEvent(canvas,&down);if(i==RecordingInk::Text){canvas->editor->setText("ABC");canvas->commit();}
+        qApp->sendEvent(canvas,&up);
+    }
+    if(canvas->marks.size()!=7||!panel.grab().save(folder+"/recording-ink.png")||!canvas->grab().save(folder+"/recording-ink-sample.png"))return false;
+    canvas->undo();if(canvas->marks.size()!=6)return false;
+    canvas->dismiss();if(canvas->isVisible()||panel.ink_bar->isVisible())return false;
+    panel.ink_toggle->click();
+    state.record_paused=1;panel.set_state(state);panel.pause_record->click();
+    if(canvas->isVisible()||panel.ink_toggle->isChecked())return false;
+    locked=locked&&!panel.capture_row->isVisible()&&panel.pause_record->isVisible()&&commands.last().action==39;
+    state.record_paused=0;
     state.phase=10;state.audio_merging=1;panel.set_state(state);panel.stop->click();bool merge=commands.last().action==9&&!panel.timeline_bar->isVisible()&&!panel.microphone->isEnabled();
     state.phase=0;wcscpy_s(state.status,L"音频选项未能保存");panel.set_state(state);bool visible_error=panel.status_bar->isVisible()&&!panel.play_shortcut->isEnabled();
     state.phase=3;state.frames=300;state.last=300;state.duration_ms=10000;state.source_fps=30;panel.set_state(state);panel.timeline->active=0;QKeyEvent tab(QEvent::KeyPress,Qt::Key_Tab,Qt::NoModifier);QApplication::sendEvent(panel.timeline,&tab);bool right_handle=panel.timeline->active==1;QKeyEvent back(QEvent::KeyPress,Qt::Key_Backtab,Qt::ShiftModifier);QApplication::sendEvent(panel.timeline,&back);bool left_handle=panel.timeline->active==0;

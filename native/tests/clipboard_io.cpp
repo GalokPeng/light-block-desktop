@@ -6,6 +6,7 @@
 
 bool capture_write_fixture(HWND,int,bool);
 bool capture_dimensions(HWND,int,int);
+bool capture_color_fixture(HWND);
 namespace {
 using namespace lb;
 using namespace lb::clipboard;
@@ -31,15 +32,35 @@ void read_external() {
 }
 void run(std::filesystem::path const& root,wchar_t const* exe) {
     auto name=L"LightBlockClipboardQA"+std::to_wstring(GetCurrentProcessId());
-    auto station=CreateWindowStationW(name.c_str(),0,WINSTA_ALL_ACCESS,nullptr);
-    require(station&&SetProcessWindowStation(station),"initialize isolated window station");
-    auto desktop=CreateDesktopW(L"Test",nullptr,nullptr,0,GENERIC_ALL,nullptr);
+    auto station=CreateWindowStationW(name.c_str(),CWF_CREATE_ONLY,WINSTA_ALL_ACCESS,nullptr);
+    // Non-admin Windows accounts cannot name a new station. Never use the
+    // interactive station. The per-logon fallback must have an empty clipboard.
+    if(!station&&GetLastError()==ERROR_ACCESS_DENIED){
+        station=CreateWindowStationW(nullptr,0,WINSTA_ALL_ACCESS,nullptr);
+        wchar_t actual[256]{};USEROBJECTFLAGS flags{};DWORD bytes{};
+        require(station&&GetUserObjectInformationW(station,UOI_FLAGS,&flags,sizeof flags,&bytes)&&!(flags.dwFlags&WSF_VISIBLE)&&
+                GetUserObjectInformationW(station,UOI_NAME,actual,sizeof actual,&bytes)&&
+                std::wstring_view(actual).starts_with(L"Service-"),"noninteractive test station required");
+        name=actual;
+    }
+    require(station&&SetProcessWindowStation(station)&&GetProcessWindowStation()==station,"initialize isolated window station");
+    auto test_name=L"Test"+std::to_wstring(GetCurrentProcessId());
+    auto desktop=CreateDesktopW(test_name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
     require(desktop&&SetThreadDesktop(desktop),"initialize isolated desktop");
+    require(!GetClipboardOwner()&&!GetOpenClipboardWindow()&&!CountClipboardFormats(),"test clipboard must be empty");
     com_apartment com(COINIT_MULTITHREADED);
     HWND owner=CreateWindowExW(0,L"STATIC",L"QA",WS_POPUP,0,0,1,1,nullptr,nullptr,nullptr,nullptr);
     require(owner!=nullptr,"create clipboard owner");g_app.window=owner;
     StringCchCopyW(g_app.data,LB_PATH,root.c_str());
+    scope_exit cleanup([&]{
+        DWORD process{};auto current=GetClipboardOwner();
+        if(current&&GetWindowThreadProcessId(current,&process)&&process==GetCurrentProcessId()&&OpenClipboard(owner)){
+            if(GetClipboardOwner()==current)EmptyClipboard();
+            CloseClipboard();
+        }
+    });
     stage="capture retry and long editor pixel limits";
+    require(capture_color_fixture(owner),"frozen screenshot sample as HEX and RGB");
     for(int delay:{40,150,1000})require(capture_write_fixture(owner,delay,false),"retry / timeout with preserved selection");
     require(capture_write_fixture(owner,75,true),"newer text must win");
     for(auto [width,height]:{std::pair{1920,1080},{2048,16383},{2048,16385},{1920,18000},{2000,20000},{2000,20001}}){
@@ -60,7 +81,8 @@ void run(std::filesystem::path const& root,wchar_t const* exe) {
         write_format(owner,format,sample);
         auto item=snapshot(GetClipboardSequenceNumber());
         require(item&&item->kind&&item->image==sample,"PNG-only history preserves bytes");
-        unique_gdi<HBITMAP> bitmap;snapshot(GetClipboardSequenceNumber(),&bitmap);
+        unique_gdi<HBITMAP> bitmap;bool transparent=false;snapshot(GetClipboardSequenceNumber(),&bitmap,true,&transparent);
+        require(transparent,"PNG alpha provenance for JPEG export");
         DIBSECTION dib{};require(bitmap&&GetObjectW(bitmap.get(),sizeof dib,&dib)==sizeof dib,"editor PNG DIB");
         require(dib.dsBm.bmWidth==2&&static_cast<BYTE*>(dib.dsBm.bmBits)[3]==127,"editor dimensions and alpha");
     }
@@ -91,7 +113,7 @@ void run(std::filesystem::path const& root,wchar_t const* exe) {
     require(FAILED(publish(reply))&&before==GetClipboardSequenceNumber(),"conversion failure must preserve clipboard");
     reply.bitmap=decode(reply.copied->image);require(SUCCEEDED(publish(reply)),"publish image from history");
     std::wstring command=L"\""+std::wstring(exe)+L"\" --read";
-    auto child_desktop=name+L"\\Test";STARTUPINFOW startup{sizeof startup};startup.lpDesktop=child_desktop.data();
+    auto child_desktop=name+L"\\"+test_name;STARTUPINFOW startup{sizeof startup};startup.lpDesktop=child_desktop.data();
     PROCESS_INFORMATION process{};
     require(CreateProcessW(exe,command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process),"launch external reader");
     unique_handle child(process.hProcess),thread(process.hThread);DWORD code{};

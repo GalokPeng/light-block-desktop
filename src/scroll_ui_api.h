@@ -1,11 +1,11 @@
 #pragma once
 #include <stdint.h>
 #include <wchar.h>
-enum{LB_SCROLL_UI_ABI=1};
+enum{LB_SCROLL_UI_ABI=2};
 enum UiScrollCommand{ScrollFinish=1,ScrollCancel,ScrollNext,ScrollUndo,ScrollManual,ScrollLess,ScrollMore};
 struct UiScrollState{
     int english,left,top,width,height,pages,frame_height,overlap,preview_height;
-    int can_next,can_undo,can_manual,finishing;
+    int can_next,can_undo,save_instead_of_next,finishing;
     uint32_t revision;uintptr_t thumbnail;
     wchar_t status[256];
 };

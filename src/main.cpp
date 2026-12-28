@@ -21,6 +21,7 @@
 #include "static_wallpaper.hpp"
 #include "performance.hpp"
 #include "capture_gate.hpp"
+#include <utility>
 #include <commdlg.h>
 #include <map>
 #include <deque>
@@ -384,21 +385,49 @@ static void tray_add(void) {
     g_app.tray.hIcon=LoadIconW(g_app.instance,MAKEINTRESOURCEW(1));if(!g_app.tray.hIcon) g_app.tray.hIcon=LoadIconW(NULL,IDI_APPLICATION);
     StringCchCopyW(g_app.tray.szTip,ARRAYSIZE(g_app.tray.szTip),LB_PRODUCT_NAME L" / Light Block Desktop");Shell_NotifyIconW(NIM_ADD,&g_app.tray);g_app.tray.uVersion=NOTIFYICON_VERSION_4;Shell_NotifyIconW(NIM_SETVERSION,&g_app.tray);
 }
+static HWND countdown_window{};
+static unsigned countdown_seconds{};
+static void close_countdown(){
+    if(auto window=std::exchange(countdown_window,nullptr))DestroyWindow(window);
+    countdown_seconds=0;
+}
 static void cancel_capture_start() {
+    close_countdown();
     capture_gate.cancel();KillTimer(g_app.window,9);
     DwmSetWindowAttribute(g_app.window,DWMWA_TRANSITIONS_FORCEDISABLED,&capture_previous_transitions,sizeof capture_previous_transitions);
 }
-static void schedule_capture(bool record) {
-    if(g_app.close_requested||!capture_gate.arm(GetTickCount64(),record)) return;
+static void schedule_capture(bool record,unsigned delay=0) {
+    if(g_app.close_requested||!capture_gate.arm(GetTickCount64(),record,delay)) return;
     log_line(L"capture preparation started recording=%d",record);
     DwmGetWindowAttribute(g_app.window,DWMWA_TRANSITIONS_FORCEDISABLED,&capture_previous_transitions,sizeof capture_previous_transitions);
     BOOL disabled=TRUE;DwmSetWindowAttribute(g_app.window,DWMWA_TRANSITIONS_FORCEDISABLED,&disabled,sizeof disabled);
     lb::frontend::hide();ShowWindow(g_app.window,SW_HIDE);
-    SetTimer(g_app.window,9,32,nullptr);
+    if(delay){
+        POINT p{};GetCursorPos(&p);MONITORINFO m{sizeof m};GetMonitorInfoW(MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST),&m);
+        int width=MulDiv(252,g_app.dpi,96),height=MulDiv(42,g_app.dpi,96);
+        countdown_window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT,
+            L"STATIC",L"",WS_POPUP|SS_CENTER|SS_CENTERIMAGE,(m.rcWork.left+m.rcWork.right-width)/2,m.rcWork.top+24,
+            width,height,nullptr,nullptr,g_app.instance,nullptr);
+        if(!countdown_window){cancel_capture_start();return;}
+        SendMessageW(countdown_window,WM_SETFONT,WPARAM(g_app.small),FALSE);
+    }
+    if(!SetTimer(g_app.window,9,32,nullptr))cancel_capture_start();
 }
 static void capture_start_tick() {
     if(g_app.close_requested||!capture_gate.pending) {cancel_capture_start();return;}
-    if(!capture_gate.due(GetTickCount64())) return;
+    auto now=GetTickCount64();
+    if(GetAsyncKeyState(VK_ESCAPE)&0x8000){cancel_capture_start();return;}
+    if(capture_gate.countdown(now)){
+        auto left=unsigned((capture_gate.deadline-now+999)/1000);
+        if(left!=countdown_seconds){
+            countdown_seconds=left;wchar_t text[100]{};
+            StringCchPrintfW(text,100,tr(L"%u 秒后截屏   ·   Esc 取消",L"Capture in %u s   ·   Esc to cancel"),left);
+            SetWindowTextW(countdown_window,text);ShowWindow(countdown_window,SW_SHOWNOACTIVATE);
+        }
+        return;
+    }
+    close_countdown();
+    if(!capture_gate.due(now)) return;
     if(IsWindowVisible(g_app.window)||!lb::frontend::capture_hidden()) {log_line(L"capture preparation cancelled: settings/popup became visible");cancel_capture_start();return;}
     // Flush submitted composition work, yield a frame, then flush again.
     // No Sleep loop: settings/exit/cancellation keep processing messages.
@@ -510,6 +539,10 @@ static void command(int id) {
     case 602:g_app.english=!g_app.english;if(desktop_menu_active)lb::profile::desktop_menu(g_app.exe,true,true,g_app.english!=FALSE,g_app.data,!g_app.settings.wallpaper_sound);g_app.language=g_app.english?2:1;settings_refresh();save_config();set_status(L"选择壁纸，预览或应用到桌面",L"Choose a wallpaper to preview or apply to your desktop.");break;
     case 700:note_create(g_app.window);break;
     case 701:schedule_capture(false);break;
+    case 721:schedule_capture(false,3000);break;
+    case 722:schedule_capture(false,5000);break;
+    case 723:schedule_capture(false,10000);break;
+    case 724:capture_toggle_pins();break;
     case 702:launcher_show(g_app.window);break;
     case 703: { wchar_t path[LB_PATH];path_join(path,LB_PATH,g_app.data,L"notes");ensure_directory(path);ShellExecuteW(g_app.window,L"open",path,NULL,NULL,SW_SHOWNORMAL);break; }
     case 704:ShellExecuteW(g_app.window,L"open",g_app.data,NULL,NULL,SW_SHOWNORMAL);break;
@@ -636,7 +669,9 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
         if(g_app.page==0) { if(GET_WHEEL_DELTA_WPARAM(wp)<0) { UINT matching=0;for(UINT n=0;n<g_app.count;++n) if((UINT)g_app.items[n].kind==g_app.filter) ++matching;if(grid_offset+2<matching) grid_offset+=2; }else grid_offset=grid_offset>1?grid_offset-2:0;InvalidateRect(window,NULL,FALSE); }return 0;
     case WM_SETCURSOR:if(LOWORD(lp)==HTCLIENT && g_app.hovered) { SetCursor(LoadCursorW(NULL,IDC_HAND));return TRUE; }break;
     case WM_COMMAND:command(LOWORD(wp));return 0;
-    case WM_HOTKEY:if(wp==1||wp==2)command(701);else if(wp==11&&tool_hotkey_registered(11))command(712);else if(wp==12&&tool_hotkey_registered(12))command(702);else if(wp==13&&tool_hotkey_registered(13))command(707);return 0;
+    case WM_POWERBROADCAST:if(!fixture_mode&&(wp==PBT_APMRESUMEAUTOMATIC||wp==PBT_APMRESUMESUSPEND))lb::frontend::note_command(3);break;
+    case WM_TIMECHANGE:if(!fixture_mode)lb::frontend::note_command(3);break;
+    case WM_HOTKEY:if(wp==1||wp==2)command(701);else if(wp==11&&tool_hotkey_registered(11))command(712);else if(wp==12&&tool_hotkey_registered(12))command(702);else if(wp==13&&tool_hotkey_registered(13))command(707);else if(wp==14&&tool_hotkey_registered(14))command(700);else if(wp==15&&tool_hotkey_registered(15))lb::frontend::note_command(2);return 0;
     case WM_KEYDOWN:if(g_app.page==0) { if(wp==VK_SPACE) command(503);else if(wp==VK_RETURN) command(500); }return 0;
     case WM_TIMER:if(wp==34){lb::prefs::rotate();return 0;}if(wp==1) player_tick();else if(wp==9) capture_start_tick();else if(wp==12&&g_app.close_requested) request_exit();else if(wp==13) stress_tick();else if(wp==14) notes_tick();else if(wp==16) lb::taskbar::tick();else if(wp==17) lb::organizer::tick(UINT(wp));else if(wp==18) lb::recording::tick();else if(wp==19) remove_tick();else if(wp==20) lb::pointer::tick();else if(wp==23) lb::performance::tick();return 0;
     case WM_APP+98:lb::thumbnails::receive();return 0;
@@ -667,7 +702,7 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
         DragFinish((HDROP)wp);return 0; }
     case WM_LB_TRAY: {
         UINT event=LOWORD(lp);if(event==NIN_SELECT || event==NIN_KEYSELECT || event==WM_LBUTTONUP) show_main();
-        else if(event==WM_CONTEXTMENU || event==WM_RBUTTONUP) { HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,901,tr(L"打开设置",L"Open settings"));AppendMenuW(menu,MF_STRING,700,tr(L"新建便签",L"New note"));AppendMenuW(menu,MF_STRING,712,lb::recording::active()?tr(L"结束录屏",L"Stop recording"):tr(L"开始录屏",L"Start recording"));AppendMenuW(menu,MF_STRING|(g_app.wallpaper.window&&!g_app.wallpaper.closing?0:MF_GRAYED),502,g_app.wallpaper.paused?tr(L"继续动态壁纸",L"Resume live wallpaper"):tr(L"暂停动态壁纸",L"Pause live wallpaper"));AppendMenuW(menu,MF_STRING,505,tr(L"恢复系统壁纸并停用轮播",L"Restore wallpaper and disable rotation"));AppendMenuW(menu,MF_SEPARATOR,0,NULL);AppendMenuW(menu,MF_STRING,714,tr(L"一键恢复桌面…",L"Restore desktop…"));AppendMenuW(menu,MF_STRING,900,tr(L"退出轻块桌面",L"Quit Light Block Desktop"));POINT p;GetCursorPos(&p);SetForegroundWindow(window);int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,NULL);DestroyMenu(menu);if(id) command(id);PostMessageW(window,WM_NULL,0,0); }return 0;
+        else if(event==WM_CONTEXTMENU || event==WM_RBUTTONUP) { HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,901,tr(L"打开设置",L"Open settings"));AppendMenuW(menu,MF_STRING,700,tr(L"新建便签",L"New note"));if(int state=capture_pins_state())AppendMenuW(menu,MF_STRING,724,state==2?tr(L"恢复隐藏的贴图",L"Restore pins"):tr(L"隐藏全部贴图",L"Hide all pins"));AppendMenuW(menu,MF_STRING,712,lb::recording::active()?tr(L"结束录屏",L"Stop recording"):tr(L"开始录屏",L"Start recording"));AppendMenuW(menu,MF_STRING|(g_app.wallpaper.window&&!g_app.wallpaper.closing?0:MF_GRAYED),502,g_app.wallpaper.paused?tr(L"继续动态壁纸",L"Resume live wallpaper"):tr(L"暂停动态壁纸",L"Pause live wallpaper"));AppendMenuW(menu,MF_STRING,505,tr(L"恢复系统壁纸并停用轮播",L"Restore wallpaper and disable rotation"));AppendMenuW(menu,MF_SEPARATOR,0,NULL);AppendMenuW(menu,MF_STRING,714,tr(L"一键恢复桌面…",L"Restore desktop…"));AppendMenuW(menu,MF_STRING,900,tr(L"退出轻块桌面",L"Quit Light Block Desktop"));POINT p;GetCursorPos(&p);SetForegroundWindow(window);int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,NULL);DestroyMenu(menu);if(id) command(id);PostMessageW(window,WM_NULL,0,0); }return 0;
     }
     case WM_QUERYENDSESSION:return app_session_end(-1);
     case WM_ENDSESSION:return app_session_end(wp?1:0);

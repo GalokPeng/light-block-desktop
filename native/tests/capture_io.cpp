@@ -36,3 +36,19 @@ bool capture_dimensions(HWND owner,int width,int height){
     unique_gdi<HBITMAP> image(CreateBitmap(width,height,1,32,nullptr));
     return write_image(owner,image,GetClipboardSequenceNumber())==WriteResult::copied;
 }
+
+bool capture_color_fixture(HWND owner){
+    Capture c;c.window=owner;c.width=3;c.height=3;c.sample={2,2};
+    c.snapshot.reset(CreateBitmap(3,3,1,32,nullptr));
+    HDC dc=CreateCompatibleDC(nullptr);auto prior=SelectObject(dc,c.snapshot.get());
+    SetPixel(dc,2,2,RGB(3,41,240));SelectObject(dc,prior);DeleteDC(dc);
+    for(bool rgb:{false,true}){
+        if(!copy_sample(c,rgb)||!OpenClipboard(owner))return false;
+        scope_exit close([]{CloseClipboard();});
+        auto data=GetClipboardData(CF_UNICODETEXT);if(!data)return false;
+        auto text=static_cast<wchar_t const*>(GlobalLock(data));if(!text)return false;
+        scope_exit unlock([&]{GlobalUnlock(data);});
+        if(wcscmp(text,rgb?L"rgb(3, 41, 240)":L"#0329F0"))return false;
+    }
+    return true;
+}

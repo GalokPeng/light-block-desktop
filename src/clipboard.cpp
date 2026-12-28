@@ -22,7 +22,7 @@ static void snapshot_keys(Job& job,std::vector<Item> const& rows){
     job.epoch=history_epoch.load();
     if(job.action==Action::clear)for(auto const& row:rows)if(!row.pinned)job.keys.emplace_back(row.id,row.created);
 }
-struct Reply { std::vector<Item> items;std::optional<Item> copied;unique_gdi<HBITMAP> bitmap;uint64_t query_id{};DWORD sequence{};HRESULT error{S_OK};bool copy{},preview{},ui{},recorded{};Action action{};uint64_t selection_id{}; };
+struct Reply { std::vector<Item> items;std::optional<Item> copied;unique_gdi<HBITMAP> bitmap;uint64_t query_id{};DWORD sequence{};HRESULT error{S_OK};bool copy{},preview{},ui{},recorded{},transparent{};Action action{};uint64_t selection_id{}; };
 struct Worker {
     std::mutex mutex;std::condition_variable condition;std::deque<Job> jobs;std::deque<Reply> replies;
     std::thread thread;std::atomic_bool done{},failed{};bool stop{};
@@ -80,7 +80,7 @@ std::vector<BYTE> registered_png(size_t limit,bool editing=false) {
     }
     return {};
 }
-unique_gdi<HBITMAP> decode(std::vector<BYTE>& bytes,bool editing=false) {
+unique_gdi<HBITMAP> decode(std::vector<BYTE>& bytes,bool editing=false,bool* transparent=nullptr) {
     if(bytes.empty()||bytes.size()>UINT_MAX) return {};
     winrt::com_ptr<IWICImagingFactory> factory;
     winrt::com_ptr<IWICStream> stream;
@@ -104,6 +104,10 @@ unique_gdi<HBITMAP> decode(std::vector<BYTE>& bytes,bool editing=false) {
         auto rows=std::min<UINT>(height-y,std::max<UINT>(1,1048576/width));
         WICRect region{0,int(y),int(width),int(rows)};
         if(FAILED(converter->CopyPixels(&region,width*4,width*rows*4,static_cast<BYTE*>(pixels)+size_t(y)*width*4)))return {};
+        if(transparent&&!*transparent){
+            auto first=static_cast<DWORD const*>(pixels)+size_t(y)*width;
+            *transparent=std::any_of(first,first+size_t(rows)*width,[](DWORD pixel){return (pixel>>24)!=255;});
+        }
         y+=rows;
     }
     return result;
@@ -136,7 +140,7 @@ bool open_sequence(DWORD sequence) {
     }
     throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_BUSY));
 }
-std::optional<Item> snapshot(DWORD expected,unique_gdi<HBITMAP>* editor=nullptr,bool try_png=true) {
+std::optional<Item> snapshot(DWORD expected,unique_gdi<HBITMAP>* editor=nullptr,bool try_png=true,bool* transparent=nullptr) {
     if(!open_sequence(expected)) return {};
     unique_gdi<HBITMAP> bitmap;Item item;
     {
@@ -154,8 +158,8 @@ std::optional<Item> snapshot(DWORD expected,unique_gdi<HBITMAP>* editor=nullptr,
         }
     }
     if(!item.image.empty()) {
-        bitmap=decode(item.image,editor!=nullptr);
-        if(!bitmap) return snapshot(expected,editor,false);
+        bitmap=decode(item.image,editor!=nullptr,transparent);
+        if(!bitmap){if(transparent)*transparent=false;return snapshot(expected,editor,false);}
     }
     if(editor) { *editor=std::move(bitmap);return {}; }
     if(item.image.empty()) {
@@ -185,7 +189,7 @@ void start_worker() {
                 try {
                     if(job.action!=Action::edit&&!store) store.emplace(directory()/L"history.sqlite3");
                     if(store&&GetTickCount64()>=prune_at){store->prune();prune_at=GetTickCount64()+900000;}
-                    if(job.action==Action::edit) snapshot(job.sequence,&reply.bitmap);
+                    if(job.action==Action::edit) snapshot(job.sequence,&reply.bitmap,true,&reply.transparent);
                     else if(job.action==Action::capture&&job.epoch==history_epoch.load()&&!lb::prefs::history_paused()){
                         auto item=snapshot(job.sequence);
                         if(item&&job.epoch==history_epoch.load()&&GetClipboardSequenceNumber()==job.sequence&&lb::prefs::clipboard_allowed(GetClipboardOwner())){
@@ -195,7 +199,7 @@ void start_worker() {
                     }
                     else if(job.action==Action::pin) store->toggle_pin(job.id);
                     else if(job.action==Action::remove) store->remove(job.id);else if(job.action==Action::clear) store->clear_selection(job.keys);
-                    else if(job.action==Action::copy||job.action==Action::preview||job.action==Action::inspect) { reply.copied=store->get(job.id);reply.copy=job.action==Action::copy;reply.preview=job.action==Action::preview;if(job.action!=Action::inspect&&reply.copied&&reply.copied->kind) reply.bitmap=decode(reply.copied->image); }
+                    else if(job.action==Action::copy||job.action==Action::preview||job.action==Action::inspect) { reply.copied=store->get(job.id);reply.copy=job.action==Action::copy;reply.preview=job.action==Action::preview;if(job.action!=Action::inspect&&reply.copied&&reply.copied->kind) reply.bitmap=decode(reply.copied->image,false,reply.preview?&reply.transparent:nullptr); }
                     if(job.action==Action::usage){store->prune();store->update_usage();continue;}
                     if(job.action!=Action::inspect&&job.action!=Action::edit) {reply.items=store->list(job.query);store->update_usage();}
                 }catch(winrt::hresult_error const& error) { reply.error=error.code(); }catch(...) { reply.error=E_FAIL; }
@@ -388,7 +392,7 @@ bool message(UINT message,WPARAM wp,LPARAM lp) {
         if(reply.action==Action::edit) {
             if(reply.error==HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) set_status(L"图片超过可编辑尺寸。",L"This image exceeds the editing limit.");
             else if(reply.error==HRESULT_FROM_WIN32(ERROR_BUSY)) set_status(L"剪贴板仍被占用，请再试一次。",L"The clipboard is still busy. Please try again.");
-            else if(reply.bitmap) capture::edit_clipboard_image(std::move(reply.bitmap));
+            else if(reply.bitmap) capture::edit_clipboard_image(std::move(reply.bitmap),reply.transparent);
             else set_status(L"剪贴板中没有可编辑的图片。",L"There is no editable image on the clipboard.");
             continue;
         }
@@ -417,7 +421,7 @@ bool message(UINT message,WPARAM wp,LPARAM lp) {
             if(reply.ui)status_ui(message,FAILED(result));
             if(view.status) SetWindowTextW(view.status,message);
         }
-        else if(reply.preview&&reply.bitmap) { BITMAP info{};GetObjectW(reply.bitmap.get(),sizeof info,&info);POINT point;GetCursorPos(&point);capture_pin_bitmap(reply.bitmap.release(),RECT{point.x,point.y,point.x+info.bmWidth,point.y+info.bmHeight},true); }
+        else if(reply.preview&&reply.bitmap) { BITMAP info{};GetObjectW(reply.bitmap.get(),sizeof info,&info);POINT point;GetCursorPos(&point);capture_pin_bitmap(reply.bitmap.release(),RECT{point.x,point.y,point.x+info.bmWidth,point.y+info.bmHeight},true,false,true,reply.transparent); }
     }return true;
 }
 void show() {

@@ -1,3 +1,14 @@
+# v2.4.0 · 图文便签与截屏标注 / Notes with images and screenshot annotation
+
+- 在便签正文中插入图片，双击标题即可编辑。支持自定义图片背景和配色，移开鼠标后可自动隐藏工具栏。
+- 便签新增回收站，删除后 30 天内可还原。支持找回草稿、查看历史版本、设置重复提醒和自定义提醒音。
+- 截屏工具集中到底部，支持逐点绘制折线和曲线、调整文字描边与背景、选择水印位置。修复了修改已有序号大小会改变后续编号的问题。
+- 改进贴图、剪贴板与长截屏操作，录屏可选择录制模式、帧率及音源，并能在录制时标注。
+- Insert pictures into the body of a note and double-click its title to edit. Customize the background image and colors, and hide controls when the pointer leaves.
+- Restore deleted notes from Trash within 30 days. Recover drafts, review revisions and set recurring reminders with custom sounds.
+- Draw curves and polylines point by point, style text outlines and backgrounds, and position watermarks from the bottom toolbar. Resizing a number no longer changes the next number.
+- Improved pins, clipboard handling and scrolling captures. Choose recording mode, frame rate and audio sources, and annotate while recording.
+
 # v2.3.2 · 分类教程与贴图操作 / User guide and pinned screenshots
 
 - 在「关于」中新增官网和教程入口。教程按功能分类，支持搜索步骤、查看快捷键和排查常见问题。

@@ -46,7 +46,7 @@ static const Field options[]={
  F(4,record_lossless,"无损 MKV 录屏源","Lossless MKV source",CHECK,0,1,"",""),
  F(5,notes_background,"启动时恢复已贴桌面的便签","Restore pinned notes on startup",CHECK,0,1,"",""),
  F(5,clipboard_enabled,"记录本地剪贴板历史（默认关闭）","Record local clipboard history (opt-in)",CHECK,0,1,"",""),
- F(5,hotkeys_enabled,"其他全局快捷键 · Ctrl+Alt+R / Space / V","Other shortcuts · Ctrl+Alt+R / Space / V",CHECK,0,1,"",""),
+ F(5,hotkeys_enabled,"其他全局快捷键 · Ctrl+Alt+R / Space / V / N / H","Other shortcuts · Ctrl+Alt+R / Space / V / N / H",CHECK,0,1,"",""),
  F(0,wallpaper_sound,"视频壁纸声音","Video wallpaper sound",CHECK,0,1,"",""),
  F(4,record_system_audio,"默认录制系统声音","System audio by default",CHECK,0,1,"",""),
  F(4,record_microphone,"默认录制麦克风","Microphone by default",CHECK,0,1,"",""),
@@ -54,13 +54,13 @@ static const Field options[]={
  F(2,taskbar_expand_work_area,"其他窗口铺满","Let windows fill the taskbar area",CHECK,0,1,"",""),
  F(2,taskbar_auto_hide,"自动隐藏","Auto-hide the taskbar",CHECK,0,1,"",""),
  F(1,organizer_screen,"收纳框显示器","Organizer display",COMBO,0,INT_MAX,"",""),
- F(4,record_capture_fps,"采集帧率","Capture frame rate",COMBO,0,4,"12 fps|15 fps|24 fps|30 fps|60 fps","12 fps|15 fps|24 fps|30 fps|60 fps")
+ F(4,record_capture_fps,"采集帧率","Capture frame rate",COMBO,0,6,"5 fps|12 fps|15 fps|16 fps|24 fps|30 fps|60 fps","5 fps|12 fps|15 fps|16 fps|24 fps|30 fps|60 fps")
 };
 #undef F
 static struct { HWND window,viewport,sections[6],controls[ARRAYSIZE(options)],labels[ARRAYSIZE(options)],startup,night,save,start,status;HBRUSH brush;int page,family,scroll,content;bool expanded[6],startup_checked,startup_initial;UINT hotkey_id;Settings draft,baseline; } s_options;
 static int get_value(const Field *f) { int value;memcpy(&value,(BYTE*)&s_options.draft+f->offset,sizeof value);return value; }
 static void set_value(const Field *f,int value) { memcpy((BYTE*)&s_options.draft+f->offset,&value,sizeof value); }
-static const int resolutions[]={0,1080,720,480},rates[]={0,12,15,24,30,60};
+static const int resolutions[]={0,1080,720,480},rates[]={0,12,15,24,30,60},capture_rates[]={5,12,15,16,24,30,60};
 static void choices(HWND combo,const wchar_t *values) {
     wchar_t buffer[600];StringCchCopyW(buffer,600,values);wchar_t *context=NULL,*word=wcstok_s(buffer,L"|",&context);
     while(word) { SendMessageW(combo,CB_ADDSTRING,0,(LPARAM)word);word=wcstok_s(NULL,L"|",&context); }
@@ -196,10 +196,10 @@ BOOL night_light_supported(void) {
 bool valid_capture_hotkey(UINT modifiers,UINT key){
     if(modifiers>15||key<1||key>254||key==VK_F12||key==VK_SHIFT||key==VK_CONTROL||key==VK_MENU||key==VK_LWIN||key==VK_RWIN)return false;
     if(!(modifiers&(MOD_CONTROL|MOD_ALT|MOD_WIN))&&!((key>=VK_F1&&key<=VK_F24)||key==VK_SNAPSHOT))return false;
-    return modifiers!=(MOD_CONTROL|MOD_ALT)||(key!='R'&&key!='V'&&key!=VK_SPACE);
+    return modifiers!=(MOD_CONTROL|MOD_ALT)||(key!='R'&&key!='V'&&key!='N'&&key!='H'&&key!=VK_SPACE);
 }
-static bool tool_registered[3]{};
-bool tool_hotkey_registered(int id){return id>=11&&id<=13&&tool_registered[id-11];}
+static bool tool_registered[3]{},note_registered[2]{};
+bool tool_hotkey_registered(int id){return id>=14&&id<=15?note_registered[id-14]:id>=11&&id<=13&&tool_registered[id-11];}
 template<class Register,class Unregister> static BOOL update_tool_hotkeys(bool (&registered)[3],bool enabled,bool recording,Register add,Unregister remove){
     bool desired[]={enabled||recording,enabled,enabled},added[3]{};UINT keys[]={'R',VK_SPACE,'V'};
     for(int n=0;n<3;++n)if(desired[n]&&!registered[n]){
@@ -208,7 +208,17 @@ template<class Register,class Unregister> static BOOL update_tool_hotkeys(bool (
     for(int n=0;n<3;++n){if(!desired[n]&&registered[n])remove(11+n);registered[n]=desired[n];}return TRUE;
 }
 BOOL configure_tool_hotkeys(bool enabled,bool recording){
-    return update_tool_hotkeys(tool_registered,enabled,recording,[](int id,UINT key){return RegisterHotKey(g_app.window,id,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,key);},[](int id){UnregisterHotKey(g_app.window,id);});
+    bool ok=update_tool_hotkeys(tool_registered,enabled,recording,[](int id,UINT key){return RegisterHotKey(g_app.window,id,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,key);},[](int id){UnregisterHotKey(g_app.window,id);});
+    if(!ok)return FALSE;
+    // An optional note shortcut conflict must never disable capture/recording.
+    for(int i=0;i<2;i++){
+        if(!enabled&&note_registered[i]){UnregisterHotKey(g_app.window,14+i);note_registered[i]=false;}
+        if(enabled&&!note_registered[i]){
+            note_registered[i]=RegisterHotKey(g_app.window,14+i,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,i?'H':'N')!=FALSE;
+            if(!note_registered[i])log_line(L"Note shortcut unavailable: Ctrl+Alt+%c",i?'H':'N');
+        }
+    }
+    return TRUE;
 }
 static void apply_wallpaper_audio(){
     auto &wallpaper=g_app.wallpaper;bool muted=g_app.settings.wallpaper_sound==0;
@@ -233,7 +243,7 @@ static BOOL apply(void) {
         memcpy(&baseline,reinterpret_cast<BYTE*>(&s_options.baseline)+f->offset,sizeof baseline);
         if(f->kind==CHECK) value=SendMessageW(control,BM_GETCHECK,0,0)==BST_CHECKED;
         else if(f->kind==SLIDER) value=int(SendMessageW(control,TBM_GETPOS,0,0));
-        else if(f->kind==COMBO) { value=int(SendMessageW(control,CB_GETCURSEL,0,0));if(f->offset==offsetof(Settings,monitor)||f->offset==offsetof(Settings,organizer_screen))value=int(SendMessageW(control,CB_GETITEMDATA,value,0));if(f->offset==offsetof(Settings,record_resolution)) value=resolutions[std::clamp(value,0,3)];if(f->offset==offsetof(Settings,record_fps)) value=rates[std::clamp(value,0,5)];if(f->offset==offsetof(Settings,record_capture_fps))value=rates[1+std::clamp(value,0,4)]; }
+        else if(f->kind==COMBO) { value=int(SendMessageW(control,CB_GETCURSEL,0,0));if(f->offset==offsetof(Settings,monitor)||f->offset==offsetof(Settings,organizer_screen))value=int(SendMessageW(control,CB_GETITEMDATA,value,0));if(f->offset==offsetof(Settings,record_resolution)) value=resolutions[std::clamp(value,0,3)];if(f->offset==offsetof(Settings,record_fps)) value=rates[std::clamp(value,0,5)];if(f->offset==offsetof(Settings,record_capture_fps))value=capture_rates[std::clamp(value,0,6)]; }
         else if(f->kind==HOTKEY) { WORD key=WORD(SendMessageW(control,HKM_GETHOTKEY,0,0));BYTE flags=HIBYTE(key);int mods=((flags&HOTKEYF_CONTROL)?MOD_CONTROL:0)|((flags&HOTKEYF_ALT)?MOD_ALT:0)|((flags&HOTKEYF_SHIFT)?MOD_SHIFT:0);value=LOBYTE(key)|(mods<<16);baseline|=s_options.baseline.capture_modifiers<<16; }
         if(f->offset==offsetof(Settings,taskbar_auto_hide)&&!g_app.settings.taskbar_expand_work_area) continue;
         if(value==baseline) continue;
@@ -255,7 +265,7 @@ int settings_describe(int id,UiSetting* out) {
     if(field.kind==COMBO) {
         for(auto p=out->choices;*p;++p) if(*p==L'|') ++out->choice_count;if(*out->choices) ++out->choice_count;
         if(field.offset==offsetof(Settings,monitor)||field.offset==offsetof(Settings,organizer_screen)) {describe_displays(*out,field.offset==offsetof(Settings,organizer_screen));return 1;}
-        for(int n=0;n<out->choice_count&&n<24;++n) out->choice_values[n]=field.offset==offsetof(Settings,record_resolution)?resolutions[n]:field.offset==offsetof(Settings,record_fps)?rates[n]:field.offset==offsetof(Settings,record_capture_fps)?rates[n+1]:n;
+        for(int n=0;n<out->choice_count&&n<24;++n) out->choice_values[n]=field.offset==offsetof(Settings,record_resolution)?resolutions[n]:field.offset==offsetof(Settings,record_fps)?rates[n]:field.offset==offsetof(Settings,record_capture_fps)?capture_rates[n]:n;
     }
     if(field.kind==HOTKEY) out->value|=g_app.settings.capture_modifiers<<16;return 1;
 }

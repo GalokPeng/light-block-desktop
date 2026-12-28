@@ -43,18 +43,32 @@ int recognize(unsigned char const* data,int width,int height,int lang,wchar_t* o
     using namespace winrt::Windows;
     if(!data||width<1||height<1||width>4096||height>4096||!length)return -1;
     std::wstring text;
-    if(lang==0||lang==3){
+    if(lang==0||lang==3||lang==4){
         std::unique_ptr<quirc,decltype(&quirc_destroy)> qr(quirc_new(),quirc_destroy);
         if(qr&&quirc_resize(qr.get(),width,height)==0){
             memcpy(quirc_begin(qr.get(),nullptr,nullptr),data,size_t(width)*height);quirc_end(qr.get());
             for(int i=0;i<quirc_count(qr.get());++i){
                 quirc_code code{};quirc_data value{};quirc_extract(qr.get(),i,&code);
+                if(lang==4){
+                    // Never decode or export the payload in privacy mode. Even an
+                    // unreadable rotated code should be offered for review.
+                    int l=width,t=height,r=0,b=0;
+                    for(auto corner:code.corners){
+                        l=std::min(l,corner.x);r=std::max(r,corner.x);
+                        t=std::min(t,corner.y);b=std::max(b,corner.y);
+                    }
+                    l=std::clamp(l,0,width);r=std::clamp(r,0,width);
+                    t=std::clamp(t,0,height);b=std::clamp(b,0,height);
+                    if(r>l&&b>t)text+=L"QR\t"+std::to_wstring(l)+L"\t"+std::to_wstring(t)+L"\t"+std::to_wstring(r)+L"\t"+std::to_wstring(b)+L"\n\n";
+                    if(i>=255)break;
+                    continue;
+                }
                 if(quirc_decode(&code,&value)){quirc_flip(&code);if(quirc_decode(&code,&value))continue;}
                 if(value.payload_len)text+=L"QR  "+std::wstring(winrt::to_hstring(std::string_view(reinterpret_cast<char const*>(value.payload),size_t(value.payload_len))))+L"\r\n";
             }
         }
     }
-    int status=1;
+    auto qr_length=text.size();int status=1;
     if(lang!=3)try{
         lb::com_apartment init(COINIT_MULTITHREADED);
         using namespace Media::Ocr;
@@ -88,6 +102,7 @@ int recognize(unsigned char const* data,int width,int height,int lang,wchar_t* o
             }
         }
     }catch(...){status=-1;}
+    if(lang==4&&qr_length&&(status<=0||text.size()>=length)){text.resize(qr_length);status=3;}
     if(FAILED(StringCchCopyW(out,length,text.c_str())))return -1;
     return status;
 }catch(...){return -1;}

@@ -71,6 +71,11 @@ bool initialize(bool visible) {
 bool active() { return exports!=nullptr; }int run() { return exports?exports->run():-1; }
 void show(int page) { if(exports) exports->show(page); }void hide() { if(exports) exports->hide(); }
 HWND preview_host() { return exports?HWND(exports->preview_host()):nullptr; }
+bool note_command(int command,uintptr_t value){
+    if(!module||!exports)return false;
+    auto fn=reinterpret_cast<int(*)(int,uintptr_t)>(GetProcAddress(module,"LightBlockNotesV1"));
+    return fn&&fn(command,value);
+}
 bool note_open(wchar_t const* file,bool activate) { if(!exports) return false;exports->note_open(file,activate);return true; }
 bool note_close(wchar_t const* file) { if(!exports) return false;exports->note_close(file);return true; }
 bool notes_shutdown(bool preserve) { return !exports||exports->notes_shutdown(preserve)!=0; }

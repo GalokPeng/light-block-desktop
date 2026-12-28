@@ -4,7 +4,7 @@
 <p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>下载最新安装包</strong></a> · <a href="#功能展示">功能展示</a> · <a href="https://light-block-desktop.vercel.app/?lang=zh">产品官网</a> · <a href="README.en.md">English</a> · <a href="https://light-block-desktop.vercel.app/guide/">使用教程</a> · <a href="CHANGES.md">更新日志</a></p>
 
 
-**v2.3.2 正式版。**「关于」新增官网与分类教程。贴图滚轮缩放，Ctrl + 滚轮调透明度，Shift + 滚轮浏览长图。改善视频封面和剪贴板历史体验。
+**v2.4.0 正式版。** 便签支持正文插图、自定义背景、重复提醒和删除后 30 天内恢复。截屏支持逐点绘制曲线、文字描边和水印定位，录屏时也可以直接标注。
 
 ## 下载与安装
 

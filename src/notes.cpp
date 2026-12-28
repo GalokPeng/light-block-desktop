@@ -89,6 +89,8 @@ void note_close_saved(const wchar_t *file) { if(lb::frontend::note_close(file)) 
 BOOL notes_flush(void) { BOOL ok=TRUE;for(auto& note:notes) if(note.window) ok=note_save(&note)&&ok;return ok; }
 BOOL notes_shutdown(void) { if(!lb::frontend::notes_shutdown(true)) return FALSE;shutting_down=TRUE;KillTimer(g_app.window,14);for(UINT i=0;i<ARRAYSIZE(notes);++i) if(notes[i].window) { SendMessageW(notes[i].window,WM_CLOSE,0,0);if(notes[i].window) { shutting_down=FALSE;return FALSE; } }return TRUE; }
 void notes_restore(void) {
-    shutting_down=FALSE;wchar_t directory[LB_PATH],pattern[LB_PATH],file[LB_PATH];path_join(directory,LB_PATH,g_app.data,L"notes");path_join(pattern,LB_PATH,directory,L"note-*.txt");WIN32_FIND_DATAW data;HANDLE find=FindFirstFileW(pattern,&data);if(find==INVALID_HANDLE_VALUE) return;
-    if(g_app.settings.notes_background) do { path_join(file,LB_PATH,directory,data.cFileName);if(note_meta_get(file,L"pinned",0) && !note_meta_get(file,L"archived",0)) note_open_saved(file,FALSE); }while(FindNextFileW(find,&data));FindClose(find);notes_tick();
+    shutting_down=FALSE;
+    if(lb::frontend::note_command(4,g_app.settings.notes_background!=0)){notes_tick();return;}
+    wchar_t directory[LB_PATH],pattern[LB_PATH],file[LB_PATH];path_join(directory,LB_PATH,g_app.data,L"notes");path_join(pattern,LB_PATH,directory,L"note-*.txt");WIN32_FIND_DATAW data;HANDLE find=FindFirstFileW(pattern,&data);if(find==INVALID_HANDLE_VALUE){notes_tick();return;}
+    if(g_app.settings.notes_background) do { path_join(file,LB_PATH,directory,data.cFileName);if(!note_meta_get(file,L"deleted",0) && note_meta_get(file,L"pinned",0) && !note_meta_get(file,L"archived",0)) note_open_saved(file,FALSE); }while(FindNextFileW(find,&data));FindClose(find);notes_tick();
 }

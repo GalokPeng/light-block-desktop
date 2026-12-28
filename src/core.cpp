@@ -139,7 +139,7 @@ void load_config(void) {
     for(UINT n=0;n<ARRAYSIZE(fields);++n) { const SettingField *f=&fields[n];int value=(int)GetPrivateProfileIntW(f->section,f->key,f->initial,g_app.config);if(value<f->low || value>f->high) value=f->initial;memcpy((BYTE*)&g_app.settings+f->offset,&value,sizeof value); }
     auto& capture=g_app.settings.record_capture_fps;
     if(!capture)capture=g_app.settings.record_fps; // preserve existing capture behavior on upgrade
-    if(capture!=12&&capture!=15&&capture!=24&&capture!=30&&capture!=60)capture=24;
+    if(capture!=5&&capture!=16&&capture!=12&&capture!=15&&capture!=24&&capture!=30&&capture!=60)capture=24;
     if(!valid_capture_hotkey(UINT(g_app.settings.capture_modifiers),UINT(g_app.settings.capture_key))){g_app.settings.capture_modifiers=MOD_CONTROL|MOD_ALT;g_app.settings.capture_key='A';}
     const wchar_t* views[]={L"view_top",L"view_center",L"view_bottom"};for(int n=0;n<3;++n)g_app.settings.organizer_views[n]=std::clamp(int(GetPrivateProfileIntW(L"organizer",views[n],n==g_app.settings.organizer_alignment?g_app.settings.organizer_view:0,g_app.config)),0,2);g_app.settings.organizer_view=g_app.settings.organizer_views[g_app.settings.organizer_alignment];
     for(int i=0;i<16;++i){

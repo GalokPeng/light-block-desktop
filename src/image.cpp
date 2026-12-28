@@ -91,13 +91,30 @@ HBITMAP image_thumbnail(const wchar_t *path,UINT width,UINT height) {
     lb::unique_gdi<HBITMAP> bitmap(CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&pixels,nullptr,0));if(!bitmap || FAILED(converter->CopyPixels(nullptr,width*4,width*height*4,static_cast<BYTE*>(pixels)))) return nullptr;return bitmap.release();
 }
 BOOL save_png(HBITMAP bitmap,const wchar_t *path,bool alpha) {
-    wchar_t temp[LB_PATH];if(FAILED(StringCchPrintfW(temp,LB_PATH,L"%s.partial",path))) return FALSE;
+    return save_capture_image(bitmap,path,0,true,alpha);
+}
+BOOL save_capture_image(HBITMAP bitmap,const wchar_t *path,int jpeg_quality,bool overwrite,bool alpha) {
+    if(!bitmap||!path||!*path||jpeg_quality<0||jpeg_quality>100||(jpeg_quality&&alpha))return FALSE;
+    // Reserve a fresh sibling. Never reuse, truncate or remove somebody else's .partial.
+    wchar_t temp[LB_PATH];GUID guid{};wchar_t id[40]{};
+    if(FAILED(CoCreateGuid(&guid))||!StringFromGUID2(guid,id,40)||
+       FAILED(StringCchPrintfW(temp,LB_PATH,L"%s.%s.partial",path,id)))return FALSE;
+    HANDLE reservation=CreateFileW(temp,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(reservation==INVALID_HANDLE_VALUE)return FALSE;
+    CloseHandle(reservation);
     bool committed=false;lb::scope_exit cleanup([&]{if(!committed) DeleteFileW(temp);});
     {
         winrt::com_ptr<IWICImagingFactory> factory;winrt::com_ptr<IWICBitmap> source;winrt::com_ptr<IWICStream> stream;winrt::com_ptr<IWICBitmapEncoder> encoder;winrt::com_ptr<IWICBitmapFrameEncode> frame;winrt::com_ptr<IPropertyBag2> bag;
-        if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_IWICImagingFactory,factory.put_void()))||FAILED(factory->CreateBitmapFromHBITMAP(bitmap,nullptr,alpha?WICBitmapUsePremultipliedAlpha:WICBitmapIgnoreAlpha,source.put()))||FAILED(factory->CreateStream(stream.put()))||FAILED(stream->InitializeFromFilename(temp,GENERIC_WRITE))||FAILED(factory->CreateEncoder(GUID_ContainerFormatPng,nullptr,encoder.put()))||FAILED(encoder->Initialize(stream.get(),WICBitmapEncoderNoCache))||FAILED(encoder->CreateNewFrame(frame.put(),bag.put()))||FAILED(frame->Initialize(bag.get()))) return FALSE;
+        if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_IWICImagingFactory,factory.put_void()))||FAILED(factory->CreateBitmapFromHBITMAP(bitmap,nullptr,alpha?WICBitmapUsePremultipliedAlpha:WICBitmapIgnoreAlpha,source.put()))||FAILED(factory->CreateStream(stream.put()))||FAILED(stream->InitializeFromFilename(temp,GENERIC_WRITE))||FAILED(factory->CreateEncoder(jpeg_quality?GUID_ContainerFormatJpeg:GUID_ContainerFormatPng,nullptr,encoder.put()))||FAILED(encoder->Initialize(stream.get(),WICBitmapEncoderNoCache))||FAILED(encoder->CreateNewFrame(frame.put(),bag.put())) )return FALSE;
+        if(jpeg_quality){
+            if(!bag)return FALSE;
+            PROPBAG2 property{};property.pstrName=const_cast<wchar_t*>(L"ImageQuality");
+            VARIANT value{};value.vt=VT_R4;value.fltVal=float(jpeg_quality)/100.f;
+            if(FAILED(bag->Write(1,&property,&value)))return FALSE;
+        }
+        if(FAILED(frame->Initialize(bag.get())))return FALSE;
         UINT width=0,height=0;source->GetSize(&width,&height);WICPixelFormatGUID format=alpha?GUID_WICPixelFormat32bppBGRA:GUID_WICPixelFormat24bppBGR;
         if(FAILED(frame->SetSize(width,height))||FAILED(frame->SetPixelFormat(&format))||FAILED(frame->WriteSource(source.get(),nullptr))||FAILED(frame->Commit())||FAILED(encoder->Commit())) return FALSE;
     }
-    committed=MoveFileExW(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;return committed;
+    committed=MoveFileExW(temp,path,(overwrite?MOVEFILE_REPLACE_EXISTING:0)|MOVEFILE_WRITE_THROUGH)!=FALSE;return committed;
 }

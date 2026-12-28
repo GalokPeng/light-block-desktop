@@ -265,6 +265,7 @@ int run_self_tests(const wchar_t *report) {
     check(lb::capture::hit_tests(),L"annotation-outline-font-mosaic-hit-and-noop-history");
     check(lb::capture::history_budget_tests(),L"annotation-history-eight-mib-budget-and-move-transfer");
     check(lb::capture::wheel_tests(),L"capture-discrete-wheel-target-accumulation-number-history-text-gesture");
+    check(lb::capture::capture_feature_tests(g_app.data),L"capture-loupe-effects-privacy-pin-limit-retry-thumbnail-and-resource-budget");
     check(capture_pin_tests(),L"pin-wheel-zoom-ctrl-opacity-shift-scroll-glow-content-position-anchor-context-and-escape");
     check(lb::capture::editor_tests(),L"capture-empty-text-style-keeps-editor-caret-and-number-counter");
     check(lb::capture::selection_tests(),L"capture-reselect-stale-recording-right-click-and-drag");

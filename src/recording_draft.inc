@@ -2,7 +2,7 @@
 namespace drafts {
 constexpr size_t budget=16*1024*1024;
 struct Data {
-    std::vector<char> bytes;size_t at{};bool reading{};
+    std::vector<char> bytes;size_t at{};bool reading{},extended{},effects{};
     template<typename T> void field(T& value){
         static_assert(std::is_integral_v<T>);
         if(reading){if(at+sizeof(T)>bytes.size())throw 1;memcpy(&value,bytes.data()+at,sizeof(T));at+=sizeof(T);}
@@ -16,6 +16,17 @@ struct Data {
         auto& s=a.style;field(s.color);bounded(s.width,1,512);bounded(s.radius,0,4096);bounded(s.font_size,1,1024);
         bounded(s.number,0,1000000);bounded(s.block_size,1,4096);
         flag(s.filled);flag(s.dashed);flag(s.bold);flag(s.italic);flag(s.underline);string(s.font,256);string(a.text,262144);
+        if(extended){
+            bounded(s.numbering,0,4);bounded(s.path,0,2);bounded(s.tips,0,3);bounded(s.marker,0,2);
+            flag(s.outline);flag(s.background);flag(s.box_erase);flag(s.multiply);flag(s.solid_mask);
+            if(effects){
+                bounded(s.outline_width,1,20);bounded(s.outline_color,-1,0xffffff);bounded(s.back_color,-1,0xffffff);
+                bounded(s.back_opacity,0,100);bounded(s.back_radius,0,64);bounded(s.back_padding,0,64);
+            }else if(reading){
+                s.outline_width=std::clamp(s.font_size/18,1,5);
+                s.back_padding=s.back_radius=0;s.back_opacity=81;
+            }
+        }
         int n=int(a.points.size());bounded(n,tool==int(capture::Tool::sequence)?0:1,1000000);
         if(reading&&size_t(n)*8>bytes.size()-at)throw 1;
         if(reading)a.points.resize(n);for(auto& p:a.points){field(p.x);field(p.y);if(p.x< -131072||p.y< -131072||p.x>131072||p.y>131072)throw 1;}
@@ -37,7 +48,10 @@ template<class Snapshot> bool transfer(Snapshot& v,bool reading,bool recovery=fa
         std::ifstream f(file,std::ios::binary|std::ios::ate);if(!f||f.tellg()<0||f.tellg()>std::streamoff(budget))return false;
         d.bytes.resize(size_t(f.tellg()));f.seekg(0);if(!f.read(d.bytes.data(),std::streamsize(d.bytes.size())))return false;
     }
-    for(DWORD expected:{DWORD(0x3144424c),attr.nFileSizeLow,attr.nFileSizeHigh,attr.ftLastWriteTime.dwLowDateTime,attr.ftLastWriteTime.dwHighDateTime, DWORD(v.source_width),DWORD(v.source_height)}){
+    DWORD magic=0x3344424c;d.field(magic);
+    if(magic!=0x3144424c&&magic!=0x3244424c&&magic!=0x3344424c)return false;
+    d.extended=magic!=0x3144424c;d.effects=magic==0x3344424c;
+    for(DWORD expected:{attr.nFileSizeLow,attr.nFileSizeHigh,attr.ftLastWriteTime.dwLowDateTime,attr.ftLastWriteTime.dwHighDateTime, DWORD(v.source_width),DWORD(v.source_height)}){
         auto n=expected;d.field(n);if(n!=expected)return false;
     }
     auto& r=v.range;

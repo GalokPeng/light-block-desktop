@@ -83,6 +83,29 @@ inline void draw_icon(QPainter& painter, QString const& key, QColor color) {
         line({{14,6},{18,10}});
     }
     else if (key == "highlight") { line({{5,15},{15,5},{20,10},{10,20},{5,20},{5,15}}); line({{8,12},{13,17}}); line({{3,22},{15,22}}); }
+    else if (key == "outline") {
+        painter.setPen(QPen(color,1.55,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        line({{4,4},{20,4},{20,8},{14,8},{14,20},{10,20},{10,8},{4,8},{4,4}});
+    }
+    else if (key == "textBackground") {
+        painter.setPen(QPen(color,1.6,Qt::DotLine,Qt::RoundCap));
+        painter.drawRoundedRect(QRectF(3,3,18,18),4,4);
+        painter.setPen(QPen(color,1.8,Qt::SolidLine,Qt::RoundCap));
+        line({{8,8},{16,8}});line({{12,8},{12,16}});
+    }
+    else if (key == "down") { line({{5,9},{12,16},{19,9}}); }
+    else if (key == "watermark") {
+        QPainterPath drop;drop.moveTo(12,2);drop.cubicTo(9,7,5,11,5,15);
+        drop.cubicTo(5,24,19,24,19,15);drop.cubicTo(19,11,15,7,12,2);
+        painter.drawPath(drop);painter.drawArc(QRectF(8,12,7,7),182*16,88*16);
+    }
+    else if (key == "spotlight") {
+        painter.drawEllipse(QRectF(5,5,14,14));line({{12,1},{12,3}});line({{12,21},{12,23}});
+        line({{1,12},{3,12}});line({{21,12},{23,12}});line({{8,12},{11,15},{16,9}});
+    }
+    else if (key == "magnify") {painter.drawEllipse(QRectF(3,3,14,14));line({{15,15},{21,21}});line({{7,10},{13,10}});line({{10,7},{10,13}});}
+    else if (key == "polyline")line({{2,17},{9,8},{15,15},{22,5}});
+    else if (key == "curve") {QPainterPath path;path.moveTo(2,19);path.cubicTo(6,-11,14,33,22,4);painter.drawPath(path);}
     else if (key == "line") line({{4,19},{20,5}});
     else if (key == "arrow") { line({{4,19},{20,5}}); line({{13,5},{20,5},{20,12}}); }
     else if (key == "text") { line({{5,5},{19,5}}); line({{12,5},{12,20}}); line({{8,20},{16,20}}); }
@@ -169,7 +192,19 @@ public:
     explicit ArrowChoice(QWidget* parent=nullptr):Base(parent) { this->setEditable(false); }
 protected:
     void paintEvent(QPaintEvent* event) override {
-        Base::paintEvent(event);
+        if constexpr(std::is_same_v<Base,QFontComboBox>){
+            QStyleOptionComboBox option;this->initStyleOption(&option);
+            auto name=option.currentText;
+            if(this->property("localizedFont").toBool()){
+                if(name=="Microsoft YaHei UI")name=this->width()<120?"微软雅黑":"微软雅黑 UI";
+                else if(name=="Microsoft YaHei")name="微软雅黑";
+                else if(name=="SimSun")name="宋体";
+                else if(name=="SimHei")name="黑体";
+            }
+            option.currentText=this->fontMetrics().elidedText(name,Qt::ElideRight,std::max(1,this->width()-40));
+            QStylePainter p(this);p.drawComplexControl(QStyle::CC_ComboBox,option);
+            p.drawControl(QStyle::CE_ComboBoxLabel,option);
+        }else Base::paintEvent(event);
         QPainter painter(this);painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(QPen(this->isEnabled()?QColor("#aab3c0"):QColor("#596372"),1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
         const qreal x=this->layoutDirection()==Qt::RightToLeft?12:this->width()-12;

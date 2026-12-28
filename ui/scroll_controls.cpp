@@ -27,7 +27,9 @@ public:
     }
     void refresh(UiScrollState const& state){state_=state;if(!have_image_||revision_!=state.revision){auto image=copy_bitmap(state.thumbnail);if(!image.isNull()){preview->image=std::move(image);++copies;have_image_=true;revision_=state.revision;preview->update();}}
         int height=std::clamp(qRound(state.preview_height/devicePixelRatioF())+10,64,330);bool changed=preview->height()!=height||status->text()!=ui::s(state.status);
-        if(preview->height()!=height)preview->setFixedHeight(height);status->setText(ui::s(state.status));next->setEnabled(state.can_next);undo->setEnabled(state.can_undo);less->setEnabled(state.can_undo);more->setEnabled(state.can_undo);finish->setEnabled(!state.finishing);
+        if(preview->height()!=height)preview->setFixedHeight(height);status->setText(ui::s(state.status));
+        next->setText(state.save_instead_of_next?text(state,"保存 PNG…","Save PNG…"):text(state,"采集下一屏","Capture next"));
+        next->setEnabled(state.can_next);undo->setEnabled(state.can_undo);less->setEnabled(state.can_undo);more->setEnabled(state.can_undo);finish->setEnabled(!state.finishing);
         if(changed){auto card=preview->parentWidget();auto content=card->layout();content->invalidate();auto margins=content->contentsMargins();int available=width()-margins.left()-margins.right()-2;int wanted=margins.top()+margins.bottom()+2;
             for(int n=0;n<content->count();++n){auto item=content->itemAt(n);int item_height=item->widget()==preview?height:(item->hasHeightForWidth()?item->heightForWidth(available):item->sizeHint().height());wanted+=std::max(item->minimumSize().height(),item_height);if(n)wanted+=content->spacing();}
             if(card->height()!=wanted)card->setFixedHeight(wanted);if(this->height()!=wanted)setFixedHeight(wanted);layout()->invalidate();layout()->activate();content->setGeometry(card->contentsRect());}}

@@ -348,6 +348,9 @@ inline bool fixtures(QJsonObject& report){
     auto boxes=privateBoxes("10\t6\t40\t16\t138\n42\t6\t72\t16\t1234\n73\t6\t95\t16\t5678\n\n0\t36\t60\t47\tdemo@sample.org\n\n4\t50\t30\t59\t123456",
         {100,60},{200,120});
     bool masked=boxes.size()==2&&boxes.first().bounds==QRect(14,6,182,32)&&boxes.last().bounds.x()==0;
+    auto extra=privateBoxes("2\t2\t50\t14\thttps://\n50\t2\t152\t14\texample.org/a?q=1\n\n5\t25\t44\t40\t192.168.\n44\t25\t100\t40\t1.1,\n\n0\t51\t100\t64\t256.0.0.1\n\nQR\t0\t74\t40\t100\n\nQR\t0\t74\t40\t100\n\n",{160,100},{320,200});
+    bool network=extra.size()==3&&extra[0].bounds.contains(QPoint(302,16))&&extra[1].bounds.contains(QPoint(190,70))&&extra[2].bounds.contains(QPoint(0,199));
+    report["privacy_url_ipv4_qr_bounds"]=network;masked=masked&&network;
     report["redaction_split_words_and_scaling"]=masked;if(!masked)return false;
     auto ext=backend();if(!ext)return false;
     QTemporaryDir temp;if(!temp.isValid())return false;
@@ -373,6 +376,18 @@ inline bool fixtures(QJsonObject& report){
     wchar_t text[4096]{};
     bool qr=ext->recognize(code,174,174,3,text,4096)==1&&s(text).contains("LB-QR-TEST");
     report["offline_qr_payload"]=qr;
+    auto qrGuard=QtConcurrent::run([&]{
+        unsigned char rotated[174*174]{};
+        for(int y=0;y<174;++y)for(int x=0;x<174;++x)rotated[y*174+x]=code[(173-x)*174+y];
+        wchar_t regions[4096]{};
+        if(ext->recognize(rotated,174,174,4,regions,4096)<=0||s(regions).contains("LB-QR-TEST"))return false;
+        auto candidates=privateBoxes(s(regions),{174,174},{174,174});
+        if(candidates.isEmpty()||!candidates.first().bounds.contains(QRect(25,25,124,124)))return false;
+        auto box=candidates.first().bounds;
+        for(int y=box.top();y<=box.bottom();++y)memset(rotated+y*174+box.left(),0,box.width());
+        return ext->recognize(rotated,174,174,3,regions,4096)==1&&s(regions).isEmpty();
+    });
+    qrGuard.waitForFinished();qr=qr&&qrGuard.result();report["rotated_qr_mask_no_payload"]=qr;
     for(int lang:{1,2}){
         QImage image(640,120,QImage::Format_Grayscale8);image.fill(Qt::white);
         QPainter p(&image);QFont f("Microsoft YaHei");f.setPixelSize(54);p.setFont(f);p.setPen(Qt::black);
@@ -494,8 +509,8 @@ extern "C" __declspec(dllexport) int LightBlockRecognizeV2(uintptr_t handle,uint
                     item->setIcon(QPixmap::fromImage(thumb.scaled(168,36,Qt::KeepAspectRatio,Qt::SmoothTransformation)));choices->setIconSize({168,36});
                 }
                 cover->setEnabled(choices->count()>0);
-                info->setText(choices->count()?ui::tr("识别可能遗漏或扩大范围。确认后请检查遮挡效果，Ctrl+Z 可撤销。","Review the result for missed or oversized masks. Ctrl+Z undoes the batch."):
-                    ui::tr("未匹配到手机号、邮箱或证件号。请人工核对后再分享。","No matching phone, email or ID. Check manually before sharing."));return;
+                info->setText(result.first==3?ui::tr("仅检出二维码，文字识别不可用，请人工检查。","QR only. Text recognition unavailable. Check manually."):choices->count()?ui::tr("识别可能遗漏或扩大范围。确认后请检查遮挡效果，Ctrl+Z 可撤销。","Review the result for missed or oversized masks. Ctrl+Z undoes the batch."):
+                    ui::tr("未匹配到敏感文字、网址、IP 或二维码。分享前请人工核对。","No sensitive text, URL, IP or QR found. Check manually before sharing."));return;
             }
             output->setPlainText(result.second);
             copy->setEnabled(!result.second.isEmpty());

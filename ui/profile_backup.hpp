@@ -23,8 +23,8 @@ inline bool personal(QString const& key){
     return key=="albums.json"||key=="appearance.json"||key=="rename-presets.json";
 }
 inline bool allowed(QString const& key){
-    static QRegularExpression note(R"(\Anotes/note-[a-z0-9A-Z_-]{1,128}\.txt(?:\.ini)?\z)");
-    return personal(key)||key=="capture-styles.txt"||key=="preferences.json"||key=="settings.ini"||key=="organizer.json"||key=="library.json"||note.match(key).hasMatch();
+    static QRegularExpression note(R"(\Anotes/note-[a-z0-9A-Z_-]{1,128}\.txt(?:\.ini|\.rich)?\z)");
+    return personal(key)||key=="note-preferences.json"||key=="capture-styles.txt"||key=="preferences.json"||key=="settings.ini"||key=="organizer.json"||key=="library.json"||note.match(key).hasMatch();
 }
 inline thread_local UiPlusApi const* restoring{};
 inline bool readablePreferences(QByteArray const& data){
@@ -42,6 +42,11 @@ inline bool valid(QString const& key,QByteArray const& data){
     if(key.startsWith("notes/"))return data.size()<=4*1024*1024;
     if(key=="capture-styles.txt")return data.size()<=8192&&data.startsWith("1\n")&&!data.contains('\0');
     auto object=QJsonDocument::fromJson(data).object();
+    if(key=="note-preferences.json"){
+        static QRegularExpression hex(R"(\A#[a-fA-F0-9]{6}\z)");
+        return data.size()<=2048&&object["minimal"].isBool()&&object["tone"].toInt(-1)>=0&&object["tone"].toInt(-1)<=5
+            &&hex.match(object["tint"].toString()).hasMatch()&&hex.match(object["accent"].toString()).hasMatch();
+    }
     if(personal(key)){
         if(data.size()>8*1024*1024||!QJsonDocument::fromJson(data).isObject())return false;
         for(auto it=object.constBegin();it!=object.constEnd();++it){
@@ -95,8 +100,8 @@ inline QByteArray read(QString const& file,int limit){
 }
 inline bool collect(QString const& root,Files& out){
     if(!safe(root))return false;
-    QStringList names{"settings.ini","preferences.json","organizer.json","library.json","albums.json","appearance.json","rename-presets.json","capture-styles.txt"};
-    for(auto const& name:QDir(path(root,"notes")).entryList({"note-*.txt","note-*.txt.ini"},QDir::Files|QDir::Hidden))
+    QStringList names{"settings.ini","preferences.json","note-preferences.json","organizer.json","library.json","albums.json","appearance.json","rename-presets.json","capture-styles.txt"};
+    for(auto const& name:QDir(path(root,"notes")).entryList({"note-*.txt","note-*.txt.ini","note-*.txt.rich"},QDir::Files|QDir::Hidden))
         names<<"notes/"+name;
     if(names.size()>MaxFiles)return false;
     int left=MaxBytes;
@@ -292,6 +297,8 @@ inline bool fixture_tests(){
     QString name="notes/note-test.txt";
     QString text="[appearance]\r\ndark=1\r\n[organizer]\r\norganizer_screen=7\r\n";
     QByteArray ini("\xff\xfe",2);ini.append(reinterpret_cast<const char*>(text.utf16()),text.size()*2);
+    if(!valid("note-preferences.json",R"({"tone":2,"minimal":true,"tint":"#a6e4ca","accent":"#2288ff"})")||
+       valid("note-preferences.json",R"({"tone":9,"minimal":true,"tint":"#a6e4ca","accent":"#2288ff"})"))return false;
     Files files{{"settings.ini",ini},{name,"old"},{"organizer.json",R"({"schema":1,"groups":[{"id":"docs"}],"entries":[]})"}};
     if(!apply(root,files)||!save(dir.filePath("clipboard.dat"),"private"))return false;
     auto file=dir.filePath("pending-restore.lbbackup");Files decoded;

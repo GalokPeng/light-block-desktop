@@ -3,7 +3,7 @@
 #include <wchar.h>
 
 // Plain data only: the native engine and Qt UI use separate C++ runtimes.
-enum { LB_RECORDING_UI_ABI = 7 };
+enum { LB_RECORDING_UI_ABI = 8 };
 struct UiRecordingState {
     int phase, english, paused, stopping, progress_percent, stop_hotkey;
     int width, height, format, resolution, fps, quality, gif_fast;
@@ -13,6 +13,7 @@ struct UiRecordingState {
     int editing_crop, system_audio, microphone, audio_merging;
     int has_audio, preview_muted;
     int can_undo,can_redo,system_level,mic_level,pinned,disk_seconds,low_space;
+    int capture_rate,quick,record_paused;
 };
 struct UiRecordingCommand {
     int action, value, dragging;

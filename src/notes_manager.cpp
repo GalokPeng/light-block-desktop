@@ -12,7 +12,7 @@ static ULONGLONG due_get(const wchar_t *file) { wchar_t path[LB_PATH],value[40];
 static void due_set(const wchar_t *file,ULONGLONG due) { wchar_t path[LB_PATH],value[40];meta_path(path,file);StringCchPrintfW(value,40,L"%llu",due);WritePrivateProfileStringW(L"note",L"due",value,path);meta_set(file,L"notified",0);notes_tick(); }
 static void scan(void) {
     manager.count=0;wchar_t directory[LB_PATH],pattern[LB_PATH];path_join(directory,LB_PATH,g_app.data,L"notes");path_join(pattern,LB_PATH,directory,L"note-*.txt");WIN32_FIND_DATAW data;HANDLE find=FindFirstFileW(pattern,&data);if(find==INVALID_HANDLE_VALUE) return;
-    do { if(manager.count>=512) break;if(manager.count==manager.capacity) { UINT capacity=manager.capacity?manager.capacity*2:16;auto *rows=static_cast<Row*>(realloc(manager.rows,(size_t)capacity*sizeof(Row)));if(!rows) break;manager.rows=rows;manager.capacity=capacity; }Row *row=&manager.rows[manager.count];ZeroMemory(row,sizeof *row);path_join(row->file,LB_PATH,directory,data.cFileName);row->pinned=meta_int(row->file,L"pinned",0);row->archived=meta_int(row->file,L"archived",0);row->done=meta_int(row->file,L"done",0);row->due=due_get(row->file);
+    do { if(manager.count>=512) break;if(manager.count==manager.capacity) { UINT capacity=manager.capacity?manager.capacity*2:16;auto *rows=static_cast<Row*>(realloc(manager.rows,(size_t)capacity*sizeof(Row)));if(!rows) break;manager.rows=rows;manager.capacity=capacity; }Row *row=&manager.rows[manager.count];ZeroMemory(row,sizeof *row);path_join(row->file,LB_PATH,directory,data.cFileName);if(meta_int(row->file,L"deleted",0))continue;row->pinned=meta_int(row->file,L"pinned",0);row->archived=meta_int(row->file,L"archived",0);row->done=meta_int(row->file,L"done",0);row->due=due_get(row->file);
         wchar_t *text=read_utf8_file(row->file,1024*1024);if(text) { StringCchCopyNW(row->title,150,text,140);wchar_t *newline=wcspbrk(row->title,L"\r\n");if(newline) *newline=0;free(text); }if(!*row->title) StringCchCopyW(row->title,150,tr(L"未命名便签",L"Untitled note"));++manager.count;
     }while(FindNextFileW(find,&data));FindClose(find);
 }
@@ -71,12 +71,19 @@ void notes_manager(void) {
     WNDCLASSW cls={};cls.lpfnWndProc=manager_proc;cls.hInstance=g_app.instance;cls.lpszClassName=L"LightBlockDesktopNative.Notes";cls.hCursor=LoadCursorW(NULL,IDC_ARROW);RegisterClassW(&cls);
     HWND window=CreateWindowExW(0,cls.lpszClassName,tr(L"便签与任务",L"Notes and tasks"),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU,180,120,840,560,g_app.window,NULL,g_app.instance,NULL);if(window) { theme_window(window);ShowWindow(window,SW_SHOW); }
 }
+static int deliver_note(const wchar_t* title,const wchar_t* body){
+    NOTIFYICONDATAW notice=g_app.tray;notice.uFlags=NIF_INFO;notice.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND; // The notes UI handles mute and the selected reminder tone.
+    StringCchCopyNW(notice.szInfoTitle,64,*title?title:tr(L"便签到期提醒",L"Note reminder"),62);
+    StringCchCopyNW(notice.szInfo,256,*body?body:tr(L"便签已到期",L"A note is due"),250);
+    return Shell_NotifyIconW(NIM_MODIFY,&notice)!=FALSE;
+}
 void notes_tick(void) {
+    if(lb::frontend::note_command(0,reinterpret_cast<uintptr_t>(deliver_note)))return;
     KillTimer(g_app.window,14);
     /* A temporary index keeps open manager row identifiers stable during reminders. */
     ULONGLONG now=utc_now(),next=0;wchar_t directory[LB_PATH],pattern[LB_PATH],file[LB_PATH];path_join(directory,LB_PATH,g_app.data,L"notes");path_join(pattern,LB_PATH,directory,L"note-*.txt");WIN32_FIND_DATAW data;HANDLE find=FindFirstFileW(pattern,&data);if(find==INVALID_HANDLE_VALUE) return;
-    do { path_join(file,LB_PATH,directory,data.cFileName);ULONGLONG due=due_get(file);if(!due || meta_int(file,L"done",0) || meta_int(file,L"archived",0) || meta_int(file,L"notified",0)) continue;
-        if(due<=now) { NOTIFYICONDATAW notice=g_app.tray;notice.uFlags=NIF_INFO;notice.dwInfoFlags=NIIF_INFO;StringCchCopyW(notice.szInfoTitle,64,tr(L"便签到期提醒",L"Note reminder"));wchar_t *text=read_utf8_file(file,1024*1024);StringCchCopyNW(notice.szInfo,256,text?text:tr(L"便签已到期",L"A note is due"),250);free(text);Shell_NotifyIconW(NIM_MODIFY,&notice);meta_set(file,L"notified",1); }
+    do { path_join(file,LB_PATH,directory,data.cFileName);ULONGLONG due=due_get(file);if(!due || meta_int(file,L"deleted",0) || meta_int(file,L"done",0) || meta_int(file,L"archived",0) || meta_int(file,L"notified",0)) continue;
+        if(due<=now) { NOTIFYICONDATAW notice=g_app.tray;notice.uFlags=NIF_INFO;notice.dwInfoFlags=NIIF_INFO;StringCchCopyW(notice.szInfoTitle,64,tr(L"便签到期提醒",L"Note reminder"));wchar_t *text=read_utf8_file(file,1024*1024);StringCchCopyNW(notice.szInfo,256,text?text:tr(L"便签已到期",L"A note is due"),250);free(text);if(Shell_NotifyIconW(NIM_MODIFY,&notice))meta_set(file,L"notified",1);else if(!next||next>now+600000000ULL)next=now+600000000ULL; }
         else if(!next || due<next) next=due;
     }while(FindNextFileW(find,&data));FindClose(find);if(next) SetTimer(g_app.window,14,(UINT)LB_MAX(1000,LB_MIN(0x7fffffffu,(next-now)/10000)),NULL);
 }

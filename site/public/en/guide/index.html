@@ -198,6 +198,10 @@
         <h2><a href="#screenshot">Select an area and save</a></h2>
         <ol>
           <li>Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd> or start a capture from Capture. Point to a window for automatic selection or drag a rectangle.</li>
+          <li>To capture a menu or tooltip, select Delay and choose 3, 5 or 10 seconds. Press <kbd>Esc</kbd> during the countdown to cancel.</li>
+          <li>Before selecting, press <kbd>R</kbd> to reuse the last successful output area. Only its position is remembered for the current session. Select again after display or scaling changes.</li>
+          <li>Press <kbd>M</kbd> for a magnified view of the frozen frame. Press <kbd>C</kbd> for HEX or <kbd>Shift</kbd> + <kbd>C</kbd> for RGB to copy the color and exit.</li>
+          <li>Use the arrow next to Save on the bottom toolbar to save JPEG at 75%, 90% or 100% quality. <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> saves a PNG in your last chosen folder, or Pictures / LightBlock by default.</li>
           <li>Drag the edges to refine the area. Choose the current screen for a full display or reselect to start over.</li>
           <li>Copy with <kbd>Ctrl</kbd> + <kbd>C</kbd> and paste into a chat with <kbd>Ctrl</kbd> + <kbd>V</kbd>. Save a PNG with <kbd>Ctrl</kbd> + <kbd>S</kbd> or <a href="#pins">pin the image</a> with the pushpin.</li>
         </ol>
@@ -206,8 +210,14 @@
       <section id="draw">
         <h2><a href="#draw">Arrows, text and precise edits</a></h2>
         <ol>
+          <li>Press <kbd>F1</kbd> for shortcuts. Arrow keys move the selected annotation or, if none is selected, the capture area. Hold <kbd>Shift</kbd> to move 10 pixels instead of one.</li>
+          <li>Choose Spotlight or Magnifier from the Shapes dropdown on the bottom toolbar. Drag to select an area. You can highlight multiple areas and adjust dimming.</li>
+          <li>Choose Watermark from the Text dropdown or press <kbd>Shift</kbd> + <kbd>-</kbd>. Type directly on the toolbar. Tile the text, place it in a corner or center it at the top, middle or bottom. Adjust the font, size, color, outline and opacity. Press Enter to finish or clear the text to remove the watermark.</li>
           <li>Use the pencil for freehand strokes. Open the line menu to select an arrow. Pick a custom color from the color wheel or adjust the corner radius of a rectangle.</li>
+          <li>Choose Polyline or Curve from the line menu. Click to set each point and move to preview the next segment. Choose arrowheads in the options row. Double-click the final point, or click it once and press Enter, choose Finish or right-click.</li>
+          <li>Backspace removes a point. Escape cancels the current path. After finishing, <kbd>Ctrl</kbd> + <kbd>Z</kbd> removes the whole path. Drag to draw straight lines and ordinary arrows.</li>
           <li>With Text selected, click an empty spot and type. Drag finished text to move it or double-click to edit. Nudge a selected annotation with the arrow keys.</li>
+          <li>Toggle the outline and background with the outlined T and dotted frame. Use their dropdowns for stroke width, background opacity, corners and padding. Choose each color independently, or select Auto for contrast with the text.</li>
           <li>Drag the eraser across annotations and scroll to change its size. Undo with <kbd>Ctrl</kbd> + <kbd>Z</kbd> and redo with <kbd>Ctrl</kbd> + <kbd>Y</kbd>. The original image remains intact.</li>
         </ol>
       </section>
@@ -215,7 +225,7 @@
         <h2><a href="#ocr">Read text, QR codes and sensitive details</a></h2>
         <ol>
           <li>Press <kbd>Ctrl</kbd> + <kbd>R</kbd> with a clear area selected to run local recognition. Check the result before copying. If a language is missing, check its Windows OCR component.</li>
-          <li>Use Mosaic for a rounded selection or brush strokes. Smart redaction looks for phone numbers, emails and Chinese ID numbers. Review the matches, select the relevant ones and mask them.</li>
+          <li>Use Mosaic for a rounded selection or brush strokes. Smart redaction looks for phone numbers, emails, Chinese ID numbers, HTTP(S) or www links, IPv4 addresses and QR codes. Review the matches, select the relevant ones and mask them.</li>
         </ol>
         <p class="note">Recognition may miss private details. Zoom in to check the full image, including names, faces and QR codes. Cover sensitive areas with solid fills when needed.</p>
       </section>
@@ -226,6 +236,8 @@
       <section id="pin">
         <h2><a href="#pin">Try the pin controls</a></h2>
         <ol>
+          <li>Choose Thumbnail in the pin menu. Double-click to restore. Hide or restore all image pins from the system tray. Video annotation windows stay visible.</li>
+          <li>Up to 12 pins can be open, subject to available memory. If a pin fails, copy or save the capture, save a long image as PNG, or close a pin and retry.</li>
           <li>Click the pushpin after selecting an area. Drag the pin to move it. Roll the wheel to zoom around the pointer.</li>
           <li>Hold <kbd>Ctrl</kbd> and scroll to adjust opacity in 5% steps between 25% and 100%. Right-click and choose Restore opacity to reset it.</li>
         </ol>
@@ -287,6 +299,8 @@
         <ol>
           <li>Open Tools → Notes and tasks. Create a note, enter a title and text, choose a color and pin it to the desktop. The installer may also offer a desktop menu entry under Show more options.</li>
           <li>Drag the title to move the note or an edge to resize it. Scroll over the text to read a long note. Search by title or content in the notes list.</li>
+          <li>Double-click a desktop note title to edit it. Put the cursor in the body and paste a picture or use the image tool. Choose a background image, color and reminder sound in note settings.</li>
+          <li>Archive notes you want to keep. To recover a deleted note, select it in Trash and restore it. Notes and their images are removed after 30 days or when deleted permanently.</li>
         </ol>
         <figure><a href="/media/notes-en-light.webp" data-theme-link target="_blank" rel="noopener"><img src="/media/notes-en-light.webp" data-theme-image="/media/notes-en" alt="Desktop notes and editing" loading="lazy"><figcaption>Desktop notes and editing · View full size ↗</figcaption></a></figure>
       </section>
@@ -380,7 +394,7 @@
           <li>Go to Settings → Backup and restore, check the latest backup and export a copy to a safe location.</li>
           <li>Import the backup, review the validation and restore preview, then confirm. Exit through the tray and restart when prompted.</li>
         </ol>
-        <p class="note">A settings backup cannot replace a file backup. Keep separate copies of wallpaper originals, source recordings and exports.</p>
+        <p class="note">Settings backups include note text, formatting and preferences. Back up inline pictures, backgrounds, custom reminder sounds, wallpaper originals, recordings and exports separately.</p>
       </section>
       <section id="storage">
         <h2><a href="#storage">Free up space</a></h2>

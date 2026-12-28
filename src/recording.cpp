@@ -41,6 +41,9 @@ struct Session {
     std::atomic_bool done{};std::atomic<int64_t> progress{},frames{};
     std::shared_ptr<std::atomic_bool> audio_stop{std::make_shared<std::atomic_bool>()};std::atomic_bool audio_merging{};std::wstring audio_error;
     HRESULT error{S_OK};ULONGLONG began{};int phase{},export_format{},export_resolution{},export_fps{},export_quality{};
+    bool segment_hardware{},quick{},pause_requested{},paused_input{},joining{},reselect{},initial_lossless{};
+    std::vector<std::filesystem::path> parts;
+    int64_t completed_us{};
     bool stopping{},copy_after{},close_requested{},qt_controls{},ui_dragging{},seek_queued{},choice_gif_fast{true},export_gif_fast{true};
     int choice_format{},choice_resolution{},choice_fps{},choice_quality{1};
     media::Control encoder_probe;std::atomic<int> encoder_ready{-1};std::thread probe_thread;
@@ -157,14 +160,17 @@ int64_t first_offset(std::filesystem::path const& log,int64_t origin){
     return input_offset(std::string_view(data,used),origin,unix_us());
 }
 int64_t recording_elapsed(Session const& state,ULONGLONG now) {
+    if(state.paused_input)return state.completed_us/1000;
     const auto start=state.started_at.load();
-    return start&&now>=start?int64_t(now-start):-1;
+    return start&&now>=start?int64_t(now-start)+state.completed_us/1000:-1;
 }
 UiRecordingState ui_state(Session const& state) {
     UiRecordingState out{};out.phase=state.phase;out.english=g_app.english;out.paused=!owns_player(state)||preview_player(state).paused;out.stopping=state.stopping;out.stop_hotkey=state.stop_hotkey;
+    out.capture_rate=state.settings.record_capture_fps?state.settings.record_capture_fps:24;
+    out.quick=state.quick;out.record_paused=state.paused_input;
     out.editing_crop=state.phase==6&&state.crop_mode;
     out.system_level=audio::level(true);out.mic_level=audio::level(false);out.system_audio=state.settings.record_system_audio;out.microphone=state.settings.record_microphone;out.audio_merging=state.audio_merging;
-    out.has_audio=state.metadata.audio;out.preview_muted=!owns_player(state)||preview_player(state).muted;
+    out.has_audio=state.phase==3&&state.metadata.audio;out.preview_muted=!owns_player(state)||preview_player(state).muted;
     out.can_undo=!state.past.empty();out.can_redo=!state.future.empty();
     out.width=state.source_width;out.height=state.source_height;
     out.format=state.choice_format;out.resolution=state.choice_resolution;out.fps=state.choice_fps;out.quality=state.choice_quality;out.gif_fast=state.choice_gif_fast;
@@ -177,7 +183,21 @@ UiRecordingState ui_state(Session const& state) {
 }
 void ui_command(void* context,UiRecordingCommand const* command) {
     auto owner=find_session(static_cast<Session*>(context));if(!command||!owner||owner->close_requested)return;auto &state=*owner;
-    if(command->action==27&&state.phase==0){
+    if(command->action==37||command->action==38){
+        if(state.phase!=0||state.paused_input)return;
+        if(command->action==37){
+            int fps=command->value;
+            if(fps!=5&&fps!=12&&fps!=15&&fps!=16&&fps!=24&&fps!=30&&fps!=60)return;
+            state.settings.record_capture_fps=fps;
+        }else{
+            state.quick=command->value!=0;
+            state.settings.record_lossless=!state.quick&&state.initial_lossless;
+            state.source.replace_extension(state.settings.record_lossless?L".mkv":L".mp4");
+            state.preview=state.source;state.choice_format=state.settings.record_lossless?2:0;
+        }
+        update_controls(state);return;
+    }
+    if(command->action==42&&state.phase==0){
         auto& defaults=g_app.settings;
         auto before=defaults;
         defaults.record_system_audio=state.settings.record_system_audio;
@@ -579,7 +599,40 @@ void recording_command(Session &state,int action) {
     if(state.close_requested) return;
     auto identity=&state;auto began=state.began;
     switch(action) {
-    case 1:if(state.phase==1&&!state.stopping) { release_stop_hotkey(state);*state.audio_stop=true;state.control.stop=true;state.stopping=true;set_status(state,tr(L"正在完成录屏文件…",L"Finalizing recording…")); }break;
+    case 39:
+        if(state.phase!=1||state.stopping||state.joining)break;
+        if(state.paused_input){
+            if(!monitor_unchanged(state.monitor,state.monitor_bounds)){
+                set_status(state,tr(L"显示器已变化，请结束录屏并保留片段。",L"Display changed. Stop to keep the segments."));break;
+            }
+            state.paused_input=false;state.phase=0;state.started_at=0;state.message.clear();
+            state.source=state.directory/(L"recording-"+recording_id()+(state.settings.record_lossless?L".mkv":L".mp4"));state.preview=state.source;
+            begin_recording(state);
+        }else if(!state.done&&state.started_at&&state.frames>0&&state.parts.size()<63){
+            state.pause_requested=true;state.stopping=true;*state.audio_stop=true;state.control.stop=true;
+            set_status(state,tr(L"正在暂停…",L"Pausing…"));
+        }else if(state.parts.size()>=63)set_status(state,tr(L"本次录屏已达 64 段，请结束后重新录制。",L"64 segments reached. Stop and start a new recording."));
+        break;
+    case 40:
+        if(state.phase==0){state.reselect=true;PostMessageW(state.frame,WM_CLOSE,0,0);}
+        break;
+    case 41:
+        if(state.phase==0){
+            auto frame=state.frame;ReleaseCapture();
+            SendMessageW(frame,WM_SYSCOMMAND,SC_MOVE|HTCAPTION,0);
+            if(auto live=find_session(identity);live&&live->phase==0&&IsWindow(frame)){
+                RECT b{};GetWindowRect(frame,&b);InflateRect(&b,-2,-2);
+                MONITORINFO mi{sizeof mi};auto monitor=MonitorFromRect(&b,MONITOR_DEFAULTTONEAREST);
+                RECT hit{};if(GetMonitorInfoW(monitor,&mi)&&IntersectRect(&hit,&b,&mi.rcMonitor)&&EqualRect(&hit,&b)){
+                    live->region=b;live->monitor=monitor;live->monitor_bounds=mi.rcMonitor;
+                }else SetWindowPos(frame,nullptr,live->region.left-2,live->region.top-2,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+                position_controls(*live);
+            }
+        }break;
+    case 1:if(state.phase==1&&!state.stopping) {
+        if(state.paused_input){
+            state.paused_input=false;state.done=true;state.progress=0;
+        } release_stop_hotkey(state);*state.audio_stop=true;state.control.stop=true;state.stopping=true;set_status(state,tr(L"正在完成录屏文件…",L"Finalizing recording…")); }break;
     case 27:if(state.phase==0)begin_recording(state);break;
     case 28:if(state.phase==3&&state.metadata.audio&&owns_player(state)&&preview_player(state).window)PostMessageW(preview_player(state).window,WM_LB_CONTROL,2,0);break;
     case 6:if(state.phase==3) { if(owns_player(state)&&preview_player(state).window) PostMessageW(preview_player(state).window,WM_LB_CONTROL,1,0);else request_play(state); }break;
@@ -683,7 +736,7 @@ void export_choices(Session &state) {
 // wait for driver initialization on Start, or capture user data in this probe.
 void prepare_encoder(Session& current){
     if(current.settings.record_lossless||!prefs::number("hardware",1,0,1))return;
-    int fps=std::clamp(current.settings.record_capture_fps?current.settings.record_capture_fps:24,12,60);
+    int fps=std::clamp(current.settings.record_capture_fps?current.settings.record_capture_fps:24,5,60);
     try{
         current.probe_thread=std::thread([&current,region=current.region,directory=current.directory,id=current.began,fps]{
             auto& probe=current.encoder_probe;probe.timeout_ms=5500;
@@ -715,11 +768,13 @@ void prepare_encoder(Session& current){
 void begin_recording(Session& current){
     if(current.phase!=0)return;if(!monitor_unchanged(current.monitor,current.monitor_bounds)){set_status(current,tr(L"显示器布局已变化，请关闭并重新框选录制区域。",L"The display layout changed. Close this selection and select a recording region again."));update_controls(current);return;}current.phase=1;current.began=GetTickCount64();current.encoder_probe.cancel=true;*current.audio_stop=false;current.audio_merging=false;
     configure_tool_hotkeys(g_app.settings.hotkeys_enabled!=0,true);current.stop_hotkey=tool_hotkey_registered(11);
-    int fps=std::clamp(current.settings.record_capture_fps?current.settings.record_capture_fps:24,12,60);
+    int fps=std::clamp(current.settings.record_capture_fps?current.settings.record_capture_fps:24,5,60);
     update_controls(current);protect_recording_controls(current);
     launch_job(current,[&current,fps,english=bool(g_app.english)]{
         int64_t bitrate=std::clamp<int64_t>(int64_t(current.region.right-current.region.left)*(current.region.bottom-current.region.top)*fps/4,3000000,60000000);
-        bool hardware=current.encoder_ready.load()==1;
+        // All segments must use the same codec parameters for stream copy.
+        bool hardware=current.encoder_ready.load()==1&&!current.quick&&current.parts.empty()&&!current.settings.record_lossless;
+        if(!current.parts.empty())hardware=current.segment_hardware;
         if(current.control.cancel||current.control.stop){current.error=HRESULT_FROM_WIN32(ERROR_CANCELLED);return;}
         bool with_audio=current.settings.record_system_audio||current.settings.record_microphone;
         uint64_t estimate=current.settings.record_lossless?std::max<uint64_t>(12*MiB,uint64_t(bitrate)*2):uint64_t(bitrate)/8;
@@ -775,10 +830,11 @@ void begin_recording(Session& current){
             }
         };
         std::vector<std::wstring> args{L"-loglevel",L"info",L"-stats_period",L"0.1",L"-use_wallclock_as_timestamps",L"1",L"-thread_queue_size",L"8",L"-f",L"gdigrab",L"-draw_mouse",L"1",L"-framerate",std::to_wstring(fps),L"-offset_x",std::to_wstring(current.region.left),L"-offset_y",std::to_wstring(current.region.top),L"-video_size",std::to_wstring(current.region.right-current.region.left)+L"x"+std::to_wstring(current.region.bottom-current.region.top),L"-i",L"desktop",L"-an",L"-threads",std::to_wstring(std::clamp(std::thread::hardware_concurrency()/2,2u,6u)),L"-filter_threads",L"2"};
+        current.segment_hardware=hardware;
         auto input=args;
         if(hardware)args.insert(args.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"h264_mf",L"-hw_encoding",L"1",L"-b:v",std::to_wstring(bitrate),L"-pix_fmt",L"nv12",L"-f",L"mp4"});
         else if(current.settings.record_lossless)args.insert(args.end(),{L"-c:v",L"ffv1",L"-level",L"3",L"-f",L"matroska"});
-        else args.insert(args.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-crf",L"16",L"-pix_fmt",L"yuv420p",L"-f",L"mp4"});
+        else args.insert(args.end(),{L"-vf",L"pad=ceil(iw/2)*2:ceil(ih/2)*2",L"-c:v",L"libx264",L"-preset",L"ultrafast",L"-crf",current.quick?L"24":L"16",L"-pix_fmt",L"yuv420p",L"-f",L"mp4"});
         fragment_options(args,current.settings.record_lossless!=0,fps);
         auto marker=current.source.wstring()+L".interrupted";
         unique_handle recording_lock(CreateFileW(marker.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
@@ -786,9 +842,9 @@ void begin_recording(Session& current){
         bool finished=false;
         scope_exit unlock([&]{recording_lock.reset();if(finished||current.control.cancel||!PathFileExistsW(current.source.c_str()))DeleteFileW(marker.c_str());});
         args.push_back(current.source.wstring());auto result=media::run(args,current.directory/L"recording.log",current.control,on_progress);
-        if(hardware&&FAILED(result.error)&&!result.progress.frames&&!current.control.stop&&!current.control.cancel){
+        if(hardware&&current.parts.empty()&&FAILED(result.error)&&!result.progress.frames&&!current.control.stop&&!current.control.cancel){
             // No frames committed. Reset audio origin with a fresh capture before retrying.
-            current.started_at=0;
+            current.segment_hardware=false;current.started_at=0;
             log_line(L"hardware recording initialization failed, retrying in software");
             if(sound){
                 sound->finish();
@@ -822,7 +878,7 @@ bool start(RECT region) {
     if(results.size()>=6){::set_status(L"已有六个录屏结果，请先关闭一个结果再录制。",L"Six recording results are open. Close one before recording again.");return false;}
     if(!valid_recording_size(region)) return false;
     auto state=std::make_unique<Session>();state->region=region;state->monitor=MonitorFromRect(&region,MONITOR_DEFAULTTONULL);MONITORINFO monitor{sizeof monitor};if(!state->monitor||!GetMonitorInfoW(state->monitor,&monitor))return false;state->monitor_bounds=monitor.rcMonitor;state->settings=g_app.settings;state->directory=std::filesystem::path(g_app.data)/L"recordings";if(!ensure_directory(state->directory.c_str())) return false;
-    state->phase=0;state->began=GetTickCount64();state->source=state->directory/(L"recording-"+recording_id()+(state->settings.record_lossless?L".mkv":L".mp4"));state->preview=state->source;
+    state->initial_lossless=state->settings.record_lossless;state->phase=0;state->began=GetTickCount64();state->source=state->directory/(L"recording-"+recording_id()+(state->settings.record_lossless?L".mkv":L".mp4"));state->preview=state->source;
     state->choice_format=state->settings.record_lossless?2:0;state->source_width=region.right-region.left;state->source_height=region.bottom-region.top;export_choices(*state);register_windows();
     session=std::move(state);auto &current=*session;
     current.frame=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_LAYERED,L"LightBlockDesktopNative.RecordingFrame",tr(L"轻块录屏",L"Light Block Recording"),WS_POPUP|WS_CLIPCHILDREN,region.left-2,region.top-2,region.right-region.left+4,region.bottom-region.top+4,nullptr,nullptr,g_app.instance,&current);
@@ -860,6 +916,33 @@ void open_media(HWND owner,wchar_t const* resume) {
             if(!drafts::transfer(current,true)){current.error=E_FAIL;current.audio_error=tr(L"草稿损坏或原录屏已更改，未覆盖草稿。",L"Draft damaged or source changed. Draft preserved.");return;}
         }
         if(FAILED(current.error))current.audio_error=media_failure(current.error,current.directory/(L"probe-"+std::to_wstring(current.began)+L".log"));});
+}
+// All names in this list are our own ASCII session IDs in one private
+// directory. Preserve every source part unless the merged stream validates.
+void join_parts(Session& state){
+    auto id=recording_id(),suffix=state.settings.record_lossless?std::wstring(L".mkv"):std::wstring(L".mp4");
+    auto playlist=state.directory/(L"join-"+id+L".txt"),merged=state.directory/(L"recording-"+id+suffix);
+    bool ok=false;
+    scope_exit cleanup([&]{DeleteFileW(playlist.c_str());if(!ok)DeleteFileW(merged.c_str());});
+    state.error=E_FAIL;
+    std::ofstream out(playlist,std::ios::binary|std::ios::trunc);
+    for(auto const& part:state.parts){
+        auto name=part.filename().wstring();
+        if(part.parent_path()!=state.directory||name.empty()||name.front()==L'.'||name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-.")!=std::wstring::npos)return;
+        out<<"file '"<<std::string(name.begin(),name.end())<<"'\n";
+    }
+    out.close();if(!out)return;
+    auto log=state.directory/(L"join-"+id+L".log");
+    scope_exit close([&]{DeleteFileW(log.c_str());});
+    auto result=media::run({L"-f",L"concat",L"-safe",L"1",L"-i",playlist.wstring(),L"-map",L"0:v:0",L"-map",L"0:a?",L"-c",L"copy",merged.wstring()},log,state.control);
+    if(FAILED(result.error)){state.error=result.error;return;}
+    MediaInfo info{};
+    if(FAILED(probe_media(merged,log,state.control,info))||info.duration<=0||
+       (state.metadata.audio&&!info.audio)||info.width<state.source_width||info.height<state.source_height||
+       std::abs(info.duration-state.completed_us/1000)>std::max<int64_t>(500,120*state.parts.size()))return;
+    state.source=merged;state.preview=merged;state.progress=info.duration*1000;
+    state.error=S_OK;ok=true;
+    for(auto const& part:state.parts)DeleteFileW(part.c_str());
 }
 void tick_one(Session& state) {
     if(state.draft_prompt)return;
@@ -903,9 +986,13 @@ void tick_one(Session& state) {
             if(result==IDYES){state.close_requested=true;return;}
             if(result!=IDNO)return;
         }
-        close_windows(state);remove_session(&state);return;
+        bool again=state.reselect;
+        close_windows(state);remove_session(&state);
+        if(again)PostMessageW(g_app.window,WM_COMMAND,713,0);
+        return;
     }
-    if(state.phase==1&&!state.done) { check_recording_display(state);if(state.audio_merging){state.phase=10;set_status(state,tr(L"正在合并音轨，画面无需重新编码…",L"Combining audio without re-encoding video…"));position_controls(state);return;}if(GetTickCount64()-state.began>2*60*60*1000){*state.audio_stop=true;state.control.stop=true;}wchar_t label[180];if(!state.stopping) { auto input=state.settings.record_system_audio?(state.settings.record_microphone?tr(L"系统 + 麦克风",L"System + microphone"):tr(L"系统声音",L"System audio")):(state.settings.record_microphone?tr(L"麦克风",L"Microphone"):tr(L"静音",L"No audio"));auto elapsed=recording_elapsed(state,GetTickCount64());if(elapsed<0){set_status(state,tr(L"正在启动录屏…",L"Starting recording…"));return;}StringCchPrintfW(label,180,tr(L"● 录制中 %.1f 秒 · %s",L"● Recording %.1f s · %s"),elapsed/1000.,input);set_status(state,label); }return; }
+    if(state.paused_input)return;
+    if(state.phase==1&&!state.done) { check_recording_display(state);if(state.audio_merging){state.phase=10;set_status(state,tr(L"正在合并音轨，画面无需重新编码…",L"Combining audio without re-encoding video…"));position_controls(state);return;}if(GetTickCount64()-state.began+uint64_t(state.completed_us/1000)>2*60*60*1000){*state.audio_stop=true;state.control.stop=true;}wchar_t label[180];if(!state.stopping) { auto input=state.settings.record_system_audio?(state.settings.record_microphone?tr(L"系统 + 麦克风",L"System + microphone"):tr(L"系统声音",L"System audio")):(state.settings.record_microphone?tr(L"麦克风",L"Microphone"):tr(L"静音",L"No audio"));auto elapsed=recording_elapsed(state,GetTickCount64());if(elapsed<0){set_status(state,tr(L"正在启动录屏…",L"Starting recording…"));return;}StringCchPrintfW(label,180,tr(L"● 录制中 %.1f 秒 · %s",L"● Recording %.1f s · %s"),elapsed/1000.,input);set_status(state,label); }return; }
     if(state.phase==3) {
         if(state.waiting_player){request_play(state);if(state.waiting_player)return;}
         if(!owns_player(state))return;
@@ -942,6 +1029,21 @@ void tick_one(Session& state) {
     if(state.phase==12){player_result_stop(state.host);ShowWindow(state.host,SW_HIDE);state.phase=3;set_status(state,SUCCEEDED(state.error)?tr(L"预览已暂停，点击播放继续；编辑与导出仍可用。",L"Preview paused. Press Play to resume; editing and export remain available."):tr(L"预览已暂停，当前帧未能载入；点击播放可重试。",L"Preview paused, but its frame could not load. Press Play to retry."));InvalidateRect(state.frame,nullptr,FALSE);return;}
     if(FAILED(state.error)) { if(state.error!=HRESULT_FROM_WIN32(ERROR_CANCELLED)) error_box(state.controls,state.audio_error.empty()?tr(L"录制或导出失败；源文件保留在独立数据目录",L"Recording/export failed. Source files remain in this app's independent data folder."):state.audio_error.c_str(),state.error);if(state.phase==4||state.phase==5||state.phase==7) { if(state.phase!=4) { state.edits.overlay.clear();end_edit(state); }state.phase=3;EnableWindow(state.save,TRUE);EnableWindow(state.copy,TRUE);set_status(state,state.audio_error.empty()?tr(L"操作未完成；源文件保持不变。",L"Operation failed. Source preserved."):state.audio_error.c_str()); }else { close_windows(state);remove_session(&state); }return; }
     if(state.phase==1||state.phase==10) {
+        if(!state.joining&&(state.pause_requested||!state.parts.empty())){
+            if(state.progress>0){
+                state.parts.push_back(state.source);state.completed_us+=state.progress.load();
+            }
+            if(state.pause_requested&&!state.parts.empty()&&!state.low_space&&!state.display_changed){
+                state.phase=1;state.stopping=false;state.paused_input=true;state.pause_requested=false;
+                state.audio_merging=false;state.message.clear();position_controls(state);return;
+            }
+            if(state.parts.size()>1){
+                release_stop_hotkey(state);state.phase=10;state.joining=true;state.stopping=true;
+                set_status(state,tr(L"正在合并录屏片段…",L"Joining segments…"));
+                launch_job(state,[&state]{join_parts(state);});return;
+            }
+            if(!state.parts.empty())state.progress=state.completed_us;
+        }
         release_stop_hotkey(state);
         if(state.low_space)::set_status(L"录屏盘空间不足，已提前停止并保留录屏。",L"Low disk space. Recording stopped early and kept.");
         auto duration=std::max<int64_t>(1,state.progress.load()/1000);double fps=state.settings.record_capture_fps?state.settings.record_capture_fps:24;state.range.reset(duration,fps);
@@ -1008,7 +1110,17 @@ bool dialog_tests(){
         auto prior=std::wstring(g_app.config);scope_exit restore_path([&]{StringCchCopyW(g_app.config,LB_PATH,prior.c_str());});
         auto config=std::filesystem::path(g_app.data)/L"audio-defaults-fixture.ini";
         StringCchCopyW(g_app.config,LB_PATH,config.c_str());
-        UiRecordingCommand remember{27,0,0,0,0,0};
+        session->frame=CreateWindowExW(0,L"STATIC",L"start command test",WS_POPUP,0,0,40,40,nullptr,nullptr,g_app.instance,nullptr);
+        if(!session->frame)return false;
+        UiRecordingCommand start{27,0,0,0,0,0},rate{37,16,0,0,0,0},quick{38,1,0,0,0,0};
+        session->source=L"recording-000.mkv";session->initial_lossless=true;
+        ui_command(session.get(),&rate);ui_command(session.get(),&quick);ui_command(session.get(),&start);
+        MSG msg{};bool started=PeekMessageW(&msg,session->frame,WM_APP+84,WM_APP+84,PM_REMOVE)&&msg.wParam==27;
+        DestroyWindow(session->frame);session->frame=nullptr;
+        if(!started||session->settings.record_capture_fps!=16||session->source.extension()!=L".mp4"||!session->quick)return false;
+        quick.value=0;ui_command(session.get(),&quick);
+        if(session->source.extension()!=L".mkv"||session->quick||!session->settings.record_lossless)return false;
+        UiRecordingCommand remember{42,0,0,0,0,0};
         ui_command(session.get(),&mic);ui_command(session.get(),&remember);
         if(!g_app.settings.record_microphone||g_app.settings.record_system_audio||GetPrivateProfileIntW(L"capture",L"record_microphone",0,g_app.config)!=1)return false;
         session.reset();
@@ -1036,6 +1148,13 @@ bool parity_tests(){
     if(remaining_seconds(190*MiB,0,MiB,false)!=0||remaining_seconds(300*MiB,60*MiB,2*MiB,true)!=4||
        input_offset("Duration: N/A, start: 1797409635.866667,",1797409635800000LL,1797409636000000LL)!=66667||
        input_offset("start: 0.000000",1,2)!=-1)return false;
+    {
+        Session paused;paused.phase=1;paused.frames=5;paused.started_at=10;
+        recording_command(paused,39);
+        if(!paused.stopping||!paused.control.stop||!paused.pause_requested||!*paused.audio_stop)return false;
+        paused.paused_input=true;paused.completed_us=2300000;
+        if(recording_elapsed(paused,330000)!=2300)return false;
+    }
     Session clock;clock.phase=1;if(recording_elapsed(clock,200)!=-1)return false;
     clock.started_at=1000;if(recording_elapsed(clock,1130)!=130||recording_elapsed(clock,1840)!=840)return false;
     Session changed;changed.phase=1;changed.monitor=HMONITOR(1);changed.monitor_bounds={-1920,0,0,1080};check_recording_display(changed);if(!changed.display_changed||!changed.stopping||!changed.control.stop||!*changed.audio_stop||changed.close_requested)return false;
@@ -1084,6 +1203,19 @@ bool export_test(std::wstring const& directory) {
         if(FAILED(generated.error)||FAILED(encode(master,copy,full,0,0,12,1,control))||
            FAILED(probe_media(master,root/L"master60-probe.log",control,a))||a.fps!=60||
            FAILED(probe_media(copy,root/L"copy12-probe.log",control,b))||b.fps!=12)return false;
+    }
+    {
+        Session chunks;chunks.directory=root;chunks.settings.record_lossless=0;
+        chunks.source_width=800;chunks.source_height=450;chunks.completed_us=2000000;
+        chunks.parts={root/L"recording-11.mp4",root/L"recording-22.mp4"};
+        for(auto const& path:chunks.parts)if(!CopyFileW(source.c_str(),path.c_str(),TRUE))return false;
+        chunks.completed_us=9000000;join_parts(chunks);
+        if(SUCCEEDED(chunks.error)||!std::filesystem::exists(chunks.parts[0])||!std::filesystem::exists(chunks.parts[1]))return false;
+        chunks.completed_us=2000000;join_parts(chunks);
+        if(FAILED(chunks.error)||!std::filesystem::exists(chunks.source)||std::filesystem::exists(chunks.parts[0])||
+           std::filesystem::exists(chunks.parts[1])||std::abs(chunks.progress.load()-2000000)>150000){
+            log_line(L"recording segment join failed %08x",unsigned(chunks.error));return false;
+        }
     }
     // The preflight must only touch synthetic media, including immediate cancel.
     for(bool cancel:{false,true}){
@@ -1149,6 +1281,14 @@ bool export_test(std::wstring const& directory) {
     if(FAILED(audio::mux(source,{root/L"tone.wav",root/L"tone.wav"},sync_file,900000,false,control,100000)))return false;
     MediaInfo sync_info;
     if(FAILED(probe_media(sync_file,root/L"sync-probe.log",control,sync_info))||!sync_info.audio||sync_info.duration<850||sync_info.duration>1050)return false;
+    {
+        Session parts;parts.directory=root;parts.metadata.audio=true;parts.source_width=800;parts.source_height=450;
+        parts.completed_us=sync_info.duration*2000;parts.settings.record_lossless=0;
+        parts.parts={root/L"recording-audio-31.mp4",root/L"recording-audio-32.mp4"};
+        for(auto& file:parts.parts)if(!CopyFileW(sync_file.c_str(),file.c_str(),TRUE))return false;
+        join_parts(parts);
+        if(FAILED(parts.error)||!std::filesystem::exists(parts.source))return false;
+    }
     auto audio_source=root/L"with-audio.mp4";result=media::run({L"-i",source.wstring(),L"-i",(root/L"tone.wav").wstring(),L"-map",L"0:v:0",L"-map",L"1:a:0",L"-c:v",L"copy",L"-c:a",L"aac",L"-shortest",L"-f",L"mp4",audio_source.wstring()},root/L"audio-source.log",control);if(FAILED(result.error)) { log_line(L"recording regression failed at line %d",__LINE__);return false; }
     for(int format:{0,2}) { auto file=root/(format==2?L"audio-export.mkv":L"audio-export.mp4");if(FAILED(encode(audio_source,file,range,format,0,0,1,control,{}, {},true,true))) { log_line(L"recording regression failed at line %d",__LINE__);return false; }MediaInfo audio_info;if(FAILED(probe_media(file,root/(format==2?L"audio-mkv-probe.log":L"audio-mp4-probe.log"),control,audio_info))||!audio_info.audio||audio_info.width!=800||audio_info.height!=450) { log_line(L"recording regression failed at line %d",__LINE__);return false; } }
     {

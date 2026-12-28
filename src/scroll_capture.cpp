@@ -3,6 +3,8 @@
 #include "frontend.hpp"
 #include "scroll_ui_api.h"
 #include <thread>
+#include <commdlg.h>
+#include <filesystem>
 #include <deque>
 #include <array>
 
@@ -32,7 +34,7 @@ struct Session {
     struct PendingFrame { Frame frame;bool page{};PendingFrame(Frame value,bool next_page=false):frame(std::move(value)),page(next_page){} };
     Stitch stitch;Frame unmatched;std::deque<PendingFrame> queued;unique_gdi<HBITMAP> thumbnail,next_thumbnail;
     std::thread worker;std::atomic_bool done{};Stitch::Change change{Stitch::Change::unchanged};
-    bool running{},finishing{},closing{},sample_pending{},resample{},excluded{},fixture{},final_pending{},source_lost{},page_pending{};
+    bool fixture_reject_pin{},retry_pin{},running{},finishing{},closing{},sample_pending{},resample{},excluded{},fixture{},final_pending{},source_lost{},page_pending{};
     std::vector<SourceMonitor> source_monitors;
     std::function<std::vector<SourceMonitor>()> monitor_source;
     std::function<Frame()> frame_source;
@@ -43,7 +45,7 @@ struct Session {
 std::unique_ptr<Session> session;
 HWND panel_window(Session const& state){return state.panel?HWND(state.panel):state.window;}
 void panel_show(Session& state,int command){if(state.panel)state.ui->show(state.panel,command!=SW_HIDE);else ShowWindow(state.window,command);}
-UiScrollState panel_state(Session& state){UiScrollState out{};if(!state.running){state.shown_width=state.stitch.width;state.shown_height=state.stitch.height;state.shown_pages=state.pages;}RECT rect{};GetWindowRect(panel_window(state),&rect);out.english=g_app.english;out.left=rect.left;out.top=rect.top;out.width=state.shown_width;out.height=state.shown_height;out.pages=state.shown_pages;out.frame_height=state.region.bottom-state.region.top;out.overlap=0;out.preview_height=state.preview_height;out.can_next=IsWindowEnabled(state.next);out.can_undo=IsWindowEnabled(state.undo);out.can_manual=0;out.finishing=state.finishing;out.revision=state.preview_revision;out.thumbnail=uintptr_t(state.thumbnail.get());GetWindowTextW(state.label,out.status,256);return out;}
+UiScrollState panel_state(Session& state){UiScrollState out{};if(!state.running){state.shown_width=state.stitch.width;state.shown_height=state.stitch.height;state.shown_pages=state.pages;}RECT rect{};GetWindowRect(panel_window(state),&rect);out.english=g_app.english;out.left=rect.left;out.top=rect.top;out.width=state.shown_width;out.height=state.shown_height;out.pages=state.shown_pages;out.frame_height=state.region.bottom-state.region.top;out.overlap=0;out.preview_height=state.preview_height;out.can_next=IsWindowEnabled(state.next);out.can_undo=IsWindowEnabled(state.undo);out.save_instead_of_next=state.retry_pin;out.finishing=state.finishing;out.revision=state.preview_revision;out.thumbnail=uintptr_t(state.thumbnail.get());GetWindowTextW(state.label,out.status,256);return out;}
 void publish(Session& state){if(state.panel){auto out=panel_state(state);state.ui->update(state.panel,&out);}}
 void panel_callback(uintptr_t owner,int command,int value){if(session&&uintptr_t(session->window)==owner&&!session->closing)PostMessageW(session->window,WM_APP+86,WPARAM(command),LPARAM(value));}
 int px(int value) { return MulDiv(value,int(g_app.dpi),96); }
@@ -83,7 +85,8 @@ void place(Session& state) {
     RedrawWindow(state.window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
 }
 void enabled(HWND control,bool value){if(bool(IsWindowEnabled(control))!=value)EnableWindow(control,value);}
-void update_actions(Session& state){if(!state.running)state.can_undo_cached=state.stitch.can_undo();enabled(state.next,!state.finishing&&!state.source_lost&&!state.page_pending&&state.queued.size()<2);enabled(state.undo,!state.finishing&&state.can_undo_cached);publish(state);}
+void update_actions(Session& state){if(!state.running)state.can_undo_cached=state.stitch.can_undo();enabled(state.next,!state.finishing&&(state.retry_pin||(!state.source_lost&&!state.page_pending&&state.queued.size()<2)));
+    enabled(state.undo,!state.finishing&&!state.retry_pin&&state.can_undo_cached);publish(state);}
 void label_text(HWND window,wchar_t const* text){wchar_t current[180]{};GetWindowTextW(window,current,180);if(wcscmp(current,text))SetWindowTextW(window,text);}
 bool check_source(Session& state){
     if(state.source_lost)return false;
@@ -115,6 +118,7 @@ void start_job(Session& state,Frame frame,int operation=0) {
 bool overlaps_panel(Session const& state){RECT panel{},intersection{};GetWindowRect(panel_window(state),&panel);return IntersectRect(&intersection,&panel,&state.region)!=FALSE;}
 void sample(Session& state,bool next_page=false) {
     if(state.closing||state.finishing||state.deferred_operation||!check_source(state))return;
+    if(state.retry_pin)return;
     if(next_page&&state.queued.size()>=2){label_text(state.label,tr(L"正在拼接已采集页面，请稍候再采集下一屏。",L"Stitching captured pages. Please wait before capturing another page."));update_actions(state);return;}
     if(!state.excluded&&IsWindowVisible(panel_window(state))&&overlaps_panel(state)){SetWindowTextW(state.label,tr(L"请移开预览，或点击采集下一屏。",L"Move this panel aside, or use Capture next."));publish(state);return;}
     auto frame=state.frame_source?state.frame_source():grab(state.region);if(frame.pixels.empty()){SetWindowTextW(state.label,tr(L"选区捕获失败，请重新框选。",L"Capture failed; please select the region again."));publish(state);return;}
@@ -122,7 +126,7 @@ void sample(Session& state,bool next_page=false) {
     if(state.running){if(state.queued.size()<2)state.queued.emplace_back(std::move(frame),next_page);else state.resample=true;update_actions(state);return;}
     start_job(state,std::move(frame),next_page?3:0);
 }
-LRESULT CALLBACK wheel_hook(int code,WPARAM wp,LPARAM lp){if(code==HC_ACTION&&wp==WM_MOUSEWHEEL&&session&&!session->finishing&&!session->closing&&!session->source_lost){auto mouse=reinterpret_cast<MSLLHOOKSTRUCT*>(lp);if(PtInRect(&session->region,mouse->pt))PostMessageW(session->window,WM_APP+85,0,0);}return CallNextHookEx(session?session->mouse:nullptr,code,wp,lp);}
+LRESULT CALLBACK wheel_hook(int code,WPARAM wp,LPARAM lp){if(code==HC_ACTION&&wp==WM_MOUSEWHEEL&&session&&!session->retry_pin&&!session->finishing&&!session->closing&&!session->source_lost){auto mouse=reinterpret_cast<MSLLHOOKSTRUCT*>(lp);if(PtInRect(&session->region,mouse->pt))PostMessageW(session->window,WM_APP+85,0,0);}return CallNextHookEx(session?session->mouse:nullptr,code,wp,lp);}
 bool final_sample(Session& state){
     state.final_pending=false;if(!check_source(state))return true;auto frame=state.frame_source?state.frame_source():grab(state.region);
     if(frame.width!=state.region.right-state.region.left||frame.pixels.empty()){state.page_pending=false;return true;}
@@ -130,15 +134,51 @@ bool final_sample(Session& state){
     // discard pending overlaps when Finish races the worker or wheel settle.
     state.queued.emplace_back(std::move(frame),std::exchange(state.page_pending,false));return true;
 }
+unique_gdi<HBITMAP> stitched_bitmap(Session const& state){
+    auto const& stitch=state.stitch;
+    if(stitch.width<=0||stitch.height<=0||size_t(stitch.width)*stitch.height!=stitch.pixels.size())return {};
+    auto info=bitmap_info(stitch.width,stitch.height);void* pixels=nullptr;
+    unique_gdi<HBITMAP> bitmap(CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&pixels,nullptr,0));
+    if(!bitmap||!pixels)return {};
+    memcpy(pixels,stitch.pixels.data(),stitch.pixels.size()*sizeof(uint32_t));return bitmap;
+}
+void save_retained(Session& state){
+    if(!state.retry_pin||state.running||state.finishing||state.closing||state.fixture)return;
+    auto window=state.window;state.finishing=true;EnableWindow(state.finish,FALSE);update_actions(state);
+    wchar_t path[LB_PATH]=L"LightBlock-long.png";OPENFILENAMEW dlg{sizeof dlg};
+    dlg.hwndOwner=panel_window(state);dlg.lpstrFile=path;dlg.nMaxFile=LB_PATH;
+    dlg.lpstrDefExt=L"png";dlg.lpstrFilter=L"PNG\0*.png\0\0";dlg.Flags=OFN_NOCHANGEDIR|OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST;
+    auto selected=GetSaveFileNameW(&dlg);
+    if(session.get()!=&state||session->window!=window||state.closing)return;
+    if(selected){
+        if(!_wcsicmp(std::filesystem::path(path).extension().c_str(),L".png")){
+            auto image=stitched_bitmap(state);
+            if(image&&save_png(image.get(),path)){shutdown();return;}
+        }
+        label_text(state.label,tr(L"保存失败。请检查 PNG 扩展名和磁盘空间。",L"Save failed. Check the PNG extension and free space."));
+    }
+    state.finishing=false;EnableWindow(state.finish,TRUE);update_actions(state);
+}
 void finish(Session& state){
     if(state.closing)return;
     if(!state.finishing){check_source(state);state.finishing=true;state.resample=state.sample_pending=false;for(UINT_PTR timer:{sample_timer,settle_timer,manual_timer})KillTimer(state.window,timer);EnableWindow(state.finish,FALSE);EnableWindow(state.next,FALSE);EnableWindow(state.undo,FALSE);publish(state);
-        if(!state.source_lost&&!state.excluded&&IsWindowVisible(panel_window(state))&&overlaps_panel(state)){state.final_pending=true;panel_show(state,SW_HIDE);ShowWindow(state.outline,SW_HIDE);SetTimer(state.window,final_timer,70,nullptr);return;}if(!final_sample(state))return;}
+        if(!state.retry_pin&&!state.source_lost&&!state.excluded&&IsWindowVisible(panel_window(state))&&overlaps_panel(state)){state.final_pending=true;panel_show(state,SW_HIDE);ShowWindow(state.outline,SW_HIDE);SetTimer(state.window,final_timer,70,nullptr);return;}if(!state.retry_pin&&!final_sample(state))return;}
     if(state.running||state.final_pending)return;if(!state.queued.empty()){auto next=std::move(state.queued.front());state.queued.pop_front();start_job(state,std::move(next.frame),next.page?3:0);return;}
     state.unmatched={};
     if(state.stitch.pixels.empty()){shutdown();return;}
-    if(state.fixture){auto callback=std::move(state.fixture_complete);Frame result{state.stitch.width,state.stitch.height,std::move(state.stitch.pixels)};shutdown();if(callback)callback(std::move(result));return;}
-    auto info=bitmap_info(state.stitch.width,state.stitch.height);void* pixels=nullptr;unique_gdi<HBITMAP> bitmap(CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&pixels,nullptr,0));if(bitmap)memcpy(pixels,state.stitch.pixels.data(),state.stitch.pixels.size()*sizeof(uint32_t));RECT location=state.region;shutdown();if(bitmap)capture_pin_bitmap(bitmap.release(),location,true,false,false);
+    if(state.fixture&&!state.fixture_reject_pin){auto callback=std::move(state.fixture_complete);Frame result{state.stitch.width,state.stitch.height,std::move(state.stitch.pixels)};shutdown();if(callback)callback(std::move(result));return;}
+    // The stitch remains authoritative until a pin actually accepts the image.
+    if(!state.fixture&&capture_pin_available()){
+        if(auto bitmap=stitched_bitmap(state)){
+            bool success=capture_pin_bitmap(bitmap.release(),state.region,true,false,false);
+            if(session.get()!=&state)return;
+            if(success){shutdown();return;}
+        }
+    }
+    state.finishing=false;state.retry_pin=true;
+    label_text(state.label,tr(L"长图已保留。可保存 PNG，或关闭贴图后点完成。",L"Image kept. Save as PNG or close a pin and retry."));
+    SetWindowTextW(state.next,tr(L"保存 PNG…",L"Save PNG…"));
+    EnableWindow(state.finish,TRUE);update_actions(state);if(!state.fixture)panel_show(state,SW_SHOWNOACTIVATE);
 }
 void consume(Session& state){
     if(!state.running||!state.done)return;state.worker.join();state.running=false;if(state.closing){shutdown();return;}
@@ -160,7 +200,7 @@ LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{PAINTSTRUCT ps{};HDC output=BeginPaint(window,&ps);RECT client{};GetClientRect(window,&client);HDC dc=CreateCompatibleDC(output);unique_gdi<HBITMAP> buffer(CreateCompatibleBitmap(output,client.right,client.bottom));auto old=SelectObject(dc,buffer.get());unique_gdi<HBRUSH> brush(CreateSolidBrush(RGB(27,34,44)));FillRect(dc,&client,brush.get());if(state.thumbnail){HDC source=CreateCompatibleDC(dc);auto previous=SelectObject(source,state.thumbnail.get());BitBlt(dc,px(12),px(12),px(220),state.preview_height,source,0,0,SRCCOPY);SelectObject(source,previous);DeleteDC(source);}BitBlt(output,ps.rcPaint.left,ps.rcPaint.top,ps.rcPaint.right-ps.rcPaint.left,ps.rcPaint.bottom-ps.rcPaint.top,dc,ps.rcPaint.left,ps.rcPaint.top,SRCCOPY);SelectObject(dc,old);DeleteDC(dc);EndPaint(window,&ps);return 0;}
     case WM_DISPLAYCHANGE:if(!state.closing)check_source(state);return 0;
-    case WM_APP+85:if(!state.finishing&&!state.closing&&!state.source_lost){if(!state.sample_pending){state.sample_pending=true;SetTimer(window,sample_timer,105,nullptr);}SetTimer(window,settle_timer,190,nullptr);}return 0;
+    case WM_APP+85:if(!state.retry_pin&&!state.finishing&&!state.closing&&!state.source_lost){if(!state.sample_pending){state.sample_pending=true;SetTimer(window,sample_timer,105,nullptr);}SetTimer(window,settle_timer,190,nullptr);}return 0;
     case WM_TIMER:
         if(wp==sample_timer){KillTimer(window,sample_timer);state.sample_pending=false;sample(state);}
         else if(wp==settle_timer){KillTimer(window,settle_timer);sample(state);}
@@ -170,16 +210,17 @@ LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp){
     case WM_APP+84:consume(state);return 0;
     case WM_APP+86:if(!state.closing&&wp>=ScrollFinish&&wp<=ScrollMore)SendMessageW(window,WM_COMMAND,wp,0);return 0;
     case WM_COMMAND:if(state.closing)return 0;switch(LOWORD(wp)){
-        case 1:finish(state);break;case 2:shutdown();break;
+        case 1:if(!state.finishing)finish(state);break;case 2:shutdown();break;
         case 3:
+            if(state.retry_pin){save_retained(state);break;}
             if(state.source_lost||state.finishing||state.page_pending)break;
             label_text(state.label,tr(L"正在采集当前页面并自动拼接…",L"Capturing this page and stitching…"));publish(state);
             if(!state.excluded&&overlaps_panel(state)){state.page_pending=true;update_actions(state);panel_show(state,SW_HIDE);ShowWindow(state.outline,SW_HIDE);SetTimer(window,manual_timer,70,nullptr);}else sample(state,true);
             break;
         case ScrollLess:case ScrollMore:
-            if(!state.finishing&&!state.running&&state.stitch.can_undo())start_job(state,{},int(LOWORD(wp)));
+            if(!state.retry_pin&&!state.finishing&&!state.running&&state.stitch.can_undo())start_job(state,{},int(LOWORD(wp)));
             break;
-        case 4:if(state.finishing)break;if(state.running)state.deferred_operation=2;else if(state.stitch.can_undo())start_job(state,{},2);break;
+        case 4:if(state.finishing||state.retry_pin)break;if(state.running)state.deferred_operation=2;else if(state.stitch.can_undo())start_job(state,{},2);break;
     }return 0;
     case WM_NCHITTEST:{auto hit=DefWindowProcW(window,message,wp,lp);return hit==HTCLIENT?HTCAPTION:hit;}
     case WM_HOTKEY:case WM_CLOSE:shutdown();return 0;
@@ -219,8 +260,17 @@ bool finish_tests(){
     Frame completed;int final_samples=0;auto state=std::make_unique<Session>();state->fixture=state->excluded=true;state->region={0,0,160,240};state->frame_source=[&]{++final_samples;return frame(256);};state->fixture_complete=[&](Frame value){completed=std::move(value);};if(state->stitch.append(frame(0))!=Stitch::Change::added)return false;session=std::move(state);
     WNDCLASSW cls{};cls.lpfnWndProc=proc;cls.lpszClassName=L"LightBlockDesktopNative.ScrollFinishFixture";cls.hInstance=g_app.instance;RegisterClassW(&cls);HWND window=CreateWindowExW(0,cls.lpszClassName,L"hidden finish fixture",WS_POPUP|WS_CLIPCHILDREN,0,0,244,500,nullptr,nullptr,g_app.instance,nullptr);if(!window){session.reset();return false;}session->window=window;
     scope_exit cleanup([&]{if(session){shutdown();if(session){if(session->worker.joinable())session->worker.join();session->running=false;shutdown();}}});
+    session->fixture_reject_pin=true;
     start_job(*session,frame(64));session->queued.push_back(frame(128));session->queued.push_back(frame(192));session->sample_pending=true;finish(*session);
-    auto end=GetTickCount64()+4000;while(session&&GetTickCount64()<end){MSG msg{};while(PeekMessageW(&msg,window,0,0,PM_REMOVE))DispatchMessageW(&msg);Sleep(5);}
+    auto end=GetTickCount64()+4000;while(session&&!session->retry_pin&&GetTickCount64()<end){MSG msg{};while(PeekMessageW(&msg,window,0,0,PM_REMOVE))DispatchMessageW(&msg);Sleep(5);}
+    if(!session||!session->retry_pin||session->finishing||!IsWindowEnabled(session->finish)||
+       final_samples!=1||session->stitch.height!=496||session->stitch.pixels.empty())return false;
+    if(!panel_state(*session).save_instead_of_next||!IsWindowEnabled(session->next)||IsWindowEnabled(session->undo))return false;
+    auto retained=stitched_bitmap(*session);auto destination=std::filesystem::path(g_app.data)/L"long-retain.png";
+    if(!retained||!save_png(retained.get(),destination.c_str()))return false;
+    Image verify{};if(FAILED(image_open(&verify,destination.c_str())))return false;
+    bool same=verify.width==160&&verify.height==496;image_close(&verify);if(!same)return false;
+    session->fixture_reject_pin=false;finish(*session);
     if(session||IsWindow(window)||final_samples!=1||completed.width!=160||completed.height!=496)return false;
     if(completed.pixels.size()!=size_t(160*496)||!std::equal(completed.pixels.begin(),completed.pixels.end(),canvas.pixels.begin()))return false;
     // Finish must deliver even without scrolling, after a failed match/read,

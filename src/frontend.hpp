@@ -15,6 +15,7 @@ int run();
 void show(int page=-1);
 void hide();
 HWND preview_host();
+bool note_command(int command,uintptr_t value=0);
 bool note_open(wchar_t const* file,bool activate);
 bool note_close(wchar_t const* file);
 bool notes_shutdown(bool preserve);
