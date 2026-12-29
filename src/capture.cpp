@@ -436,7 +436,7 @@ void start_text(Surface &surface,POINT point,int index=-1) {
     else { if(surface.document->items.size()>=256){surface.document->finish_edit();MessageBeep(MB_ICONINFORMATION);return;}
         point.x=std::clamp(point.x,0L,std::max(0L,LONG(surface.document->width)-1));point.y=std::clamp(point.y,0L,std::max(0L,LONG(surface.document->height)-1));item.tool=Tool::text;item.style=surface.style;item.points={point};surface.document->items.push_back(item);surface.edit_index=int(surface.document->items.size()-1); }
     surface.active=surface.edit_index;surface.style=item.style;point=from_document(surface,item.points.front());int x=point.x,y=point.y;double scale=image_scale_y(surface);
-    surface.edit_font.reset(CreateFontW(-int(item.style.font_size*scale),0,0,0,item.style.bold?FW_BOLD:FW_NORMAL,
+    surface.edit_font.reset(CreateFontW(-std::max(1,int(std::lround(item.style.font_size*scale))),0,0,0,item.style.bold?FW_BOLD:FW_NORMAL,
         item.style.italic,item.style.underline,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,item.style.font.c_str()));
     surface.edit=CreateWindowExW(WS_EX_TRANSPARENT,L"EDIT",item.text.c_str(),WS_CHILD|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN,
         x,y,108,24,surface.window,reinterpret_cast<HMENU>(8),g_app.instance,nullptr);
@@ -492,7 +492,7 @@ void change_style(Surface &surface) {
         }
         if(newFont){
         double scale=image_scale_y(surface);
-        unique_gdi<HFONT> font(CreateFontW(-int(surface.style.font_size*scale),0,0,0,surface.style.bold?FW_BOLD:FW_NORMAL,surface.style.italic,surface.style.underline,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,surface.style.font.c_str()));
+        unique_gdi<HFONT> font(CreateFontW(-std::max(1,int(std::lround(surface.style.font_size*scale))),0,0,0,surface.style.bold?FW_BOLD:FW_NORMAL,surface.style.italic,surface.style.underline,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,surface.style.font.c_str()));
         if(font){SendMessageW(surface.edit,WM_SETFONT,WPARAM(font.get()),TRUE);surface.edit_font=std::move(font);}
         }
         layout_text(surface);InvalidateRect(surface.edit,nullptr,FALSE);

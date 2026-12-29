@@ -29,6 +29,17 @@ bool inno_record(fs::path const& directory){
 }
 struct PreparationWindow {
     HWND window{};HFONT font{};bool english{PRIMARYLANGID(GetUserDefaultUILanguage())!=LANG_CHINESE};
+    HWND label{},bar{};
+    void layout(UINT dpi){
+        auto px=[dpi](int v){return MulDiv(v,dpi?dpi:96,96);};
+        if(auto next=CreateFontW(-px(16),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI")){
+            SendMessageW(label,WM_SETFONT,WPARAM(next),TRUE);
+            if(font)DeleteObject(font);
+            font=next;
+        }
+        MoveWindow(label,px(24),px(18),px(450),px(60),TRUE);
+        MoveWindow(bar,px(24),px(88),px(450),px(9),TRUE);
+    }
     ~PreparationWindow(){if(window)DestroyWindow(window);if(font)DeleteObject(font);}
     static LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp){
         auto self=reinterpret_cast<PreparationWindow*>(GetWindowLongPtrW(window,GWLP_USERDATA));
@@ -36,11 +47,26 @@ struct PreparationWindow {
         if(message==WM_CLOSE)return 0;
         if(message==WM_CTLCOLORSTATIC){SetTextColor(HDC(wp),RGB(231,238,247));SetBkColor(HDC(wp),RGB(25,32,42));SetDCBrushColor(HDC(wp),RGB(25,32,42));return LRESULT(GetStockObject(DC_BRUSH));}
         if(message==WM_ERASEBKGND){RECT r{};GetClientRect(window,&r);SetDCBrushColor(HDC(wp),RGB(25,32,42));FillRect(HDC(wp),&r,HBRUSH(GetStockObject(DC_BRUSH)));return 1;}
-        if(message==WM_CREATE&&self){self->font=CreateFontW(-16,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");auto label=CreateWindowExW(0,L"STATIC",self->english?L"Preparing your settings and data…\r\nYour existing data is preserved.":L"正在准备设置与数据，请稍候…\r\n原有数据将完整保留。",WS_CHILD|WS_VISIBLE,24,18,450,55,window,nullptr,GetModuleHandleW(nullptr),nullptr);SendMessageW(label,WM_SETFONT,WPARAM(self->font),TRUE);auto bar=CreateWindowExW(0,PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_MARQUEE,24,88,450,9,window,nullptr,GetModuleHandleW(nullptr),nullptr);SendMessageW(bar,PBM_SETMARQUEE,TRUE,35);return 0;}
+        if(message==WM_CREATE&&self){
+            self->label=CreateWindowExW(0,L"STATIC",self->english?L"Preparing your settings and data…\r\nYour existing data is preserved.":L"正在准备设置与数据，请稍候…\r\n原有数据将完整保留。",WS_CHILD|WS_VISIBLE,0,0,0,0,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+            self->bar=CreateWindowExW(0,PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_MARQUEE,0,0,0,0,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+            self->layout(GetDpiForWindow(window));SendMessageW(self->bar,PBM_SETMARQUEE,TRUE,35);return 0;
+        }
+        if(message==WM_DPICHANGED&&self){
+            auto r=*reinterpret_cast<RECT*>(lp);
+            self->layout(HIWORD(wp));
+            SetWindowPos(window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+            return 0;
+        }
         return DefWindowProcW(window,message,wp,lp);
     }
     void show(){
-        INITCOMMONCONTROLSEX controls{sizeof controls,ICC_PROGRESS_CLASS};InitCommonControlsEx(&controls);WNDCLASSW cls{};cls.lpfnWndProc=proc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"LightBlockDesktop.ProfilePreparation.v1";cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(cls.hInstance,MAKEINTRESOURCEW(1));RegisterClassW(&cls);RECT area{};SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0);window=CreateWindowExW(WS_EX_TOOLWINDOW,cls.lpszClassName,english?L"Light Block Desktop":L"轻块桌面",WS_OVERLAPPED|WS_CAPTION,(area.left+area.right-500)/2,(area.top+area.bottom-150)/2,500,150,nullptr,nullptr,cls.hInstance,this);if(window){BOOL dark=TRUE;DwmSetWindowAttribute(window,20,&dark,sizeof dark);ShowWindow(window,SW_SHOWNORMAL);UpdateWindow(window);}
+        INITCOMMONCONTROLSEX controls{sizeof controls,ICC_PROGRESS_CLASS};InitCommonControlsEx(&controls);WNDCLASSW cls{};cls.lpfnWndProc=proc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"LightBlockDesktop.ProfilePreparation.v1";cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(cls.hInstance,MAKEINTRESOURCEW(1));RegisterClassW(&cls);RECT area{};SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0);
+        UINT dpi=GetDpiForSystem();
+        RECT r{0,0,MulDiv(498,dpi,96),MulDiv(118,dpi,96)};
+        AdjustWindowRectExForDpi(&r,WS_OVERLAPPED|WS_CAPTION,FALSE,WS_EX_TOOLWINDOW,dpi);
+        int width=r.right-r.left,height=r.bottom-r.top;
+        window=CreateWindowExW(WS_EX_TOOLWINDOW,cls.lpszClassName,english?L"Light Block Desktop":L"轻块桌面",WS_OVERLAPPED|WS_CAPTION,(area.left+area.right-width)/2,(area.top+area.bottom-height)/2,width,height,nullptr,nullptr,cls.hInstance,this);if(window){BOOL dark=TRUE;DwmSetWindowAttribute(window,20,&dark,sizeof dark);ShowWindow(window,SW_SHOWNORMAL);UpdateWindow(window);}
     }
 };
 }

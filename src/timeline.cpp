@@ -1,13 +1,20 @@
 #include "timeline.hpp"
 namespace lb {
 namespace {
-struct Control { Timeline *model{};UINT change{};bool dragging{};int grab{}; };
+struct Control { Timeline *model{};UINT change{};bool dragging{};int grab{};unique_gdi<HFONT> font; };
 LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     auto control=reinterpret_cast<Control*>(GetWindowLongPtrW(window,GWLP_USERDATA));
     if(message==WM_NCCREATE) { auto create=reinterpret_cast<CREATESTRUCTW*>(lp);control=static_cast<Control*>(create->lpCreateParams);SetWindowLongPtrW(window,GWLP_USERDATA,LPARAM(control)); }
     if(!control) return DefWindowProcW(window,message,wp,lp);auto &model=*control->model;RECT bounds{};GetClientRect(window,&bounds);
     auto changed=[&]{InvalidateRect(window,nullptr,FALSE);PostMessageW(GetParent(window),control->change,0,0);};
     switch(message) {
+    case WM_CREATE:case WM_DPICHANGED_AFTERPARENT:{
+        auto dpi=GetDpiForWindow(window);
+        if(auto font=CreateFontW(-MulDiv(13,dpi?dpi:96,96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI"))
+            control->font.reset(font);
+        InvalidateRect(window,nullptr,FALSE);return 0;
+    }
     case WM_GETDLGCODE:return DLGC_WANTARROWS;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT: {
@@ -18,7 +25,7 @@ LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
             RECT grip{x-4,handle==Timeline::Handle::play?8:11,x+4,handle==Timeline::Handle::play?37:35};rounded(dc,grip,4,model.active==handle?RGB(255,208,112):RGB(221,243,237),RGB(221,243,237));
         }
         wchar_t label[160];StringCchPrintfW(label,160,L"%.3f s  —  %.3f s   ·   %.3f s   ·   ← / →  1 frame; Shift 10",model.milliseconds(model.first)/1000.,model.milliseconds(model.last)/1000.,model.milliseconds(model.position)/1000.);
-        draw_text(dc,label,RECT{12,40,bounds.right-12,66},g_app.small,RGB(229,237,246),DT_CENTER|DT_SINGLELINE);EndPaint(window,&ps);return 0;
+        draw_text(dc,label,RECT{12,40,bounds.right-12,bounds.bottom},control->font?control->font.get():g_app.small,RGB(229,237,246),DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);EndPaint(window,&ps);return 0;
     }
     case WM_LBUTTONDOWN: {
         int x=GET_X_LPARAM(lp),start=abs(x-model.x(model.first,bounds.right)),end=abs(x-model.x(model.last,bounds.right));int y=GET_Y_LPARAM(lp);model.active=y>=11&&y<35&&std::min(start,end)<=5?(start<=end?Timeline::Handle::start:Timeline::Handle::end):Timeline::Handle::play;control->grab=model.active==Timeline::Handle::play?0:x-model.x(model.active==Timeline::Handle::start?model.first:model.last,bounds.right);

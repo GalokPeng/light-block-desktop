@@ -20,7 +20,7 @@ public:
         painter->save();painter->setRenderHint(QPainter::Antialiasing);auto rect=QRectF(option.rect).adjusted(0,2,-2,-2);bool selected=option.state&QStyle::State_Selected;bool hover=option.state&QStyle::State_MouseOver;
         painter->setPen(QPen(QColor(selected?"#6f9f89":state.dark?"#2c394a":"#dce6e0"),selected?1.2:1));painter->setBrush(QColor(selected?(state.dark?"#304c43":"#d7eee2"):(hover?(state.dark?"#24333f":"#eff6f2"):(state.dark?"#182331":"#ffffff"))));painter->drawRoundedRect(rect,9,9);
         auto title=index.data(Qt::DisplayRole).toString().simplified();bool pinned=index.data(Qt::UserRole+2).toBool();if(pinned)title="★  "+title;painter->setPen(QColor(state.dark?"#edf3f5":"#263b33"));painter->setFont(option.font);painter->drawText(rect.adjusted(13,9,-13,-29),Qt::AlignVCenter,painter->fontMetrics().elidedText(title,Qt::ElideRight,int(rect.width()-26)));
-        painter->setPen(QColor(state.dark?"#97a8b8":"#61776c"));auto font=option.font;font.setPointSizeF(qMax(8.,font.pointSizeF()-1));painter->setFont(font);painter->drawText(rect.adjusted(13,37,-13,-9),Qt::AlignVCenter,painter->fontMetrics().elidedText(index.data(Qt::UserRole+3).toString(),Qt::ElideRight,int(rect.width()-26)));painter->restore();
+        painter->setPen(QColor(state.dark?"#bdcedc":"#456052"));auto font=option.font;font.setPixelSize(qMax(12,QFontInfo(font).pixelSize()-1));painter->setFont(font);painter->drawText(rect.adjusted(13,37,-13,-9),Qt::AlignVCenter,painter->fontMetrics().elidedText(index.data(Qt::UserRole+3).toString(),Qt::ElideRight,int(rect.width()-26)));painter->restore();
     }
 };
 class ClipboardPage final:public QWidget {

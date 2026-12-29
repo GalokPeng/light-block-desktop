@@ -11,8 +11,35 @@ class Note:public QWidget {
         if(name.isEmpty())name=body_->document()->firstBlock().text().left(160).trimmed();
         return name.isEmpty()?ui::tr("未命名便签","Untitled note"):displayText(name);
     }
+    bool darkInk_{};
+    int photoFloor_{};
+    // At most 256 samples once per decoded photo. No image reads during paint,
+    // scrolling or slider movement. Use dark text only on consistently pale photos.
+    void photoChanged(QImage image){
+        background_=std::move(image);
+        photoFloor_=255;
+        if(!background_.isNull()){
+            for(int y=0;y<16;++y)for(int x=0;x<16;++x){
+                const auto rgb=background_.pixel(x*background_.width()/16,y*background_.height()/16);
+                photoFloor_=std::min(photoFloor_,qGray(rgb));
+            }
+        }
+        scheme();
+    }
+    void refreshInk(){
+        if(prefersDarkInk()!=darkInk_)scheme();
+        else update();
+    }
+    bool prefersDarkInk()const{
+        if(!background_.isNull())
+            return ((photoFloor_*(100-shade_)+19*shade_)*opacity_)/10000>=128;
+        if(appearance_!=1)return false;
+        // Compare relative luminance rather than HSL lightness (e.g. yellow vs blue).
+        auto linear=[](double v){return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
+        return .2126*linear(tint_.redF())+.7152*linear(tint_.greenF())+.0722*linear(tint_.blueF())>.20;
+    }
     void scheme(){
-        bool light=background_.isNull()&&appearance_==1&&tint_.lightness()>159;
+        const bool light=darkInk_=prefersDarkInk();
         auto ink=light?"#182733":"#f1f6fb";
         auto hover=light?"rgba(0,0,0,24)":"rgba(255,255,255,32)";
         setStyleSheet(QString("QTextEdit,QLineEdit,QLabel,QPushButton,QToolButton {background:transparent;color:%1;border:none;padding:0;min-height:0;}"
@@ -53,7 +80,9 @@ class Note:public QWidget {
             add_->setGeometry(12,bottom,66,23);
             int x=locked_?15:83;
             status_->setGeometry(x,bottom,w-x-19,23);
-            status_->setText(status_->fontMetrics().elidedText(feedback_.isEmpty()?subtitle_:feedback_,Qt::ElideRight,status_->width()));
+            const auto message=feedback_.isEmpty()?subtitle_:feedback_;
+            status_->setToolTip(message);
+            status_->setText(status_->fontMetrics().elidedText(message,Qt::ElideRight,status_->width()));
         }
 
         bool format=editing&&bottom>115;
@@ -144,13 +173,13 @@ class Note:public QWidget {
             auto caption=new QLabel;caption->setStyleSheet("color:#edf3fa;");caption->setFixedWidth(100);
             auto slider=new QSlider(Qt::Horizontal);slider->setRange(20,85);slider->setValue(shade_);slider->setMinimumWidth(98);
             l->addWidget(caption);l->addWidget(slider);mask->setDefaultWidget(line);style->addAction(mask);
-            auto updateMask=[this,caption](int v){caption->setText(ui::tr("遮罩 %1%","Shade %1%").arg(v));shade_=v;update();};
+            auto updateMask=[this,caption](int v){caption->setText(ui::tr("遮罩 %1%","Shade %1%").arg(v));shade_=v;refreshInk();};
             updateMask(shade_);connect(slider,&QSlider::valueChanged,this,[this,updateMask](int v){updateMask(v);changedLayout();});
         }
         auto control=new QWidgetAction(style);auto box=new QWidget;auto row=new QHBoxLayout(box);
         auto label=new QLabel;auto slider=new QSlider(Qt::Horizontal);slider->setRange(20,100);slider->setValue(opacity_);slider->setMinimumWidth(98);
         label->setStyleSheet("color:#edf3fa;");label->setFixedWidth(100);row->addWidget(label);row->addWidget(slider);
-        auto opacity=[this,label](int n){label->setText(ui::tr("背景 %1%","Fill %1%").arg(n));opacity_=n;update();};
+        auto opacity=[this,label](int n){label->setText(ui::tr("背景 %1%","Fill %1%").arg(n));opacity_=n;refreshInk();};
         opacity(opacity_);connect(slider,&QSlider::valueChanged,this,[this,opacity](int n){opacity(n);changedLayout();});
         control->setDefaultWidget(box);style->addAction(control);
         menu.addSeparator();auto organize=menu.addAction(ui::tr("排列桌面便签","Arrange desktop notes"));
@@ -228,7 +257,7 @@ public:
         connect(this,&QObject::destroyed,qApp,[]{QTimer::singleShot(0,qApp,release_idle_documents);});
         gallery_=new Gallery(body_,this);gallery_->load(file_);
         add_=button(ui::tr("＋ 待办","+ Task"),[this]{body_->addTask();},this);
-        status_=new QLabel(this);status_->installEventFilter(this);status_->setAlignment(Qt::AlignVCenter|Qt::AlignRight);status_->setStyleSheet("font-size:11px;");
+        status_=new QLabel(this);status_->installEventFilter(this);status_->setAlignment(Qt::AlignVCenter|Qt::AlignRight);status_->setStyleSheet("font-size:12px;");
         titleEdit_=new QLineEdit(this);titleEdit_->installEventFilter(this);titleEdit_->hide();titleEdit_->setMaxLength(160);
         connect(titleEdit_,&QLineEdit::editingFinished,this,[this]{commitTitle();});
         menu_=tool(this,"•••",ui::tr("外观、锁定、提醒与删除","Appearance, lock, reminders and delete"));
@@ -306,7 +335,7 @@ public:
         connect(watcher,&QFutureWatcherBase::finished,this,[this,watcher,ticket]{
             auto img=watcher->result();watcher->deleteLater();
             if(ticket!=backgroundTicket_)return;
-            background_=img;scheme();
+            photoChanged(std::move(img));
         });
         int edge=std::max(width(),height())*devicePixelRatioF()>850?1440:840;
         watcher->setFuture(QtConcurrent::run(backgroundWorkers(),backgroundPreview,path,edge));
@@ -386,7 +415,7 @@ public:
             p.setPen(QPen(edge,1));p.setBrush(Qt::NoBrush);p.drawPath(path);
         }
         if(appearance_==2){p.setBrush(QBrush(QColor(245,255,255,18),Qt::Dense6Pattern));p.setPen(Qt::NoPen);p.drawRoundedRect(r,14,14);}
-        auto ink=background_.isNull()&&appearance_==1&&tint_.lightness()>159?QColor("#182733"):QColor("#f2f7fa");
+        auto ink=darkInk_?QColor("#182733"):QColor("#f2f7fa");
         p.setPen(Qt::NoPen);p.setBrush(tint_);if(!quiet_)p.drawEllipse(QPoint(16,23),4,4);p.setPen(ink);
         QFont font("Microsoft YaHei UI",11,QFont::DemiBold);p.setFont(font);auto w=width()-(quiet_?30:152);
         if(titleEdit_->isHidden())p.drawText(QRect(quiet_?14:28,6,w,35),Qt::AlignVCenter,p.fontMetrics().elidedText(title(),Qt::ElideRight,w));

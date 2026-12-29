@@ -140,7 +140,9 @@ public:
                     selections.append({c,f});
                 };
                 if(text.startsWith("☑ ")){
-                    QTextCharFormat f;f.setFontStrikeOut(true);f.setForeground(QColor("#8b9f9c"));mark(2,text.size()-2,f);
+                    // The desktop and manager can display this document on opposite backgrounds.
+                    // Use each view's own ink; never store a presentation colour in the document.
+                    QTextCharFormat f;f.setFontStrikeOut(true);mark(2,text.size()-2,f);
                 }
                 static QRegularExpression link(R"lb(https?://[^\s<>"，。]+|[A-Za-z]:[\\/][^<>"|?*\r\n]+)lb",QRegularExpression::CaseInsensitiveOption);
                 auto found=link.globalMatch(text);

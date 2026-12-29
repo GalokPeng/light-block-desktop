@@ -1,12 +1,12 @@
 
-QWidget { color: #e9edf0; font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-size: 12px; }
+QWidget { color: #e9edf0; font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-size: 13px; }
 QMainWindow, QDialog, QWidget#root { background: #11151c; }
 QFrame#sidebar { background: #151b24; border-right: 1px solid #272e38; }
 QFrame#panel, QFrame#surface { background: #1a212c; border: 1px solid #2a3340; border-radius: 14px; }
 QFrame#settingsRow { background:transparent; border:0; border-bottom:1px solid #2d3540; border-radius:0; }
 QLabel { background: transparent; border: none; }
 QLabel#muted { color: #8e9bad; }
-QLabel#eyebrow { color: #86b8a5; font-size: 10px; letter-spacing: 2px; }
+QLabel#eyebrow { color: #86b8a5; font-size: 11px; letter-spacing: 1px; }
 QLabel#title { font-size: 26px; font-weight: 600; }
 QLabel#section { font-size: 15px; font-weight: 600; }
 QLabel#notice { background: #1e3530; color: #b8ecd8; border: 1px solid #34594b; border-radius: 8px; padding: 9px 12px; }
@@ -68,3 +68,7 @@ QSpinBox#settingsSpin, QDoubleSpinBox#settingsSpin {padding-right:30px;}
 QSpinBox#settingsSpin::up-button, QDoubleSpinBox#settingsSpin::up-button {subcontrol-origin:border;subcontrol-position:top right;width:24px;border:0;}
 QSpinBox#settingsSpin::down-button, QDoubleSpinBox#settingsSpin::down-button {subcontrol-origin:border;subcontrol-position:bottom right;width:24px;border:0;}
 QSpinBox#settingsSpin::up-arrow, QSpinBox#settingsSpin::down-arrow, QDoubleSpinBox#settingsSpin::up-arrow, QDoubleSpinBox#settingsSpin::down-arrow {image:none;}
+QListWidget#organizerGroups { background:#141b25; border:1px solid #2b3745; outline:0; border-radius:11px; padding:6px 3px; }
+QPushButton#removeGroup { padding:6px 3px; border:0; background:transparent; color:#ffa69f; }
+QPushButton#removeGroup:hover { text-decoration:underline; }
+QPushButton#removeGroup:disabled { color:#82909b; }

@@ -16,13 +16,34 @@ bool absolute_file(std::wstring const& path) { return !path.empty() && !PathIsRe
 bool known_group(std::vector<Group> const& groups,std::wstring const& id) { return std::any_of(groups.begin(),groups.end(),[&](auto const& group){return group.id==id;}); }
 int system_priority(Entry const& entry) { if(entry.path==L"shell:MyComputerFolder") return 0;if(entry.path==L"shell:RecycleBinFolder") return 1;if(entry.path==L"ms-settings:") return 2;return 3; }
 }
+static Group spreadsheets(){return {L"sheets",tr(L"电子表格",L"Spreadsheets"),RGB(123,210,156),true};}
+static Group presentations(){return {L"slides",tr(L"演示文稿",L"Presentations"),RGB(250,157,119),true};}
 void Model::initialize_groups() {
-    if(!groups.empty()) return;
-    wchar_t const* ids[]={L"system",L"folders",L"shortcuts",L"documents",L"images",L"media",L"archives",L"other"};
-    wchar_t const* zh[]={L"系统图标",L"文件夹",L"快捷方式",L"文档与表格",L"图片与设计",L"视频与音频",L"压缩包与安装包",L"其他文件"};
-    wchar_t const* en[]={L"System",L"Folders",L"Shortcuts",L"Documents",L"Images",L"Media",L"Archives",L"Other"};
-    COLORREF colors[]={RGB(203,183,247),RGB(166,228,202),RGB(154,200,255),RGB(245,209,142),RGB(239,181,197),RGB(154,200,255),RGB(245,209,142),RGB(203,183,247)};
-    for(size_t n=0;n<8;++n) groups.push_back({ids[n],tr(zh[n],en[n]),colors[n],true});
+    if(!groups.empty())return;
+    groups={
+        {L"system",tr(L"系统图标",L"System"),RGB(191,173,246),true},
+        {L"folders",tr(L"文件夹",L"Folders"),RGB(249,203,113),true},
+        {L"shortcuts",tr(L"应用与快捷方式",L"Apps & shortcuts"),RGB(139,190,255),true},
+        {L"documents",tr(L"文档与文本",L"Documents"),RGB(123,215,226),true},
+        spreadsheets(),presentations(),
+        {L"images",tr(L"图片与设计",L"Images & design"),RGB(239,164,195),true},
+        {L"media",tr(L"视频与音频",L"Video & audio"),RGB(160,165,249),true},
+        {L"archives",tr(L"压缩包与安装包",L"Archives & installers"),RGB(221,178,142),true},
+        {L"other",tr(L"其他文件",L"Other"),RGB(171,188,203),true}
+    };
+}
+// Upgrade the original stock set only. Do not reshuffle existing items,
+// recreate a removed group or alter a customized list.
+static void upgrade_defaults(std::vector<Group>& groups){
+    constexpr wchar_t const* ids[]={L"system",L"folders",L"shortcuts",L"documents",L"images",L"media",L"archives",L"other"};
+    if(groups.size()!=std::size(ids))return;
+    for(size_t i=0;i<groups.size();++i){
+        if(groups[i].id!=ids[i]||!groups[i].automatic||!groups[i].patterns.empty())return;
+    }
+    groups.insert(groups.begin()+4,{spreadsheets(),presentations()});
+    if(groups[3].name==L"文档与表格")groups[3].name=L"文档与文本";
+    if(groups[2].name==L"快捷方式")groups[2].name=L"应用与快捷方式";
+    if(groups[2].name==L"Shortcuts")groups[2].name=L"Apps & shortcuts";
 }
 static bool split_rule(std::wstring& spec,int& days){
     auto pos=spec.find_last_of(L'|');if(pos==spec.npos)return true;
@@ -70,11 +91,24 @@ std::wstring Model::classify(std::wstring const& path,bool directory,bool system
     if(!system&&!directory){auto match=matched_rule(path,modified);if(!match.empty())return match;}
     if(system) return known_group(groups,L"system")?L"system":L"other";if(directory) return known_group(groups,L"folders")?L"folders":L"other";
     auto extension=lower(std::filesystem::path(path).extension().wstring());
-    std::pair<wchar_t const*,wchar_t const*> types[]={
-        {L"shortcuts",L"|.lnk|.url|.appref-ms|.website|.exe|"},{L"documents",L"|.txt|.md|.pdf|.doc|.docx|.xls|.xlsx|.csv|.ppt|.pptx|.rtf|.odt|"},
-        {L"images",L"|.png|.jpg|.jpeg|.webp|.gif|.bmp|.svg|.tif|.tiff|.ico|.psd|.ai|.heic|"},{L"media",L"|.mp4|.mkv|.mov|.avi|.webm|.m4v|.mp3|.wav|.flac|.m4a|.ogg|"},{L"archives",L"|.zip|.7z|.rar|.gz|.tar|.msi|.msix|.iso|"}
+    static constexpr std::pair<wchar_t const*,wchar_t const*> types[]={
+        {L"shortcuts",L"|.lnk|.url|.appref-ms|.website|.exe|"},
+        {L"documents",L"|.txt|.md|.markdown|.log|.pdf|.doc|.docx|.docm|.dot|.dotx|.rtf|.odt|.wps|.wpt|.pages|.ofd|.epub|"},
+        {L"sheets",L"|.xls|.xlsx|.xlsm|.xlsb|.xlt|.xltx|.csv|.tsv|.ods|.et|.ett|.numbers|"},
+        {L"slides",L"|.ppt|.pptx|.pptm|.pps|.ppsx|.potx|.odp|.dps|.dpt|.key|"},
+        {L"images",L"|.png|.jpg|.jpeg|.jfif|.webp|.gif|.bmp|.svg|.tif|.tiff|.ico|.psd|.ai|.heic|.heif|.avif|.dng|.eps|.cdr|"},
+        {L"media",L"|.mp4|.mkv|.mov|.avi|.webm|.m4v|.wmv|.flv|.mpeg|.mpg|.mp3|.wav|.flac|.m4a|.ogg|.aac|.wma|.opus|"},
+        {L"archives",L"|.zip|.7z|.rar|.gz|.tar|.tgz|.bz2|.xz|.msi|.msix|.msixbundle|.appx|.appxbundle|.iso|.cab|"}
     };
-    if(!extension.empty()) for(auto const& [id,list]:types) if(std::wstring_view(list).find(L"|"+extension+L"|")!=std::wstring_view::npos) return known_group(groups,id)?id:L"other";return L"other";
+    if(extension.empty())return L"other";
+    const auto token=L"|"+extension+L"|";
+    for(auto const& [id,list]:types){
+        if(std::wstring_view(list).find(token)==std::wstring_view::npos)continue;
+        if(known_group(groups,id))return id;
+        if((std::wstring_view(id)==L"sheets"||std::wstring_view(id)==L"slides")&&known_group(groups,L"documents"))return L"documents";
+        break;
+    }
+    return L"other";
 }
 bool Model::load() {
     auto file=directory_/L"organizer.json";std::error_code error;if(!std::filesystem::exists(file,error)) { if(error) return false;initialize_groups();return true; }
@@ -108,6 +142,7 @@ bool Model::load() {
         }
         next_entries.push_back(std::move(entry));
     }
+    if(json_property(&json,0,"groupDefaults")<0)upgrade_defaults(next_groups);
     ++revision;groups=std::move(next_groups);entries=std::move(next_entries);initialize_groups();return true;
 }
 bool Model::save() {
@@ -125,7 +160,7 @@ bool Model::write_snapshot() const {
     paths.reserve(entries.size());
     auto tick=std::chrono::steady_clock::now();
     auto epoch=std::chrono::system_clock::now().time_since_epoch();
-    std::wstring text=L"{\"schema\":1,\"groups\":[";bool first=true;
+    std::wstring text=L"{\"schema\":1,\"groupDefaults\":2,\"groups\":[";bool first=true;
     for(auto const& group:groups) { if(!first) text+=L",";first=false;text+=L"{\"id\":"+quote(group.id)+L",\"name\":"+quote(group.name)+L",\"patterns\":"+quote(group.patterns)+L",\"color\":"+std::to_wstring(group.color)+L",\"automatic\":"+(group.automatic?L"true":L"false")+L"}"; }
     text+=L"],\"entries\":[";first=true;
     for(auto const& e:entries){
@@ -368,6 +403,22 @@ size_t Model::collect_due(std::chrono::steady_clock::time_point now) { std::vect
 static bool workflow_tests(std::filesystem::path const& dir){
     std::error_code error;std::filesystem::create_directories(dir,error);if(error)return false;
     Model model(dir);model.initialize_groups();
+    if(model.groups.size()!=10||model.classify(L"Budget.XLSX",false)!=L"sheets"||
+       model.classify(L"工作表.et",false)!=L"sheets"||model.classify(L"演示.dps",false)!=L"slides"||
+       model.classify(L"Report.pptx",false)!=L"slides"||model.classify(L"纸张.wps",false)!=L"documents"||
+       model.classify(L"Test.lnk",false)!=L"shortcuts"||model.classify(L"Shot.avif",false)!=L"images"||
+       model.classify(L"Test.opus",false)!=L"media"||model.classify(L"Setup.msixbundle",false)!=L"archives"||
+       model.classify(L"No extension",false)!=L"other")return false;
+    {
+        Model old(dir);old.initialize_groups();old.groups.erase(old.groups.begin()+4,old.groups.begin()+6);
+        if(old.classify(L"a.csv",false)!=L"documents")return false;
+        auto custom=old.groups;custom[3].automatic=false;upgrade_defaults(custom);
+        if(custom.size()!=8)return false;
+        upgrade_defaults(old.groups);upgrade_defaults(old.groups);
+        if(old.groups.size()!=10||old.classify(L"a.csv",false)!=L"sheets")return false;
+        if(!old.save()||!old.remove_group(L"sheets")||!old.remove_group(L"slides"))return false;
+        Model reload(dir);if(!reload.load()||reload.groups.size()!=8)return false;
+    }
     if(!model.set_patterns(L"documents",L"Minutes*.docx;*.PDF")||
        model.classify(L"Minutes 01.docx",false)!=L"documents"||model.classify(L"report.pdf",false)!=L"documents")return false;
     if(!model.set_patterns(L"images",L"*.abc")||model.classify(L"new.ABC",false)!=L"images")return false;

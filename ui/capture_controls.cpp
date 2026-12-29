@@ -569,7 +569,11 @@ class CaptureTools final:public QWidget {
         }
         colors_->setVisible(detachedPalette_&&!panels_->isHidden());
         bool small=available<755;wmAlphaLabel_->setVisible(!small);
-        wmInput_->setFixedWidth(small?(state_.english?96:102):148);wmAlpha_->setFixedWidth(small?48:78);
+        // The native clear action reserves a full icon gutter even on short strings.
+        // Keep all 64 characters editable, reclaim the gutter in the compact strip.
+        if(wmInput_->isClearButtonEnabled()==small)wmInput_->setClearButtonEnabled(!small);
+        wmInput_->setFixedWidth(small?(state_.english?100:106):148);
+        wmAlpha_->setFixedWidth(small?48:78);
         wmFont_->setFixedWidth(small?(state_.english?84:109):132);
         // Reparenting a group queues a layout request. Refresh the nested
         // hints now, before the native popup is sized on this same frame.
@@ -1096,7 +1100,11 @@ public:
                 }
                 return false;
             }
-            if(tool==16&&!snapshot(dir+"/capture-watermark-narrow.png"))return false;
+            if(tool==16){
+                if(wmInput_->isClearButtonEnabled()||
+                   wmInput_->fontMetrics().horizontalAdvance("Light Block")+20>wmInput_->width())return false;
+                if(!snapshot(dir+"/capture-watermark-narrow.png"))return false;
+            }
         }
         place();opts.first()->trigger();qApp->processEvents();
         return state_.tool==7&&!wmInput_->isVisible();

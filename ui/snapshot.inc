@@ -43,6 +43,53 @@ bool snapshots(QString const& directory) {
             result["independent_opacity_slider_immediate_apply"]=ok;
             if(ok){area->ensureWidgetVisible(wrapper);qApp->processEvents();QImage frame(size(),QImage::Format_ARGB32);frame.fill(Qt::transparent);render(&frame);ok=frame.save(directory+"/organizer-settings.png")&&ok;}
         }
+        bool groupsOk=group_settings_&&group_settings_->isVisible();
+        if(groupsOk){
+            auto panel=group_settings_;
+            auto list=panel->findChild<QListWidget*>("organizerGroups");
+            auto name=panel->findChild<QLineEdit*>("groupName");
+            auto rule=panel->findChild<QLineEdit*>("groupRule");
+            auto remove=panel->findChild<QPushButton*>("removeGroup");
+            groupsOk=list&&name&&rule&&remove&&list->count()==10;
+            if(groupsOk){
+                list->setCurrentRow(4);panel->refresh();
+                area->ensureWidgetVisible(panel);qApp->processEvents();
+                groupsOk=list->currentItem()->data(Qt::UserRole)=="sheets"&&name->text()==list->currentItem()->text()
+                    &&remove->isEnabled()&&panel->width()<=area->viewport()->width()
+                    &&panel->grab().save(directory+"/groups.png");
+                list->setCurrentRow(9);
+                groupsOk=groupsOk&&!remove->isEnabled()&&list->currentItem()->data(Qt::UserRole)=="other";
+                for(auto b:panel->findChildren<QPushButton*>())if(b->property("groupCreate").toBool()){b->click();break;}
+                groupsOk=groupsOk&&list->count()==11&&list->currentRow()==10;
+                if(groupsOk){
+                    auto key=list->currentItem()->data(Qt::UserRole).toString();
+                    name->setText("Reports");name->setModified(true);name->editingFinished();
+                    rule->setText("*.pdf; *.docx");rule->editingFinished();panel->refresh();
+                    groupsOk=name->text()=="Reports"&&rule->text()=="*.pdf;*.docx"&&list->currentRow()==10&&
+                        api.group_action(3,w(key),L"",0);
+                    panel->refresh();groupsOk=groupsOk&&list->count()==10;
+                }
+            }
+            result["group_count"]=list?list->count():-1;
+        }
+        if(groupsOk){
+            QScopedValueRollback language(state.english,1),theme(state.dark,0);
+            GroupSettings small;small.setAttribute(Qt::WA_DontShowOnScreen);
+            QFile css(s(state.directory)+"/ui/light.qss");
+            if(css.open(QIODevice::ReadOnly))small.setStyleSheet(QString::fromUtf8(css.readAll()));
+            small.resize(640,485);small.refresh();small.show();small.ensurePolished();small.layout()->activate();
+            auto age=small.findChild<QComboBox*>();auto days=small.findChild<QSpinBox*>();
+            auto tint=small.findChild<QPushButton*>("groupSwatch");
+            groupsOk=age&&days&&tint&&days->isHidden()&&small.width()<=640;
+            if(groupsOk){
+                age->setCurrentIndex(1);
+                groupsOk=days->isVisible()&&days->value()==7;
+                age->setCurrentIndex(0);tint->click();small.refresh();
+                groupsOk=groupsOk&&days->isHidden()&&tint->isChecked()&&small.grab().save(directory+"/groups-en.png");
+            }
+            result["groups_compact_width"]=small.width();
+        }
+        result["group_management"]=groupsOk;ok=groupsOk&&ok;
         result["passed"]=ok;QFile report(directory+"/ui-checks.json");if(report.open(QIODevice::WriteOnly))report.write(QJsonDocument(result).toJson());else ok=false;return ok;
     }
     QJsonArray memory_samples;auto memory_sample=[&](QString phase){PROCESS_MEMORY_COUNTERS_EX usage{};usage.cb=sizeof usage;bool measured=K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage),sizeof usage)!=FALSE;memory_samples.append(QJsonObject{{"phase",phase},{"measured",measured},{"private_bytes",double(usage.PrivateUsage)},{"working_set_bytes",double(usage.WorkingSetSize)},{"gdi_objects",int(GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS))},{"user_objects",int(GetGuiResources(GetCurrentProcess(),GR_USEROBJECTS))},{"widgets",QApplication::allWidgets().size()}});};memory_sample("main_initial");
@@ -371,12 +418,14 @@ bool snapshots(QString const& directory) {
     // a theme switch, exercise geometry and glyph coverage rather than just hashes.
     bool originalEnglish=state.english,originalDark=state.dark,chrome=true,titles=true,glyphs=true,sections=true,discrete=true,rowsAligned=true;QJsonArray variants;
     auto checkRows=[&](QWidget* page){qApp->processEvents(QEventLoop::ExcludeUserInputEvents);for(auto frame:page->findChildren<QFrame*>())if(auto row=dynamic_cast<SettingsRow*>(frame);row&&row->isVisibleTo(page)){auto name=row->name;auto value=row->value;auto labelRect=QRect(name->mapTo(row,QPoint()),name->size());auto valueRect=QRect(value->mapTo(row,QPoint()),value->size());rowsAligned=rowsAligned&&row->minimumHeight()>=64&&labelRect.right()<valueRect.left()&&valueRect.right()<row->width();}};
-    bool aboutLinks=true;
+    bool aboutLinks=true,groupInk=true;
     for(bool english:{false,true})for(bool dark:{true,false}){
         if(bool(state.english)!=english){api.action(602);refresh_state();}
         if(bool(state.dark)!=dark){api.action(601);refresh_state();}
         QString variant=QString(english?"en":"zh")+"-"+(dark?"dark":"light");
         navigate(1);root_->layout()->activate();qApp->processEvents();
+        auto remove=pages_->widget(1)->findChild<QPushButton*>("removeGroup");
+        groupInk=groupInk&&remove&&remove->palette().color(QPalette::Active,QPalette::ButtonText)==QColor(dark?"#ffa69f":"#a13734");
         for(auto control:{theme_,language_}){QStyleOptionButton option;option.initFrom(control);option.rect=control->rect();auto contents=control->style()->subElementRect(QStyle::SE_PushButtonContents,&option,control);chrome=chrome&&control->width()>=(control==language_?47:38)&&contents.width()>=control->fontMetrics().horizontalAdvance(control->text())&&contents.height()>=control->fontMetrics().height();}
         for(int id:{5,14})if(fields_.contains(id)){auto toggle=fields_[id];auto title=dynamic_cast<SectionButton*>(toggle->parentWidget()->findChild<QToolButton*>());sections=sections&&title&&title->geometry().right()<toggle->geometry().left()&&title->width()>=title->sizeHint().width();}
         auto sizeSlider=qobject_cast<QSlider*>(fields_[8]->property("slider").value<QObject*>());discrete=discrete&&sizeSlider&&sizeSlider->minimum()==0&&sizeSlider->maximum()==2&&sizeSlider->singleStep()==1&&sizeSlider->orientation()==Qt::Horizontal;
@@ -396,7 +445,7 @@ bool snapshots(QString const& directory) {
     }
     if(bool(state.english)!=originalEnglish){api.action(602);refresh_state();}if(bool(state.dark)!=originalDark){api.action(601);refresh_state();}
     report["about_localized_website_guide"]=aboutLinks;ok=aboutLinks&&ok;
-    report["settings_rows_left_label_right_control"]=rowsAligned;ok=rowsAligned&&ok;bool distinctSettings=!fields_.contains(0)&&!fields_.contains(1);int mediaCards=0;for(auto label:tools_->widget(0)->findChildren<QLabel*>())if(label->text()==t("媒体工作台","Media studio"))++mediaCards;report["wallpaper_options_not_duplicated_in_settings"]=distinctSettings;report["media_entry_only_on_capture_page"]=mediaCards==0;ok=distinctSettings&&mediaCards==0&&ok;report["theme_language_variants"]=variants;report["compact_controls_fit"]=chrome;report["github_logo_available"]=github_&&!github_->icon().isNull();ok=ok&&github_&&!github_->icon().isNull();report["page_specific_headings"]=titles;report["cjk_heading_glyphs_present"]=glyphs;report["section_left_title_right_toggle"]=sections;report["organizer_size_discrete_slider"]=discrete;ok=chrome&&titles&&glyphs&&sections&&discrete&&ok;
+    report["settings_rows_left_label_right_control"]=rowsAligned;ok=rowsAligned&&ok;bool distinctSettings=!fields_.contains(0)&&!fields_.contains(1);int mediaCards=0;for(auto label:tools_->widget(0)->findChildren<QLabel*>())if(label->text()==t("媒体工作台","Media studio"))++mediaCards;report["wallpaper_options_not_duplicated_in_settings"]=distinctSettings;report["media_entry_only_on_capture_page"]=mediaCards==0;ok=distinctSettings&&mediaCards==0&&ok;report["group_action_follows_theme"]=groupInk;ok=groupInk&&ok;report["theme_language_variants"]=variants;report["compact_controls_fit"]=chrome;report["github_logo_available"]=github_&&!github_->icon().isNull();ok=ok&&github_&&!github_->icon().isNull();report["page_specific_headings"]=titles;report["cjk_heading_glyphs_present"]=glyphs;report["section_left_title_right_toggle"]=sections;report["organizer_size_discrete_slider"]=discrete;ok=chrome&&titles&&glyphs&&sections&&discrete&&ok;
     // Rebuild language while hidden: no live gallery cover requests or media
     // playback are needed to verify navigation/filter/selection restoration.
     bool wasVisible=isVisible(),wasPolling=refresh_.isActive();int savedPage=page_,savedFilter=filter_,savedMode=library_stack_->currentIndex();QString savedSearch=search_->text();auto savedOnline=online_->view_state();hide();navigate(0);filter_=1;search_->setText("language-fixture");library_stack_->setCurrentIndex(1);library_tabs_[1]->setChecked(true);auto chosenOnline=online_->view_state();api.action(602);refresh_state();bool languageState=library_stack_->currentIndex()==1&&library_tabs_[1]->isChecked()&&search_->text()=="language-fixture"&&filter_==1&&online_->view_state().id==chosenOnline.id;bool selectedPill=false;for(auto button:library_stack_->widget(0)->findChildren<QPushButton*>())if(button->text()=="GIF"&&button->isChecked())selectedPill=true;languageState=languageState&&selectedPill;api.action(602);refresh_state();languageState=languageState&&library_stack_->currentIndex()==1&&search_->text()=="language-fixture";filter_=savedFilter;search_->setText(savedSearch);online_->restore_view(savedOnline);library_stack_->setCurrentIndex(savedMode);library_tabs_[savedMode]->setChecked(true);cards();navigate(savedPage);if(wasVisible)show();if(wasPolling)refresh_.start();report["language_keeps_library_mode_filter_search_selection"]=languageState;ok=languageState&&ok;

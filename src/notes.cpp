@@ -3,7 +3,7 @@
 #include "desktop_layer.hpp"
 #include <commdlg.h>
 
-struct Note { HWND window,edit; COLORREF color; wchar_t file[LB_PATH]; HBRUSH brush; BOOL dirty,loading; };
+struct Note { HWND window,edit; COLORREF color; wchar_t file[LB_PATH]; HBRUSH brush; BOOL dirty,loading; HFONT font; UINT dpi; };
 static Note notes[32];static BOOL shutting_down;
 static int note_meta_get(const wchar_t *file,const wchar_t *key,int initial) { wchar_t path[LB_PATH];StringCchPrintfW(path,LB_PATH,L"%s.ini",file);return (int)GetPrivateProfileIntW(L"note",key,initial,path); }
 static void note_meta_set(const wchar_t *file,const wchar_t *key,int value) { wchar_t path[LB_PATH],text[32];StringCchPrintfW(path,LB_PATH,L"%s.ini",file);StringCchPrintfW(text,32,L"%d",value);WritePrivateProfileStringW(L"note",key,text,path); }
@@ -25,38 +25,55 @@ static void note_color(Note *n) {
     static COLORREF custom[16];CHOOSECOLORW choose={sizeof choose};choose.hwndOwner=n->window;choose.rgbResult=n->color;choose.lpCustColors=custom;choose.Flags=CC_FULLOPEN|CC_RGBINIT;
     if(ChooseColorW(&choose)) { n->color=choose.rgbResult;DeleteObject(n->brush);n->brush=CreateSolidBrush(n->color);InvalidateRect(n->window,NULL,TRUE);InvalidateRect(n->edit,NULL,TRUE);n->dirty=TRUE;SetTimer(n->window,1,650,NULL); }
 }
+// The fallback editor can be on a different monitor from the main window.
+static void note_scale(Note* n,UINT dpi){
+    n->dpi=dpi?dpi:96;
+    if(auto font=CreateFontW(-MulDiv(14,n->dpi,96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI")){
+        SendMessageW(n->edit,WM_SETFONT,WPARAM(font),TRUE);
+        if(n->font)DeleteObject(n->font);
+        n->font=font;
+    }
+}
 static LRESULT CALLBACK note_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     Note *n=(Note*)GetWindowLongPtrW(window,GWLP_USERDATA);
     if(message==WM_NCCREATE) { n=(Note*)((CREATESTRUCTW*)lp)->lpCreateParams;n->window=window;SetWindowLongPtrW(window,GWLP_USERDATA,(LONG_PTR)n); }
     if(!n) return DefWindowProcW(window,message,wp,lp);
+    auto px=[&](int v){return MulDiv(v,n->dpi?n->dpi:96,96);};
     switch(message) {
+    case WM_DPICHANGED:{
+        auto r=*reinterpret_cast<RECT*>(lp);
+        note_scale(n,HIWORD(wp));
+        SetWindowPos(window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        InvalidateRect(window,nullptr,TRUE);return 0;
+    }
     case WM_CREATE:
         lb::desktop_layer::mark(window);
         n->brush=CreateSolidBrush(n->color);
         n->loading=TRUE;n->edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN,18,48,300,200,window,(HMENU)1,g_app.instance,NULL);
-        SendMessageW(n->edit,WM_SETFONT,(WPARAM)g_app.font,TRUE);SendMessageW(n->edit,EM_SETLIMITTEXT,128*1024,0);SetWindowSubclass(n->edit,note_edit,1,0);return 0;
-    case WM_SIZE:MoveWindow(n->edit,18,48,LB_MAX(50,LOWORD(lp)-36),LB_MAX(40,HIWORD(lp)-66),TRUE);if(!n->loading) { n->dirty=TRUE;SetTimer(window,1,650,NULL); }return 0;
+        note_scale(n,GetDpiForWindow(window));SendMessageW(n->edit,EM_SETLIMITTEXT,128*1024,0);SetWindowSubclass(n->edit,note_edit,1,0);return 0;
+    case WM_SIZE:MoveWindow(n->edit,px(18),px(48),LB_MAX(50,LOWORD(lp)-px(36)),LB_MAX(40,HIWORD(lp)-px(66)),TRUE);if(!n->loading) { n->dirty=TRUE;SetTimer(window,1,650,NULL); }return 0;
     case WM_EXITSIZEMOVE:n->dirty=TRUE;SetTimer(window,1,650,NULL);return 0;
-    case WM_GETMINMAXINFO:((MINMAXINFO*)lp)->ptMinTrackSize=POINT{230,160};return 0;
+    case WM_GETMINMAXINFO:((MINMAXINFO*)lp)->ptMinTrackSize=POINT{px(230),px(160)};return 0;
     case WM_NCHITTEST: {
         POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(window,&p);RECT r;GetClientRect(window,&r);
         BOOL l=p.x<7,rr=p.x>r.right-7,t=p.y<7,b=p.y>r.bottom-7;
         if(t&&l) return HTTOPLEFT;if(t&&rr) return HTTOPRIGHT;if(b&&l) return HTBOTTOMLEFT;if(b&&rr) return HTBOTTOMRIGHT;
         if(l) return HTLEFT;if(rr) return HTRIGHT;if(t) return HTTOP;if(b) return HTBOTTOM;
-        if(p.y<40 && p.x<r.right-72) return HTCAPTION;return HTCLIENT;
+        if(p.y<px(40) && p.x<r.right-px(72)) return HTCAPTION;return HTCLIENT;
     }
     case WM_PAINT: {
         PAINTSTRUCT ps;HDC dc=BeginPaint(window,&ps);RECT r;GetClientRect(window,&r);FillRect(dc,&r,n->brush);
-        draw_text(dc,tr(L"便签",L"Note"),RECT{18,10,r.right-85,36},g_app.small,contrast(n->color),DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-        draw_text(dc,L"◉",RECT{r.right-72,8,r.right-40,36},g_app.font,contrast(n->color),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-        draw_text(dc,L"×",RECT{r.right-38,8,r.right-8,36},g_app.heading,contrast(n->color),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        draw_text(dc,tr(L"便签",L"Note"),RECT{px(18),px(10),r.right-px(85),px(36)},n->font?n->font:g_app.small,contrast(n->color),DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+        draw_text(dc,L"◉",RECT{r.right-px(72),px(8),r.right-px(40),px(36)},n->font?n->font:g_app.font,contrast(n->color),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        draw_text(dc,L"×",RECT{r.right-px(38),px(8),r.right-px(8),px(36)},n->font?n->font:g_app.heading,contrast(n->color),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         EndPaint(window,&ps);return 0;
     }
     case WM_CTLCOLOREDIT:SetTextColor((HDC)wp,contrast(n->color));SetBkColor((HDC)wp,n->color);return (LRESULT)n->brush;
     case WM_COMMAND:if(HIWORD(wp)==EN_CHANGE && !n->loading) { n->dirty=TRUE;SetTimer(window,1,650,NULL); }return 0;
     case WM_TIMER:KillTimer(window,1);if(n->dirty) note_save(n);return 0;
     case WM_LBUTTONUP: {
-        RECT r;GetClientRect(window,&r);if(GET_Y_LPARAM(lp)<40) { if(GET_X_LPARAM(lp)>r.right-40) SendMessageW(window,WM_CLOSE,0,0);else if(GET_X_LPARAM(lp)>r.right-76) note_color(n); }return 0;
+        RECT r;GetClientRect(window,&r);if(GET_Y_LPARAM(lp)<px(40)) { if(GET_X_LPARAM(lp)>r.right-px(40)) SendMessageW(window,WM_CLOSE,0,0);else if(GET_X_LPARAM(lp)>r.right-px(76)) note_color(n); }return 0;
     }
     case WM_CONTEXTMENU: {
         HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,1,tr(L"调色板…",L"Choose color…"));AppendMenuW(menu,MF_STRING,2,tr(L"切换完成状态",L"Toggle completed"));AppendMenuW(menu,MF_STRING,3,tr(L"归档",L"Archive"));AppendMenuW(menu,MF_STRING,4,tr(L"管理便签与提醒…",L"Manage notes and reminders…"));POINT p;GetCursorPos(&p);int id=TrackPopupMenu(menu,TPM_RETURNCMD,p.x,p.y,0,window,NULL);DestroyMenu(menu);
@@ -65,7 +82,7 @@ static LRESULT CALLBACK note_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) 
     case WM_CLOSE:
         if(n->dirty && !note_save(n)) { error_box(window,tr(L"便签保存失败，请保留窗口后重试",L"Could not save this note. Keep it open and retry."),HRESULT_FROM_WIN32(GetLastError()));return 0; }
         if(!shutting_down) note_meta_set(n->file,L"pinned",0);DestroyWindow(window);return 0;
-    case WM_DESTROY:RemovePropW(window,lb::desktop_layer::surface_property);DeleteObject(n->brush);ZeroMemory(n,sizeof *n);return 0;
+    case WM_DESTROY:RemovePropW(window,lb::desktop_layer::surface_property);if(n->font)DeleteObject(n->font);DeleteObject(n->brush);ZeroMemory(n,sizeof *n);return 0;
     }
     return DefWindowProcW(window,message,wp,lp);
 }

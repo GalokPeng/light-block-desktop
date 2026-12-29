@@ -1,3 +1,14 @@
+# v2.4.1 · 收纳位置与文字清晰度 / Organizer positioning and clearer text
+
+- 移动收纳框时可保存位置、取消移动或恢复默认位置。修复移动后重新开启收纳时，位置有时未及时生效的问题。
+- 优化分组管理和预设分类。收纳框里的长名称优先紧凑显示，仍显示不全时可悬停查看全名。
+- 减少收纳图标文字边缘的彩边，改善不同缩放比例下搜索提示、截屏工具栏和录屏计时的可读性。
+- 改善便签文字与背景的对比度，优化明暗主题下的启动器、剪贴板和壁纸预览文字。
+- Save, cancel or reset the organizer position while moving it. Reopening the organizer after a move now restores its position promptly.
+- Refined group management and preset categories. Long labels use a compact font when needed. Hover over a shortened label to see its full name.
+- Reduced color fringing on organizer labels and improved search hints, screenshot controls and recording timers across display scales.
+- Improved note contrast and made launcher, clipboard and wallpaper preview text easier to read in both themes.
+
 # v2.4.0 · 图文便签与截屏标注 / Notes with images and screenshot annotation
 
 - 在便签正文中插入图片，双击标题即可编辑。支持自定义图片背景和配色，移开鼠标后可自动隐藏工具栏。

@@ -14,7 +14,13 @@ struct Decoration {
 inline void paint_decoration(QPainter& p,Decoration const& d){
     QRectF area(QPointF(0,0),QSizeF(d.size));QPainterPath clip;clip.addRoundedRect(area.adjusted(.5,.5,-.5,-.5),14,14);
     p.save();p.setRenderHint(QPainter::Antialiasing);p.setClipPath(clip);
-    QLinearGradient shade(0,d.size.height()*.4,0,d.size.height());shade.setColorAt(0,QColor(0,0,0,0));shade.setColorAt(1,QColor(5,12,22,210));p.fillRect(area,shade);
+    // Pin the scrim to the caption, independent of video dimensions or frame luma.
+    const bool compact=d.size.height()<210;
+    QLinearGradient shade(0,d.size.height()-(compact?90:156),0,d.size.height());
+    shade.setColorAt(0,QColor(5,12,22,0));
+    shade.setColorAt(.5,QColor(5,12,22,154));
+    shade.setColorAt(1,QColor(5,12,22,218));
+    if(!d.title.isEmpty())p.fillRect(area,shade);
     if(!d.title.isEmpty()&&d.size.height()<210){
         p.setPen(Qt::white);p.setFont(QFont("Microsoft YaHei UI",12,QFont::Medium));
         p.drawText(QRectF(16,d.size.height()-36,d.size.width()-32,26),Qt::AlignVCenter,
@@ -25,7 +31,7 @@ inline void paint_decoration(QPainter& p,Decoration const& d){
         QString subtitle=d.english?QString("A fresh view every time you return."):QString::fromUtf8("让每一次回到桌面，都有一点不同。");
         if(d.type=="GIF")subtitle=d.english?QString("Animated GIF preview · Loops on your desktop"):QString::fromUtf8("GIF 动态预览 · 应用后在桌面循环播放");
         else if(d.type=="Video"||d.type==QString::fromUtf8("视频"))subtitle=d.playing?(d.english?QString("Video preview · Plays on your desktop"):QString::fromUtf8("视频动态预览 · 应用后在桌面播放")):(d.english?QString("Cover preview · Plays on your desktop"):QString::fromUtf8("封面预览 · 应用后在桌面播放"));
-        p.setFont(QFont("Microsoft YaHei UI",9));p.setPen(QColor("#c7d4dd"));p.drawText(QRectF(24,d.size.height()-43,d.size.width()-48,23),Qt::AlignVCenter,subtitle);
+        p.setFont(QFont("Microsoft YaHei UI",9));p.setPen(QColor("#e4edf4"));p.drawText(QRectF(24,d.size.height()-43,d.size.width()-48,23),Qt::AlignVCenter,subtitle);
     }
     p.setClipping(false);p.setBrush(Qt::NoBrush);p.setPen(QColor(d.dark?"#2a3340":"#d8e2dd"));p.drawPath(clip);p.restore();
 }
@@ -131,6 +137,13 @@ inline bool Preview::fixture_tests(QString const& directory){
     int title_pixels=0;bool alpha=false;
     if(!image.isNull()){auto sx=double(image.width())/640.,sy=double(image.height())/360.;alpha=qAlpha(image.pixel(0,0))==0&&qAlpha(image.pixel(image.width()-int(40*sx),int(10*sy)))==0&&qAlpha(image.pixel(image.width()/2,image.height()-int(6*sy)))>=200;
         for(int y=int(278*sy);y<std::min(image.height(),int(315*sy));++y)for(int x=int(24*sx);x<std::min(image.width(),int(600*sx));++x){auto pixel=image.pixel(x,y);if(qAlpha(pixel)>180&&qRed(pixel)>170&&qGreen(pixel)>170&&qBlue(pixel)>170)++title_pixels;}
+    }
+    // White is the worst-case backdrop for the fixed light caption.
+    if(!image.isNull()){
+        QImage white(image.size(),QImage::Format_ARGB32_Premultiplied);
+        white.fill(Qt::white);QPainter painter(&white);painter.drawImage(0,0,image);painter.end();
+        if(qGray(white.pixel(white.width()/2,white.height()*4/5))>110||
+           !white.save(directory+"/preview-white-caption.png"))return false;
     }
     bool screenshots=!image.isNull()&&image.save(directory+"/preview-native-decoration-dib.png");if(!image.isNull()){QImage composite(image.size(),QImage::Format_ARGB32_Premultiplied);composite.fill(QColor("#295f85"));QPainter paint(&composite);paint.drawImage(0,0,image);paint.end();screenshots=composite.save(directory+"/preview-synthetic-frame-decoration.png")&&screenshots;}
     auto uploads=fixture->decoration_.uploads();HWND decoder=CreateWindowExW(0,L"STATIC",L"Hidden decoder child fixture",WS_CHILD|WS_VISIBLE,0,0,client.right,client.bottom,host,nullptr,GetModuleHandleW(nullptr),nullptr);
