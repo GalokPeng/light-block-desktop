@@ -56,17 +56,15 @@ private:
     static QString quote(QString const& input){QString out="\"";int slash=0;for(auto ch:input){if(ch=='\\'){++slash;continue;}out+=QString(slash*(ch=='"'?2:1)+(ch=='"'?1:0),'\\');slash=0;out+=ch;}return out+QString(slash*2,'\\')+'"';}
     static bool version(QString const& text,QList<int>& parts){static QRegularExpression re("^v([0-9]{1,5})\\.([0-9]{1,5})\\.([0-9]{1,5})$");auto match=re.match(text);if(!match.hasMatch())return false;parts={match.captured(1).toInt(),match.captured(2).toInt(),match.captured(3).toInt()};return true;}
     static bool digest(QString const& value){return QRegularExpression("^[a-f0-9]{64}$").match(value).hasMatch();}
-    static bool parse_size(QJsonValue const& value,qint64& out,bool optional=false){
-        out=0;if(optional&&(value.isNull()||value.isUndefined()))return true;
+    static bool parse_size(QJsonValue const& value,qint64& out){
+        out=0;
         double size=value.toDouble(-1);if(!value.isDouble()||!std::isfinite(size)||size<2||size>maximum_setup||std::floor(size)!=size)return false;
         out=qint64(size);return true;
     }
     static bool parse_site(QByteArray const& bytes,Release& out){
         if(bytes.size()>64*1024)return false;auto doc=QJsonDocument::fromJson(bytes);if(!doc.isObject())return false;
         auto obj=doc.object();QList<int> parts;Release next{obj["version"].toString(),obj["sha256"].toString(),obj["url"].toString(),0};
-        // The official checksum feed historically returned null size. The stream
-        // remains bounded and SHA-256 verified even when its length is unknown.
-        if(!version(next.tag,parts)||!digest(next.digest)||obj["name"].toString()!="Qingkuai-Setup-x64.exe"||next.url!=asset_url(next.tag)||!parse_size(obj["size"],next.size,true))return false;
+        if(!version(next.tag,parts)||!digest(next.digest)||obj["name"].toString()!="Qingkuai-Setup-x64.exe"||next.url!=asset_url(next.tag)||!parse_size(obj["size"],next.size))return false;
         out=next;return true;
     }
     void discard_reply(){if(reply_){auto old=reply_;reply_=nullptr;old->disconnect(this);old->abort();old->deleteLater();}}
@@ -75,11 +73,10 @@ private:
     void publish_release(){QList<int> latest,current;if(!version(release_.tag,latest)||!version(QString("v" LB_VERSION_UTF8).section('-',0,0),current)){fail(ui::tr("版本信息无效","Invalid version information"));return;}phase_=std::lexicographical_compare(current.begin(),current.end(),latest.begin(),latest.end())?Phase::Available:Phase::Latest;checked_=QDateTime::currentDateTimeUtc();error_.clear();}
     QString metadata_target(int stage)const{
         if(fixture_)return fixture_metadata_.value(stage);
-        QString primary="https://lightblock.galok.cn/download/?format=json",alternate="https://light-block-desktop.vercel.app/download/?format=json";
+        QString primary="https://lightblock.galok.cn/latest.json",alternate="https://light-block-desktop.vercel.app/latest.json";
         if(state.english)std::swap(primary,alternate);
         if(stage<2)return stage==0?primary:alternate;
-        if(stage==2)return "https://api.github.com/repos/GalokPeng/light-block-desktop/releases/latest";
-        return repository()+"/releases/download/"+release_.tag+"/Qingkuai-"+release_.tag+"-SHA256SUMS.txt";
+        return "https://raw.githubusercontent.com/GalokPeng/light-block-desktop/updates/latest.json";
     }
     void metadata_failed(int stage,QString detail){
         discard_reply();QString reason=QUrl(metadata_target(stage)).host()+": "+detail;
@@ -89,19 +86,19 @@ private:
     }
     void metadata(int stage){
         body_.clear();QNetworkRequest request{QUrl(metadata_target(stage))};
-        // Allow a cold official relay to finish its bounded upstream fallback.
         // Also impose a wall-clock deadline so trickled bytes cannot hang checks.
-        int timeout=fixture_?150:22000;request.setTransferTimeout(timeout);
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
+        int timeout=fixture_?250:10000;request.setTransferTimeout(timeout);
+        // A manifest redirect must never silently follow an installer URL.
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
         request.setRawHeader("User-Agent","Light-Block-Desktop/" LB_VERSION_UTF8);
-        request.setRawHeader("Accept",stage==2?"application/vnd.github+json":"*/*");
+        request.setRawHeader("Accept","application/json, text/plain");
         request.setRawHeader("Cache-Control","no-cache");
         auto reply=network_.get(request);reply_=reply;reply->setReadBufferSize(64*1024);
         auto deadline=new QTimer(reply);deadline->setSingleShot(true);
         connect(deadline,&QTimer::timeout,this,[this,reply,stage]{if(reply_==reply)metadata_failed(stage,ui::tr("连接超时","Connection timed out"));});deadline->start(timeout);
         connect(reply,&QNetworkReply::readyRead,this,[this,reply,stage]{
             if(reply_!=reply)return;body_+=reply->readAll();
-            if(body_.size()>512*1024)metadata_failed(stage,ui::tr("更新信息过大","Update metadata is too large"));
+            if(body_.size()>64*1024)metadata_failed(stage,ui::tr("更新信息过大","Update metadata is too large"));
         });
         connect(reply,&QNetworkReply::finished,this,[this,reply,deadline,stage]{
             if(reply_!=reply)return;deadline->stop();body_+=reply->readAll();
@@ -110,31 +107,9 @@ private:
             auto detail=status?QString("HTTP %1").arg(status):reply->errorString();
             reply_=nullptr;reply->deleteLater();
             if(!ok){metadata_failed(stage,detail);return;}
-            if(body_.size()>512*1024){metadata_failed(stage,ui::tr("更新信息过大","Update metadata is too large"));return;}
-            if(stage<2){if(parse_site(body_,release_))publish_release();else metadata_failed(stage,ui::tr("更新信息格式无效","Invalid update metadata"));return;}
-            if(stage==3){
-                QString found;for(auto line:QString::fromLatin1(body_).split('\n')){
-                    auto fields=line.trimmed().split(QRegularExpression("\\s+"));
-                    if(fields.size()==2&&fields[1]=="Qingkuai-Setup-x64.exe"&&digest(fields[0])){
-                        if(!found.isEmpty()){metadata_failed(stage,ui::tr("更新校验信息无效","Invalid update checksum"));return;}found=fields[0];
-                    }
-                }
-                if(found.isEmpty()){metadata_failed(stage,ui::tr("缺少官方安装包校验值","Official installer checksum is missing"));return;}
-                release_.digest=found;publish_release();return;
-            }
-            auto doc=QJsonDocument::fromJson(body_);auto object=doc.object();Release candidate;QList<int> parts;
-            candidate.tag=object["tag_name"].toString();
-            if(!doc.isObject()||object["draft"].toBool()||object["prerelease"].toBool()||!version(candidate.tag,parts)){
-                metadata_failed(stage,ui::tr("发布信息无效","Invalid release metadata"));return;
-            }
-            int matches=0;for(auto item:object["assets"].toArray()){
-                auto asset=item.toObject();if(asset["name"].toString()!="Qingkuai-Setup-x64.exe")continue;++matches;
-                candidate.url=asset["browser_download_url"].toString();
-                if(!parse_size(asset["size"],candidate.size))candidate.size=-1;
-                auto hash=asset["digest"].toString();if(hash.startsWith("sha256:"))candidate.digest=hash.mid(7);
-            }
-            if(matches!=1||candidate.url!=asset_url(candidate.tag)||candidate.size<2){metadata_failed(stage,ui::tr("官方安装包信息无效","Official installer information is invalid"));return;}
-            release_=candidate;if(digest(candidate.digest))publish_release();else metadata(3);
+            if(body_.size()>64*1024){metadata_failed(stage,ui::tr("更新信息过大","Update metadata is too large"));return;}
+            if(parse_site(body_,release_))publish_release();
+            else metadata_failed(stage,ui::tr("更新信息格式无效","Invalid update metadata"));
         });
     }
     QList<QPair<QString,QString>> sources()const{if(fixture_)return fixture_sources_;QList<QPair<QString,QString>> official{{"GitHub",release_.url}},mirrors{{"gh-proxy.com","https://gh-proxy.com/"+release_.url},{"ghfast.top","https://ghfast.top/"+release_.url}};return state.english?official+mirrors:mirrors+official;}
@@ -191,8 +166,8 @@ public:
         invalid=valid;invalid["version"]="v1.1.2/../file";result["invalid_version_rejected"]=!parse_site(serialize(invalid),out);
         invalid=valid;invalid["sha256"]=QString(64,'z');result["invalid_digest_rejected"]=!parse_site(serialize(invalid),out);
         invalid=valid;invalid["size"]=4096.5;result["fractional_size_rejected"]=!parse_site(serialize(invalid),out);
-        invalid=valid;invalid["size"]=QJsonValue::Null;result["legacy_null_size_metadata"]=parse_site(serialize(invalid),out)&&out.size==0;
-        invalid.remove("size");result["missing_size_metadata"]=parse_site(serialize(invalid),out)&&out.size==0;
+        invalid=valid;invalid["size"]=QJsonValue::Null;result["null_size_rejected"]=!parse_site(serialize(invalid),out);
+        invalid.remove("size");result["missing_size_rejected"]=!parse_site(serialize(invalid),out);
         invalid=valid;invalid["size"]="4096";result["string_size_rejected"]=!parse_site(serialize(invalid),out);
         invalid=valid;invalid["size"]=0;result["zero_size_rejected"]=!parse_site(serialize(invalid),out);
         UpdateService fixture;fixture.fixture_=true;fixture.release_=out;fixture.release_.tag="v99999.0.0";fixture.publish_release();result["semantic_version_comparison"]=fixture.phase_==Phase::Available;
@@ -212,12 +187,10 @@ public:
                     if(path=="/meta/fail"){status=503;data="Unavailable";}
                     if(path=="/meta/html")data="<html>Sign in to network</html>";
                     if(path=="/meta/huge")data=QByteArray(600*1024,'x');
-                    if(path=="/meta/api"||path=="/meta/api-checksum"){
-                        QJsonObject asset{{"name","Qingkuai-Setup-x64.exe"},{"browser_download_url",asset_url("v99999.0.0")},{"size",4096}};
-                        if(path=="/meta/api")asset["digest"]="sha256:"+QString(64,'a');
-                        data=serialize(QJsonObject{{"tag_name","v99999.0.0"},{"draft",false},{"prerelease",false},{"assets",QJsonArray{asset}}});
+                    if(path=="/meta/redirect"){
+                        socket->write("HTTP/1.1 302 Found\r\nLocation: /setup.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        socket->disconnectFromHost();return;
                     }
-                    if(path=="/meta/checksum")data=QByteArray(64,'a')+"  Qingkuai-Setup-x64.exe\n";
                     socket->write("HTTP/1.1 "+QByteArray::number(status)+" Result\r\nContent-Length: "+QByteArray::number(data.size())+"\r\nConnection: close\r\n\r\n"+data);socket->disconnectFromHost();return;
                 }
                 if(path=="/oversize"){socket->write("HTTP/1.1 200 OK\r\nContent-Length: "+QByteArray::number(maximum_setup+1)+"\r\nConnection: close\r\n\r\n");socket->flush();return;}
@@ -231,18 +204,27 @@ public:
         auto bytes=[](QString path){QFile file(path);return file.open(QIODevice::ReadOnly)?file.readAll():QByteArray{};};
         auto check_metadata=[&](QStringList paths){fixture.cancel();fixture.fixture_metadata_.clear();for(auto path:paths)fixture.fixture_metadata_.append(base+path);fixture.check(true);return wait([&]{return fixture.phase_!=Phase::Checking;});};
         if(listening){
-            requests.clear();result["null_size_does_not_require_github"]=check_metadata({"/meta/null","/meta/fail","/meta/fail"})&&fixture.phase_==Phase::Available&&fixture.release_.size==0&&requests==QStringList{"/meta/null"};
+            bool onlyManifests=true;
+            for(int i=0;i<3;++i){
+                auto target=QUrl(production.metadata_target(i));
+                onlyManifests=onlyManifests&&target.scheme()=="https"&&target.fileName()=="latest.json"&&!target.hasQuery();
+            }
+            requests.clear();
+            result["manifest_only_until_user_click"]=onlyManifests&&check_metadata({"/meta/latest.json","/meta/fail","/meta/fail"})
+                &&fixture.phase_==Phase::Available&&requests==QStringList{"/meta/latest.json"};
+            requests.clear();result["missing_size_uses_alternate"]=check_metadata({"/meta/null","/meta/valid","/meta/fail"})&&fixture.phase_==Phase::Available&&fixture.release_.size==4096&&requests==QStringList{"/meta/null","/meta/valid"};
             requests.clear();result["site_failure_uses_alternate"]=check_metadata({"/meta/fail","/meta/valid","/meta/fail"})&&fixture.phase_==Phase::Available&&requests==QStringList{"/meta/fail","/meta/valid"};
             result["html_response_falls_back"]=check_metadata({"/meta/html","/meta/valid","/meta/fail"})&&fixture.phase_==Phase::Available;
             result["foreign_metadata_falls_back"]=check_metadata({"/meta/foreign","/meta/valid","/meta/fail"})&&fixture.phase_==Phase::Available;
             result["metadata_size_limit_falls_back"]=check_metadata({"/meta/huge","/meta/valid","/meta/fail"})&&fixture.phase_==Phase::Available;
             result["metadata_timeout_falls_back"]=check_metadata({"/meta/hang","/meta/valid","/meta/fail"})&&fixture.phase_==Phase::Available;
-            result["github_api_fallback"]=check_metadata({"/meta/fail","/meta/fail","/meta/api"})&&fixture.phase_==Phase::Available;
-            result["github_checksum_fallback"]=check_metadata({"/meta/fail","/meta/fail","/meta/api-checksum","/meta/checksum"})&&fixture.phase_==Phase::Available&&fixture.release_.digest==QString(64,'a');
+            requests.clear();
+            result["manifest_redirect_never_contacts_setup"]=check_metadata({"/meta/redirect","/meta/fail","/meta/latest.json"})
+                &&fixture.phase_==Phase::Available&&requests==QStringList{"/meta/redirect","/meta/fail","/meta/latest.json"};
             result["failed_check_has_diagnostics"]=check_metadata({"/meta/fail","/meta/fail","/meta/fail"})&&fixture.phase_==Phase::Error&&fixture.tooltip().contains("HTTP 503")&&fixture.metadata_errors_.size()==3;
             result["manual_retry_and_latest"]=check_metadata({"/meta/current","/meta/fail","/meta/fail"})&&fixture.phase_==Phase::Latest&&fixture.error_.isEmpty();
             requests.clear();fixture.check();QCoreApplication::processEvents();result["successful_checks_are_throttled"]=requests.isEmpty()&&fixture.phase_==Phase::Latest;
-            fixture.fixture_metadata_={base+"/meta/hang",base+"/meta/valid",base+"/meta/api"};fixture.check(true);fixture.cancel();
+            fixture.fixture_metadata_={base+"/meta/hang",base+"/meta/valid",base+"/meta/latest.json"};fixture.check(true);fixture.cancel();
             QElapsedTimer quiet;quiet.start();wait([&]{return quiet.elapsed()>200;});result["cancelled_metadata_does_not_restart"]=fixture.phase_==Phase::Idle&&!fixture.reply_;
         }
         bool progress=false;if(listening){configure("setup.exe",{"/bad","/good"});bool finished=wait([&]{progress=progress||(fixture.received_>0&&fixture.received_<fixture.total_);return !fixture.busy()||fixture.phase_==Phase::Preparing;});result["checksum_fallback"]=finished&&fixture.phase_==Phase::Preparing&&requests.contains("/bad")&&requests.contains("/good")&&bytes(fixture.setup_)==payload;result["download_progress"]=progress;

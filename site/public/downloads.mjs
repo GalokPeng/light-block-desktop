@@ -46,16 +46,22 @@ export function bindDownloads(doc, storage, fetchRelease) {
     if (release.name !== setupName || !/^v\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(release.version)
         || release.url !== setupUrl('github', release.version)) return;
     version = release.version;
+    // The site can deploy before the matching installer finishes building.
+    for (const label of doc.querySelectorAll('[data-setup-version]')) {
+      label.textContent = label.textContent.replace(/^(v?)\d+\.\d+\.\d+/, (_, prefix) => prefix + version.slice(1));
+    }
     apply(selected);
   }).catch(() => { /* Stable latest links remain usable if metadata is offline. */ });
+}
+
+export async function fetchManifest() {
+  const response = await fetch('/latest.json', { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8000) });
+  if (!response.ok) throw new Error('Release unavailable');
+  return response.json();
 }
 
 if (typeof document !== 'undefined') {
   let storage;
   try { storage = globalThis.localStorage; } catch { /* Disabled storage. */ }
-  bindDownloads(document, storage, async () => {
-    const response = await fetch('/download/?format=json', { cache: 'no-store', signal: AbortSignal.timeout(6000) });
-    if (!response.ok) throw new Error('Release unavailable');
-    return response.json();
-  });
+  bindDownloads(document, storage, fetchManifest);
 }

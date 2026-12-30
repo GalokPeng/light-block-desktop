@@ -12,6 +12,10 @@
   },
   "rewrites": [
     {
+      "source": "/latest.json",
+      "destination": "/api/setup?format=json"
+    },
+    {
       "source": "/download/",
       "destination": "/api/setup"
     }

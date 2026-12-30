@@ -1,15 +1,60 @@
 """Offline tests for the stable upgrade distribution contract."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import base64
 import json
 import os
 import unittest
 from unittest.mock import patch
 import zipfile
 import release
+import publish_feed
 
 
 class StableReleaseContract(unittest.TestCase):
+    def test_feed_publishes_only_verified_stable_metadata(self):
+        with TemporaryDirectory() as folder:
+            output = Path(folder)
+            for file in ("Qingkuai-v2.4.2-Setup-x64.exe", release.SETUP_ALIAS):
+                (output / file).write_bytes(b"MZ test fixture")
+            payload = release.update_manifest("2.4.2", output)
+            (output / "latest.json").write_bytes(payload)
+            data = json.loads(payload)
+            asset = dict(name=data["name"], state="uploaded", browser_download_url=data["url"],
+                         size=data["size"], digest="sha256:" + data["sha256"])
+            latest = dict(tag_name=data["version"], draft=False, prerelease=False, assets=[asset])
+            def current(version):
+                return dict(content=base64.b64encode(json.dumps({"version": version}).encode()).decode(), sha="old")
+            stored = current("v2.4.1")
+            writes = []
+
+            def api(path, body=None):
+                if path == "releases/latest":
+                    return latest
+                if body is None:
+                    self.assertIn(path, ("contents/latest.json?ref=updates", "contents/latest.json?ref=new"))
+                    return stored
+                self.assertEqual(path, "contents/latest.json")
+                self.assertEqual(body["branch"], "updates")
+                self.assertEqual(body["sha"], stored["sha"])
+                writes.append(path)
+                stored.update(content=body["content"], sha="new")
+                return {"commit": {"sha": "new"}}
+
+            for changes in (dict(prerelease=True), dict(draft=True), dict(tag_name="v2.4.3"),
+                            dict(assets=[]), dict(assets=[dict(asset, size=1)]),
+                            dict(assets=[dict(asset, digest="sha256:" + "0" * 64)])):
+                with patch.dict(latest, changes), self.assertRaises(ValueError):
+                    publish_feed.publish("2.4.2", output, api)
+            for prior in ("v2.4.2", "v2.4.3"):
+                with patch.dict(stored, current(prior)), self.assertRaises(ValueError):
+                    publish_feed.publish("2.4.2", output, api)
+            self.assertFalse(writes)
+            publish_feed.publish("2.4.2", output, api)
+            publish_feed.publish("2.4.2", output, api)
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(base64.b64decode(stored["content"]), payload)
+
     def test_only_stable_versions_are_accepted(self):
         self.assertEqual(release.windows_version("2.0.0"), "2.0.0.0")
         for value in ("1.1.0-beta.1", "v2.0.0", "2.0", "2.0.01", "65536.1.0"):
@@ -35,6 +80,22 @@ class StableReleaseContract(unittest.TestCase):
                 archive.writestr(portable + "/build-info.json", json.dumps(dict(version=version, channel="stable", installer_app_id=release.APP_ID, source_dirty=False, source_commit="a" * 40)))
             manifest = output / f"{release.prefix(version)}-SHA256SUMS.txt"
             manifest.write_text("".join(f"{release.digest(output / name)}  {name}\n" for name in names), encoding="ascii")
+            feed = output / "latest.json"
+            with self.assertRaisesRegex(ValueError, "latest.json"):
+                release.verify_release(version, output)
+            feed.write_bytes(release.update_manifest(version, output))
+            data = json.loads(feed.read_bytes())
+            self.assertEqual(data["size"], len(b"preview fixture"))
+            self.assertEqual(data["sha256"], release.digest(output / release.SETUP_ALIAS))
+            self.assertEqual(data["url"], "https://github.com/GalokPeng/light-block-desktop/releases/download/v2.0.0/Qingkuai-Setup-x64.exe")
+            feed.write_text(json.dumps(dict(data, version="v2.0.1")))
+            with self.assertRaisesRegex(ValueError, "latest.json"):
+                release.verify_release(version, output)
+            (output / release.SETUP_ALIAS).write_bytes(b"changed fixture")
+            with self.assertRaisesRegex(ValueError, "alias"):
+                release.update_manifest(version, output)
+            (output / release.SETUP_ALIAS).write_bytes(b"preview fixture")
+            feed.write_bytes(release.update_manifest(version, output))
             release.verify_release(version, output, expected_commit="a" * 40)
             with self.assertRaises(ValueError):
                 release.verify_release(version, output, require_store=True)

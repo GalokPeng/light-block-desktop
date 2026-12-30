@@ -4,7 +4,7 @@
 <p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>Download latest release</strong></a> · <a href="#feature-preview">Feature preview</a> · <a href="https://light-block-desktop.vercel.app/en/">Website</a> · <a href="README.md">简体中文</a> · <a href="https://light-block-desktop.vercel.app/en/guide/">User guide</a> · <a href="CHANGES.md">Changelog</a></p>
 
 
-**v2.4.1 stable.** Save, cancel or reset organizer moves. Hover to read shortened names and enjoy clearer text in notes, screenshot controls and recording timers.
+**v2.4.2 stable.** The website and desktop app now check a small update manifest. The installer is fetched only when you choose to download or update. The app verifies its size and SHA-256 before installation.
 
 ## Download and install
 

@@ -252,6 +252,23 @@ def archive_files(target, files):
             raise ValueError(f"Archive integrity check failed: {target}")
 
 
+def update_manifest(version, output):
+    """Derive update metadata from the two identical, final installer files."""
+    components(version)
+    setup = output / f"{prefix(version)}-Setup-x64.exe"
+    alias = output / SETUP_ALIAS
+    size = alias.stat().st_size
+    if not 2 <= size <= MAX_SETUP_BYTES or size != setup.stat().st_size:
+        raise ValueError("Unexpected Setup size")
+    sha256 = digest(alias)
+    if sha256 != digest(setup):
+        raise ValueError("Stable installer alias differs from versioned Setup")
+    tag = TAG_PREFIX + version
+    fields = dict(version=tag, name=SETUP_ALIAS, size=size, sha256=sha256,
+                  url=f"https://github.com/GalokPeng/light-block-desktop/releases/download/{tag}/{SETUP_ALIAS}")
+    return (json.dumps(fields, indent=2) + "\n").encode("ascii")
+
+
 def bundle(version, dist, output):
     name = prefix(version)
     portable = dist / f"{name}-Windows-x64"
@@ -285,6 +302,9 @@ def bundle(version, dist, output):
     archive_files(qt, files)
     alias = output / SETUP_ALIAS
     copy_file(setup, alias)
+    # Internal workflow artifact. Serve it on the updates branch, never as a
+    # release asset that would inflate the release's total download count.
+    (output / "latest.json").write_bytes(update_manifest(version, output))
     assets = (setup, alias, portable_zip, source_zip, ffmpeg, qt)
     for file in (source_zip, ffmpeg):
         with zipfile.ZipFile(file) as archive:
@@ -308,6 +328,9 @@ def verify_release(version, output, expected_commit=None, require_store=False):
         required.add(store_package)
     if names != required:
         raise ValueError("Release assets are incomplete")
+    feed = output / "latest.json"
+    if not feed.is_file() or feed.read_bytes() != update_manifest(version, output):
+        raise ValueError("Missing or mismatched latest.json")
     portable = f"{prefix(version)}-Windows-x64"
     with zipfile.ZipFile(output / (portable + ".zip")) as archive:
         record = archive.getinfo(portable + "/build-info.json")

@@ -3,17 +3,18 @@ import { Readable } from 'node:stream';
 import { downloadSources, setupUrl } from '../site/public/downloads.mjs';
 
 const github = 'https://github.com';
-const releases = '/GalokPeng/light-block-desktop/releases';
 const setupName = 'Qingkuai-Setup-x64.exe';
 const officialOrigins = new Set([github, 'https://release-assets.githubusercontent.com', 'https://objects.githubusercontent.com']);
 const mirrors = downloadSources.filter(source => source.id !== 'github').map(source => source.origin);
 const maxInstallerBytes = 128 * 1024 * 1024;
+const feed = 'https://raw.githubusercontent.com/GalokPeng/light-block-desktop/updates/latest.json';
 let cachedRelease;
+let pendingRelease;
 
-async function fetchAsset(url, allowed, signal, method = 'GET') {
+async function fetchAsset(url, allowed, signal) {
   for (let redirect = 0; redirect < 5; redirect++) {
     if (!allowed.has(url.origin)) throw new Error('Unexpected asset host');
-    const response = await fetch(url, { method, redirect: 'manual', signal });
+    const response = await fetch(url, { method: 'GET', redirect: 'manual', signal });
     if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     await response.body?.cancel();
     url = new URL(response.headers.get('location'), url);
@@ -36,41 +37,28 @@ async function readBody(response, limit) {
   return { chunks, size };
 }
 
-async function releaseFromChecksums() {
-  const latest = new URL(releases + '/latest/download/' + setupName, github);
-  const response = await fetch(latest, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(6000) });
-  const asset = new URL(response.headers.get('location'), latest);
-  const match = asset.pathname.match(/^\/GalokPeng\/light-block-desktop\/releases\/download\/(v\d{1,5}\.\d{1,5}\.\d{1,5})\/Qingkuai-Setup-x64\.exe$/);
-  if (response.status !== 302 || asset.origin !== github || !match) throw new Error('Release unavailable');
-  const [, version] = match;
-  const sums = new URL(releases + '/download/' + version + '/Qingkuai-' + version + '-SHA256SUMS.txt', github);
-  // Older installed clients require size even when the checksum fallback is used.
-  // HEAD follows only official asset hosts and never downloads the installer.
-  const [checksum, installer] = await Promise.all([
-    fetchAsset(sums, officialOrigins, AbortSignal.timeout(8000)),
-    fetchAsset(asset, officialOrigins, AbortSignal.timeout(8000), 'HEAD'),
-  ]);
-  const sizeText = installer.headers.get('content-length');
-  const size = sizeText && /^\d+$/.test(sizeText) ? Number(sizeText) : NaN;
-  await installer.body?.cancel();
-  if (!installer.ok || !Number.isSafeInteger(size) || size < 2 || size > maxInstallerBytes) {
-    await checksum.body?.cancel();
-    throw new Error('Official Setup size unavailable');
+function validateManifest({ version, name, url, sha256, size }) {
+  // The manifest can describe only this product's versioned stable installer.
+  if (typeof version !== 'string' || !/^v\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version) ||
+      name !== setupName || url !== setupUrl('github', version) ||
+      typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) ||
+      !Number.isSafeInteger(size) || size < 2 || size > maxInstallerBytes) {
+    throw new Error('Invalid update manifest');
   }
-  const { chunks } = await readBody(checksum, 16 * 1024);
-  const entries = new Map();
-  for (const line of Buffer.concat(chunks).toString('ascii').split(/\r?\n/)) {
-    const fields = line.match(/^([a-f0-9]{64}) {2}([A-Za-z0-9._-]+)$/i);
-    if (fields) entries.set(fields[2], fields[1].toLowerCase());
-  }
-  const sha256 = entries.get(setupName) || entries.get('Qingkuai-' + version + '-Setup-x64.exe');
-  if (!sha256) throw new Error('Official Setup checksum unavailable');
-  return { version, asset, sha256, size };
+  return { version, asset: new URL(url), sha256, size };
 }
 
+async function releaseFromManifest() {
+  const response = await fetch(feed, { redirect: 'error', signal: AbortSignal.timeout(3000) });
+  const { chunks } = await readBody(response, 64 * 1024);
+  return validateManifest(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+}
+
+// Emergency fallback for feed outages. Only query the GitHub metadata API.
+// Never probe a release asset to determine a version, digest or file size.
 async function releaseFromApi() {
   const url = 'https://api.github.com/repos/GalokPeng/light-block-desktop/releases/latest';
-  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(6000) });
+  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(3500) });
   const { chunks } = await readBody(response, 256 * 1024);
   const release = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
   const version = release.tag_name;
@@ -80,17 +68,18 @@ async function releaseFromApi() {
   const installers = (release.assets || []).filter(asset => asset.name === setupName && asset.state === 'uploaded');
   const installer = installers.length === 1 ? installers[0] : null;
   const digest = /^sha256:([a-f0-9]{64})$/.exec(installer?.digest);
-  const asset = new URL(releases + '/download/' + version + '/' + setupName, github);
-  if (!digest || !Number.isSafeInteger(installer.size) || installer.size < 2 || installer.size > maxInstallerBytes ||
-      installer.browser_download_url !== asset.href) throw new Error('Official Setup metadata unavailable');
-  return { version, asset, sha256: digest[1], size: installer.size };
+  return validateManifest({ version, name: installer?.name, url: installer?.browser_download_url,
+    sha256: digest?.[1], size: installer?.size });
 }
 
 async function latestRelease() {
   if (cachedRelease?.until > Date.now()) return cachedRelease;
-  const release = await releaseFromChecksums().catch(releaseFromApi);
-  cachedRelease = { ...release, until: Date.now() + 60_000 };
-  return cachedRelease;
+  if (!pendingRelease) {
+    pendingRelease = releaseFromManifest().catch(releaseFromApi)
+      .then(release => (cachedRelease = { ...release, until: Date.now() + 60_000 }))
+      .finally(() => { pendingRelease = undefined; });
+  }
+  return pendingRelease;
 }
 
 async function verifiedSetup(release) {
@@ -118,7 +107,7 @@ export default {
     }
     try {
       const url = new URL(request.url);
-      const format = url.searchParams.get('format');
+      const format = url.pathname === '/latest.json' ? 'json' : url.searchParams.get('format');
       if (format && !['json', 'checksum'].includes(format)) return new Response('Unknown format', { status: 400 });
       const source = url.searchParams.get('source');
       const selected = source || (url.searchParams.get('lang') === 'zh' ? 'gh-proxy' : 'github');

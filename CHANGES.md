@@ -1,3 +1,12 @@
+# v2.4.2 · 独立更新清单 / Separate update manifest
+
+- 官网和轻块桌面改为读取独立的 latest.json，检查更新时不再访问安装包或下载校验文件。
+- 只有主动点击下载或更新，才请求安装包。下载后仍会核对文件大小和 SHA-256。
+- 保留旧版更新接口、下载地址和镜像选择，Microsoft Store 版继续通过商店更新。
+- The website and app now read latest.json without probing installers or fetching checksum files.
+- Downloads start only when you choose to download or update. The app still checks the downloaded file against its expected size and SHA-256.
+- Existing update endpoints, installer links and mirrors remain available. Microsoft Store updates are unchanged.
+
 # v2.4.1 · 收纳位置与文字清晰度 / Organizer positioning and clearer text
 
 - 移动收纳框时可保存位置、取消移动或恢复默认位置。修复移动后重新开启收纳时，位置有时未及时生效的问题。

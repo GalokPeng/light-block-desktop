@@ -209,3 +209,8 @@ jobs:
           }
           $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq '.tag_name'
           if ($LASTEXITCODE -ne 0 -or $latest -ne $tag) { throw 'Latest release did not advance.' }
+      - name: Publish latest.json on the updates branch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/publish_feed.py
