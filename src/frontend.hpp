@@ -9,6 +9,7 @@ bool initialize(bool visible);
 int restore_profile();
 void schedule_backup();
 bool recognize(HBITMAP bitmap,uint64_t ticket,int redact);
+void inspect_item(wchar_t const* path);
 bool folder_preview(wchar_t const* path);
 bool active();
 int run();

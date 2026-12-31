@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-enum { LB_PLUS_ABI=6 };
+enum { LB_PLUS_ABI=7 };
 struct UiPlusApi {
     uint32_t version,size;
     int (*runtime)(wchar_t*,unsigned);
@@ -20,6 +20,7 @@ struct UiPlusApi {
     int (*clipboard_usage)(int*,int*);
     int (*redact)(uint64_t,int const*,int);
     int (*transfer_active)();
+    int (*taskbar_events)(int clear,wchar_t*,unsigned);
 };
 UiPlusApi const* plus_api();
 int online_transfer_active();

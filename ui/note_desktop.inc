@@ -104,11 +104,15 @@ class Note:public QWidget {
     void changeLayer(int layer){
         layer_=layer;temporary_.stop();
         auto hwnd=HWND(winId());
+        RemovePropW(hwnd,lb::desktop_layer::yielding_property);
         if(layer){
+            SetPropW(hwnd,lb::desktop_layer::pinned_property,HANDLE(1));
             SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,0);
             SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+            lb::desktop_layer::sync_note(hwnd);
             if(layer==2)temporary_.start(15*60*1000);
         }else{
+            RemovePropW(hwnd,lb::desktop_layer::pinned_property);
             SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
             desktop_layer(hwnd);
         }
@@ -356,6 +360,7 @@ public:
     bool event(QEvent* e)override{
         if(e->type()==QEvent::WindowDeactivate||e->type()==QEvent::WindowActivate)
             QTimer::singleShot(0,this,[this]{
+                if(layer_&&isVisible())lb::desktop_layer::sync_note(HWND(winId()));
                 if(!isActiveWindow()&&!layer_&&isVisible())lb::desktop_layer::maintain(HWND(winId()));
                 updateChrome();
             });
@@ -385,8 +390,14 @@ public:
         if(color!=tint_){tint_=color;scheme();}
         overview();update();
     }
-    void resizeEvent(QResizeEvent*)override{layoutBody();changedLayout();}
-    void moveEvent(QMoveEvent*)override{changedLayout();}
+    bool layerPending_{};
+    void checkOverlap(){
+        if(!layer_||layerPending_||!isVisible())return;
+        layerPending_=true;
+        QTimer::singleShot(60,this,[this]{layerPending_=false;if(layer_&&isVisible())lb::desktop_layer::sync_note(HWND(winId()));});
+    }
+    void resizeEvent(QResizeEvent*)override{layoutBody();changedLayout();checkOverlap();}
+    void moveEvent(QMoveEvent*)override{changedLayout();checkOverlap();}
     void showEvent(QShowEvent*)override{
         lb::desktop_layer::mark(HWND(winId()));if(layer_)changeLayer(layer_);
         else desktop_layer(HWND(winId()));
@@ -447,7 +458,7 @@ public:
         else QWidget::wheelEvent(e);
     }
     void contextMenuEvent(QContextMenuEvent* e)override{popup(e->globalPos());}
-    bool nativeEvent(QByteArray const&,void* event,qintptr* result) override { auto msg=static_cast<MSG*>(event);if(msg->message==WM_DESTROY)RemovePropW(msg->hwnd,lb::desktop_layer::surface_property);if(msg->message==WM_WINDOWPOSCHANGING&&!layer_){
+    bool nativeEvent(QByteArray const&,void* event,qintptr* result) override { auto msg=static_cast<MSG*>(event);if(msg->message==WM_DESTROY)RemovePropW(msg->hwnd,lb::desktop_layer::surface_property);if(msg->message==WM_WINDOWPOSCHANGING&&(!layer_||GetPropW(msg->hwnd,lb::desktop_layer::yielding_property))){
             auto& pos=*reinterpret_cast<WINDOWPOS*>(msg->lParam);
             if(!(pos.flags&SWP_NOZORDER)||(pos.flags&SWP_SHOWWINDOW))lb::desktop_layer::protect_position(pos,lb::desktop_layer::host());
         }if(msg->message==WM_NCCALCSIZE) { *result=0;return true; }if(msg->message==WM_NCHITTEST) { if(locked_||collapsed_){*result=HTCLIENT;return true;} RECT r{};GetWindowRect(msg->hwnd,&r);int x=short(LOWORD(msg->lParam)),y=short(HIWORD(msg->lParam));int grip=qRound(8*devicePixelRatioF());bool left=x<r.left+grip,right=x>=r.right-grip,top=y<r.top+grip,bottom=y>=r.bottom-grip;int hit=top&&left?HTTOPLEFT:top&&right?HTTOPRIGHT:bottom&&left?HTBOTTOMLEFT:bottom&&right?HTBOTTOMRIGHT:left?HTLEFT:right?HTRIGHT:top?HTTOP:bottom?HTBOTTOM:0;if(hit) { *result=hit;return true; } }return false; }

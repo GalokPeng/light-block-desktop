@@ -26,33 +26,12 @@ auto image_save_dialog=&GetSaveFileNameW;
 auto image_overwrite_dialog=&MessageBoxW;
 auto image_save_config=&save_config;
 auto open_image_clipboard=&OpenClipboard;
-using Styles=std::array<Style,7>;
 void load_styles(Styles& styles){
     if(!*g_app.data)return;
     std::ifstream input(std::filesystem::path(g_app.data)/L"capture-styles.txt",std::ios::binary|std::ios::ate);
     if(!input||input.tellg()>8192||input.tellg()<=0)return;
     std::string bytes(size_t(input.tellg()),'\0');input.seekg(0);if(!input.read(bytes.data(),std::streamsize(bytes.size())))return;
-    std::wstring text(bytes.size(),0);auto n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),int(bytes.size()),text.data(),int(text.size()));
-    if(!n)return;text.resize(n);std::wistringstream in(text);int version{};if(!(in>>version)||(version<1||version>3))return;
-    auto temp=styles;
-    for(auto& st:temp){
-        if(!(in>>st.color>>st.width>>st.radius>>st.font_size>>st.block_size>>st.filled>>st.dashed>>
-            st.bold>>st.italic>>st.underline>>std::quoted(st.font)))return;
-        if(version>=2){
-            if(!(in>>st.numbering>>st.path>>st.tips>>st.marker>>st.zoom>>st.outline>>st.background>>st.box_erase>>st.multiply>>st.solid_mask))return;
-            if(st.numbering<0||st.numbering>4||st.path<0||st.path>2||st.tips<0||st.tips>3||
-               st.marker<0||st.marker>2||st.zoom<2||st.zoom>5)return;
-        }
-        if(version>=3){
-            if(!(in>>st.outline_width>>st.outline_color>>st.back_color>>st.back_opacity>>st.back_radius>>st.back_padding))return;
-            if(st.outline_width<1||st.outline_width>20||st.outline_color< -1||st.outline_color>0xffffff||
-               st.back_color< -1||st.back_color>0xffffff||st.back_opacity<0||st.back_opacity>100||
-               st.back_radius<0||st.back_radius>64||st.back_padding<0||st.back_padding>64)return;
-        }
-        if(st.font.empty()||st.font.size()>63||st.width<1||st.width>160||st.radius<0||st.radius>80||
-           st.font_size<8||st.font_size>160||st.block_size<6||st.block_size>64||st.color>0xffffff)return;
-    }
-    styles=std::move(temp);
+    parse_styles(bytes,styles);
 }
 bool save_styles(Styles styles,unsigned mask){
     if(!*g_app.data||!mask)return false;
@@ -173,7 +152,7 @@ void pin_crop_begin(Surface& surface);
 void pin_crop_cancel(Surface& surface);
 bool pin_crop_apply(Surface& surface);
 HBITMAP render_result(Surface& surface,unique_gdi<HBITMAP>& storage);
-bool copy_surface(Surface& surface,bool closePin=false);
+bool copy_surface(Surface& surface,bool closePin=false,bool review=false);
 int px(int value) { return MulDiv(value,int(g_app.dpi),96); }
 RECT normalized(POINT a,POINT b) { return {std::min(a.x,b.x),std::min(a.y,b.y),std::max(a.x,b.x),std::max(a.y,b.y)}; }
 bool valid(RECT const& rect) { return rect.right-rect.left>2&&rect.bottom-rect.top>2; }
@@ -661,7 +640,11 @@ void capture_command(uintptr_t owner,int command,int value,wchar_t const* text,U
         return;
     }
     if(command==CaptureSave){if(is_capture)finish(*session,false,true);else save_image(surface);return;}
-    if(command==CaptureCopy){commit_text(surface);if(copy_surface(surface)&&is_capture)DestroyWindow(surface.window);return;}
+    if(command==CaptureCopy||command==CapturePrivacyCopy){
+        commit_text(surface);auto id=surface.identity;
+        if(copy_surface(surface,false,command==CapturePrivacyCopy)&&is_capture&&session.get()==current&&session->identity==id)DestroyWindow(HWND(owner));
+        return;
+    }
     if((command==CaptureRecord||command==CaptureLongshot)&&is_capture){if(!session->transition_queued){session->transition_queued=true;PostMessageW(surface.window,WM_APP+80,WPARAM(command),LPARAM(++session->transition_serial));}return;}
     switch(command){
     case CaptureNumbering:surface.style.numbering=std::clamp(value,0,4);break;
@@ -1208,11 +1191,39 @@ HBITMAP render_result(Surface& surface,unique_gdi<HBITMAP>& storage){
     if(!surface.document)return nullptr;auto image=surface.document->render();RECT full{0,0,surface.document->width,surface.document->height},view=source_view(surface);
     if(EqualRect(&full,&view))return image;storage=crop(image,view);return storage.get();
 }
-bool copy_surface(Surface& surface,bool closePin){
+bool apply_review_masks(HBITMAP image,UiPrivacyBox const* boxes,int count){
+    BITMAP size{};
+    if(!image||!boxes||count<1||count>256||!GetObjectW(image,sizeof(size),&size))return false;
+    for(int i=0;i<count;++i){
+        auto b=boxes[i];
+        if(b.x<0||b.y<0||b.w<=0||b.h<=0||b.w>size.bmWidth-b.x||b.h>size.bmHeight-b.y)return false;
+    }
+    auto dc=CreateCompatibleDC(nullptr);if(!dc)return false;
+    auto old=SelectObject(dc,image);bool ok=old&&old!=HGDI_ERROR;
+    for(int i=0;ok&&i<count;i++){auto b=boxes[i];ok=PatBlt(dc,b.x,b.y,b.w,b.h,BLACKNESS)!=FALSE;}
+    if(old&&old!=HGDI_ERROR)SelectObject(dc,old);
+    DeleteDC(dc);return ok;
+}
+bool copy_surface(Surface& surface,bool closePin,bool review){
     KillTimer(surface.window,copyTimer);surface.pendingCopy.reset();
     surface.copySequence=GetClipboardSequenceNumber();
     unique_gdi<HBITMAP> cropped;auto bitmap=render_result(surface,cropped);
-    if(bitmap)surface.pendingCopy.reset(static_cast<HBITMAP>(CopyImage(bitmap,IMAGE_BITMAP,0,0,0)));
+    unique_gdi<HBITMAP> flat(bitmap?static_cast<HBITMAP>(CopyImage(bitmap,IMAGE_BITMAP,0,0,0)):nullptr);
+    if(review){
+        auto ui=frontend::capture_ui();if(!ui||!flat)return false;
+        auto owner=surface.window;auto id=surface.identity;auto seq=surface.copySequence;
+        UiPrivacyBox boxes[256]{};
+        auto count=ui->review_copy(uintptr_t(flat.get()),g_app.english,boxes,256);
+        auto current=current_surface(owner);
+        if(!current||current!=&surface||current->identity!=id||!count)return false;
+        if(count<0||count>257){error_box(owner,tr(L"图片过大或无法预览，未复制。",L"Review failed or image too large. Nothing copied."),E_FAIL);return false;}
+        if(count>1){
+            bool ok=apply_review_masks(flat.get(),boxes,count-1);
+            if(!ok){error_box(owner,tr(L"补遮失败，未复制。",L"Failed to apply masks. Nothing copied."),E_FAIL);return false;}
+        }
+        surface.copySequence=seq;
+    }
+    surface.pendingCopy=std::move(flat);
     auto status=write_image(surface.window,surface.pendingCopy,surface.copySequence);
     if(status==WriteResult::copied){remember_area(surface);return true;}
     if(status==WriteResult::busy){
@@ -1351,6 +1362,7 @@ bool session_key(Surface& s,WPARAM key){
     bool shift=GetKeyState(VK_SHIFT)<0;
     auto command=[&](int cmd,int arg=0){capture_command(uintptr_t(s.window),cmd,arg,nullptr);return true;};
     if(GetKeyState(VK_CONTROL)<0){
+        if(!picking&&key=='C'&&shift)return command(CapturePrivacyCopy);
         if(!picking&&key=='S'&&shift)return command(CaptureQuickSave);
         if(!picking&&key=='R'&&!shift)return command(CaptureOcr);
         return false;
@@ -1445,7 +1457,7 @@ LRESULT CALLBACK pin_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         if(surface->long_image&&(wp==VK_UP||wp==VK_DOWN||wp==VK_PRIOR||wp==VK_NEXT||wp==VK_HOME||wp==VK_END)){auto area=image_viewport(*surface);double step=wp==VK_UP?-48:wp==VK_DOWN?48:wp==VK_PRIOR?-(area.bottom-area.top)*.9:wp==VK_NEXT?(area.bottom-area.top)*.9:wp==VK_HOME?-1e9:1e9;pin_scroll(*surface,step);return 0;}
         if(wp==VK_ESCAPE) { if(surface->cropping)pin_crop_cancel(*surface);else if(surface->complete||!surface->editing)DestroyWindow(window);else close_toolbar(*surface); }
         else if(surface->cropping){if(wp==VK_RETURN)pin_crop_apply(*surface);}
-        else if(wp=='C'&&GetKeyState(VK_CONTROL)<0){commit_text(*surface);copy_surface(*surface);}
+        else if(wp=='C'&&GetKeyState(VK_CONTROL)<0){commit_text(*surface);copy_surface(*surface,false,GetKeyState(VK_SHIFT)<0);}
         else if(wp=='S'&&GetKeyState(VK_CONTROL)<0)save_image(*surface);
         else if(wp=='Z'&&GetKeyState(VK_CONTROL)<0) capture_command(uintptr_t(window),GetKeyState(VK_SHIFT)<0?CaptureRedo:CaptureUndo,0,nullptr);
         else if(wp=='Y'&&GetKeyState(VK_CONTROL)<0) capture_command(uintptr_t(window),CaptureRedo,0,nullptr);return 0;
@@ -1680,7 +1692,7 @@ LRESULT CALLBACK capture_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         else if(wp==VK_RETURN&&surface.selected&&!surface.edit) capture_command(uintptr_t(window),CaptureCopy,0,nullptr);
         else if(wp=='Z'&&GetKeyState(VK_CONTROL)<0&&surface.document) capture_command(uintptr_t(window),GetKeyState(VK_SHIFT)<0?CaptureRedo:CaptureUndo,0,nullptr);
         else if(wp=='Y'&&GetKeyState(VK_CONTROL)<0&&surface.document) capture_command(uintptr_t(window),CaptureRedo,0,nullptr);
-        else if(wp=='C'&&GetKeyState(VK_CONTROL)<0&&surface.document) capture_command(uintptr_t(window),CaptureCopy,0,nullptr);
+        else if(wp=='C'&&GetKeyState(VK_CONTROL)<0&&surface.document) capture_command(uintptr_t(window),GetKeyState(VK_SHIFT)<0?CapturePrivacyCopy:CaptureCopy,0,nullptr);
         else if(wp=='S'&&GetKeyState(VK_CONTROL)<0&&surface.document) capture_command(uintptr_t(window),CaptureSave,0,nullptr);return 0;
     case WM_DESTROY:ReleaseCapture();close_toolbar(surface);session.reset();return 0;
     }
@@ -2192,6 +2204,14 @@ bool lb::capture::capture_feature_tests(std::wstring const& directory) {
         auto color=GetPixel(dc,x,y);SelectObject(dc,prior);DeleteDC(dc);return color;
     };
     auto make_doc=[&](int w=320,int h=180){auto bitmap=blank(w,h);auto doc=std::make_unique<Document>(bitmap.get());bitmap.release();return doc;};
+    {
+        auto original=blank(120,3200);
+        unique_gdi<HBITMAP> flat(static_cast<HBITMAP>(CopyImage(original.get(),IMAGE_BITMAP,0,0,0)));
+        UiPrivacyBox masks[]={{3,2,25,5},{40,3170,80,30}},bad{119,10,2,4};
+        if(apply_review_masks(flat.get(),&bad,1)||!apply_review_masks(flat.get(),masks,2)||
+           pixel(flat.get(),3,2)!=0||pixel(flat.get(),119,3199)!=0||
+           pixel(flat.get(),28,2)!=pixel(original.get(),28,2)||!pixel(original.get(),3,2))return false;
+    }
     // Locate the rendered ink (not just the toolbar value) inside a cropped pin.
     {
         auto doc=make_doc(420,260);

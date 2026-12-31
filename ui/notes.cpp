@@ -4,6 +4,7 @@
 #include "../src/plus_api.h"
 #include <QtConcurrent>
 #include "ui.hpp"
+#include "note_limits.hpp"
 #include "dialogs.hpp"
 #include "../src/window_shape.hpp"
 #include "../src/desktop_layer.hpp"
@@ -14,7 +15,7 @@ namespace ui {
 QImage bitmap(uintptr_t);
 namespace {
 QString metadata(QString const& file) { return file+".ini"; }
-constexpr qint64 note_limit=1024*1024;
+constexpr qint64 note_limit=ui::noteBodyBytes;
 QString read(QString const& file,bool* success=nullptr) {
     if(success) *success=false;QFile input(file);if(!input.open(QIODevice::ReadOnly)||input.size()>note_limit) return {};
     auto bytes=input.read(note_limit+1);if(bytes.size()>note_limit||input.error()!=QFile::NoError) return {};QStringDecoder decode(QStringDecoder::Utf8);QString text=decode(bytes);if(decode.hasError()) return {};if(success) *success=true;return text;

@@ -12,6 +12,27 @@ import publish_feed
 
 
 class StableReleaseContract(unittest.TestCase):
+    def test_public_metadata_retries_only_json(self):
+        from verify_update_feed import ENDPOINTS, verify, metadata
+        expected = dict(version="v2.4.2", size=12, name="a.exe", sha256="a"*64, url="https://example.invalid/a.exe")
+        asset = dict(name="a.exe", size=12, state="uploaded", digest="sha256:"+"a"*64,
+                     browser_download_url=expected["url"])
+        live = dict(tag_name="v2.4.2", draft=False, prerelease=False, assets=[asset])
+        requests = []
+        def fetch(url):
+            requests.append(url)
+            self.assertIn(url, ENDPOINTS)
+            self.assertTrue(url.endswith("/latest.json"))
+            return dict(expected, size=0) if len(requests) == 1 else expected
+        verify(expected, fetch, lambda route: live, lambda t: None)
+        self.assertEqual(requests, list(ENDPOINTS)*2)
+        with self.assertRaises(RuntimeError):
+            verify(expected, lambda u: {}, lambda r: live, lambda t: None)
+        with self.assertRaises(ValueError):
+            verify(expected, fetch, lambda r: dict(live, tag_name="v2.5.0"))
+        with self.assertRaises(ValueError):
+            metadata(expected["url"])
+
     def test_feed_publishes_only_verified_stable_metadata(self):
         with TemporaryDirectory() as folder:
             output = Path(folder)

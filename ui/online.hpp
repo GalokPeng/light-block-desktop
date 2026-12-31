@@ -180,26 +180,48 @@ class OnlinePage:public QWidget {
         int running=-1;
         QStringList keys;
         QPointer<QTimer> timer;
-        bool initialized{};
+        bool initialized{},unsaved{};
+        int retries{};
+        quint64 revision{};
+        QSet<QString> failures;
     };
     static PendingDownloads& pending(){static PendingDownloads jobs;return jobs;}
     static QList<int>& queue(){return pending().waiting;}
     static QString queue_path(){return s(state.data)+"/download-queue.json";}
-    static QList<int> remap(QByteArray data,QStringList const& keys){
+    static QList<int> remap(QByteArray data,QStringList const& keys,QSet<QString>* failed=nullptr){
         QList<int> ids;
         for(auto value:QJsonDocument::fromJson(data).array()){
-            auto id=value.toString();if(id.size()!=40)continue;
+            auto id=value.toString();
+            if(failed&&id.startsWith("failed:")&&id.size()==47&&keys.contains(id.mid(7)))failed->insert(id.mid(7));
+            if(id.size()!=40)continue;
             int n=keys.indexOf(id);if(n>=0&&!ids.contains(n))ids.append(n);
         }
+        if(failed)for(int id:ids)failed->remove(keys[id]);
         return ids;
     }
-    static bool persist(){
+    quint64 queueRevision_{};
+    static bool writeQueue(QString const& dest,QJsonArray const& ids){
+        QSaveFile file(dest);
+        auto bytes=QJsonDocument(ids).toJson(QJsonDocument::Compact);
+        return bytes.size()<=128*1024&&file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size()&&file.commit();
+    }
+    static bool persist(bool retry=false){
         auto& jobs=pending();QJsonArray ids;
         if(jobs.running>=0)ids.append(jobs.keys.value(jobs.running));
         for(int i:jobs.waiting)ids.append(jobs.keys.value(i));
-        QSaveFile file(queue_path());
-        auto bytes=QJsonDocument(ids).toJson(QJsonDocument::Compact);
-        return file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size()&&file.commit();
+        // Entries longer than a SHA-1 are ignored by earlier versions.
+        for(auto const& key:std::as_const(jobs.failures))if(jobs.keys.contains(key))ids.append("failed:"+key);
+        if(!retry)jobs.retries=0;
+        auto ok=writeQueue(queue_path(),ids);
+        jobs.unsaved=!ok;
+        const auto revision=++jobs.revision;
+        if(!ok&&jobs.retries<4){
+            int wait=1000<<jobs.retries++;
+            QTimer::singleShot(wait,qApp,[revision]{
+                if(pending().revision==revision&&pending().unsaved)persist(true);
+            });
+        }
+        return ok;
     }
     static void pump_background(){
         auto& jobs=pending();
@@ -212,6 +234,8 @@ class OnlinePage:public QWidget {
                     // Preserve an interrupted transfer on shutdown. A user cancellation
                     // clears the durable entry before signalling the worker.
                     if(live.download_error&&live.download_stage==4)return;
+                    if(live.download_error&&!live.download_preview&&live.download_index==jobs.running)
+                        jobs.failures.insert(jobs.keys.value(jobs.running));
                     jobs.running=-1;persist();
                 }
                 if(queue().isEmpty()){jobs.timer->stop();return;}
@@ -228,8 +252,11 @@ class OnlinePage:public QWidget {
         for(auto value:entries)jobs.keys.append(value.toObject()["sha1"].toString());
         if(jobs.initialized)return;
         jobs.initialized=true;
-        QFile f(queue_path());if(!f.open(QIODevice::ReadOnly)||f.size()>16384)return;
-        jobs.waiting=remap(f.readAll(),jobs.keys);
+        QFile f(queue_path());if(!f.exists())return;
+        if(!f.open(QIODevice::ReadOnly)||f.size()>128*1024){jobs.unsaved=true;++jobs.revision;return;}
+        auto data=f.read(128*1024+1);
+        if(f.error()!=QFileDevice::NoError||!QJsonDocument::fromJson(data).isArray()){jobs.unsaved=true;++jobs.revision;return;}
+        jobs.waiting=remap(data,jobs.keys,&jobs.failures);
         if(!queue().isEmpty())pump_background();
     }
     void enqueue(){
@@ -237,13 +264,20 @@ class OnlinePage:public QWidget {
         api.state(&snapshot_);preview_error_.clear();
         resume_queue(entries_);
         auto& jobs=pending();
-        if(!queue().removeAll(selected_)){
+        jobs.failures.remove(jobs.keys.value(selected_));
+        auto previous=jobs.waiting;auto running=jobs.running;bool cancelling=false,removed=queue().removeAll(selected_)!=0;
+        if(!removed){
             if(snapshot_.download_busy&&!snapshot_.download_preview&&snapshot_.download_index==selected_){
-                jobs.running=-1;api.online(-1,0);
+                jobs.running=-1;cancelling=true;
             }else if(snapshot_.download_busy||!queue().isEmpty())queue().append(selected_);
             else{jobs.running=selected_;api.online(selected_,0);}
         }
-        if(!persist())preview_error_=ui::tr("队列保存失败，退出后可能无法续传。","Could not save the queue for restart.");
+        if(!persist()){
+            if(removed||cancelling){
+                jobs.waiting=previous;jobs.running=running;
+                preview_error_=ui::tr("无法保存，尚未取消，请重试。","Save failed. Cancellation not applied. Retry.");
+            }else preview_error_=ui::tr("队列保存失败，退出后可能无法续传。","Could not save the queue for restart.");
+        }else if(cancelling)api.online(-1,0);
         pump_background();UiState latest{};api.state(&latest);refresh(latest);update_details();
     }
     void close_preview() {
@@ -283,12 +317,16 @@ class OnlinePage:public QWidget {
         if(!fixture_&&!ready&&!busy){
             int position=queue().indexOf(selected_);
             if(position>=0)download_->setText(ui::tr("移出队列 · 第 %1 项","Remove from queue · #%1").arg(position+1));
+            else if(pending().failures.contains(pending().keys.value(selected_)))download_->setText(ui::tr("下载失败 · 重试","Failed · Retry"));
             else if(snapshot_.download_busy)download_->setText(ui::tr("加入下载队列","Add to queue"));
         }import_->setEnabled(ready&&!snapshot_.download_busy);
         progress_->setVisible(busy);progress_->setRange(0,busy&&(!snapshot_.download_received||snapshot_.download_stage>=3)?0:100);progress_->setValue(snapshot_.download_percent);message_->setText(busy?download_status():preview_error_);
         // A stall adds a second status line. Reflow before painting so its text
         // does not spend a frame clipped to the previous one-line geometry.
         if(auto panel=message_->parentWidget();panel&&panel->layout())panel->layout()->activate();
+        if(!fixture_&&pending().unsaved){
+            hint_->setText(ui::tr("下载队列尚未保存，请检查空间或目录权限。","Queue not saved. Check space and permissions."));return;
+        }
         hint_->setText(!fixture_&&!queue().isEmpty()?ui::tr("排队中 %1 项 · 最多重试两次","%1 queued · up to two retries").arg(queue().size()):ui::tr("动态预览静音播放 10 秒，离开即停。原文件支持校验和断点续传。","Muted 10s previews stop when you leave. Downloads resume where supported and are verified."));
     }
 protected:
@@ -345,10 +383,19 @@ public:
     void refresh(UiState const& snapshot) {
         bool changed=snapshot_.download_received!=snapshot.download_received||snapshot_.download_stage!=snapshot.download_stage||snapshot_.download_elapsed!=snapshot.download_elapsed||snapshot_.download_idle!=snapshot.download_idle||snapshot_.download_busy!=snapshot.download_busy||snapshot_.download_percent!=snapshot.download_percent||snapshot_.download_index!=snapshot.download_index||last_dark_!=bool(state.dark);last_dark_=state.dark;snapshot_=snapshot;bool completed=snapshot.download_serial!=serial_;serial_=snapshot.download_serial;
         if(completed){receipts_.clear();view_->viewport()->update();bool matching=waiting_&&preview_mode_&&preview_intent_==selected_&&preview_generation_==generation_&&snapshot.download_preview&&snapshot.download_index==preview_intent_&&snapshot.download_serial!=preview_serial_&&isVisible();if(matching){if(snapshot.download_error){close_preview();preview_error_=ui::tr("预览暂不可用，可重试或先下载原文件。","Preview is unavailable. Retry or download the original first.");}else play(s(snapshot.download_path));}else if(snapshot.download_error&&snapshot.download_index==selected_)preview_error_=snapshot.download_stage==5?ui::tr("文件已保留，请检查写入权限后重试本地校验。","File kept. Check permissions and retry local verification."):ui::tr("下载或校验未完成，请重试或打开作品来源。","Download or verification did not complete. Retry or open the source.");}
-        if(completed||changed){update_details();view_->viewport()->update();}
+        if(completed||changed||queueRevision_!=pending().revision){queueRevision_=pending().revision;update_details();view_->viewport()->update();}
     }
     bool fixture_tests(QString const& directory) {
         QString a(40,'a'),b(40,'b'),removed(40,'c');
+        QTemporaryDir test;
+        if(!test.isValid()||writeQueue(test.path(),{a})||!writeQueue(test.filePath("queue.json"),{a,b})||
+           !writeQueue(test.filePath("queue.json"),{b}))return false;
+        QFile queueTest(test.filePath("queue.json"));
+        if(!queueTest.open(QIODevice::ReadOnly)||remap(queueTest.readAll(),{a,b})!=QList<int>{1})return false;
+        QSet<QString> failed;
+        auto pendingList=QJsonDocument(QJsonArray{a,"failed:"+a,"failed:"+b,"failed:"+removed}).toJson();
+        if(remap(pendingList,{b,a},&failed)!=QList<int>{1}||failed!=QSet<QString>{b}||
+           remap(pendingList,{b,a})!=QList<int>{1})return false;
         auto saved=QJsonDocument(QJsonArray{a,removed,b,a}).toJson();
         if(remap(saved,{b,a})!=QList<int>{1,0}||!remap("[invalid",{a,b}).empty())return false;
         if(!allowed_cover(QUrl("https://svs.gsfc.nasa.gov/vis/cover.jpg"))||allowed_cover(QUrl("https://svs.gsfc.nasa.gov.evil.example/cover.jpg"))||allowed_cover(QUrl("https://user@svs.gsfc.nasa.gov/cover.jpg"))||allowed_cover(QUrl("http://svs.gsfc.nasa.gov/cover.jpg")))return false;

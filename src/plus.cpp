@@ -131,4 +131,4 @@ UiPlusApi const* plus_api(){static UiPlusApi const api{LB_PLUS_ABI,sizeof(UiPlus
         if(!notes_flush())return 1;
         if(!lb::organizer::flush_changes())return 2;
         return save_config()?0:3;
-    },lb::clipboard::usage,capture_redact,online_transfer_active};return &api;}
+    },lb::clipboard::usage,capture_redact,online_transfer_active,lb::taskbar::events};return &api;}

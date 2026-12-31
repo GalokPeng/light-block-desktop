@@ -1,4 +1,4 @@
-param([ValidateRange(60,259200)][int]$Seconds=86400,[switch]$IsolateRuntime)
+param([ValidateRange(60,259200)][int]$Seconds=86400,[switch]$IsolateRuntime,[switch]$SteadyVideo)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $qa=Join-Path $root ('.local/soak-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -24,24 +24,36 @@ if($IsolateRuntime -or $Seconds -ge 3600){
 }
 $arguments=@('--performance-test',$report,'--data-dir',$profile) | ForEach-Object { '"'+$_+'"' }
 $previous=$env:LB_PERFORMANCE_SOAK_SECONDS
+$priorMode=$env:LB_STEADY_VIDEO
 try {
+    $env:LB_STEADY_VIDEO=if($SteadyVideo){'1'}else{'0'}
     $env:LB_PERFORMANCE_SOAK_SECONDS="$Seconds"
     $probe=Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
-} finally { $env:LB_PERFORMANCE_SOAK_SECONDS=$previous }
+} finally { $env:LB_PERFORMANCE_SOAK_SECONDS=$previous;$env:LB_STEADY_VIDEO=$priorMode }
 $deadline=[datetime]::UtcNow.AddSeconds($Seconds+120)
 [ordered]@{pid=$probe.Id;seconds=$Seconds;start=[datetime]::UtcNow.ToString('o');sha256=(Get-FileHash -LiteralPath $exe).Hash} |
     ConvertTo-Json | Set-Content -LiteralPath "$qa/run.json" -Encoding UTF8
 Write-Output $qa
-$lastSample=''
+. (Join-Path $PSScriptRoot 'performance_sample.ps1')
+$lastSample=-1
+$skipped=0
+$reasons=[ordered]@{invalid=0;incomplete=0;blank=0;read_error=0}
+$backends=@{}
+$media=[ordered]@{}
+foreach($name in 'image','gif','video'){$media[$name]=@{ready=0;valid=0;active=0;idle=0}}
+$complete=$false
+try {
+
 $stats=[ordered]@{ready=0;active=0;idle=0;no_engine=0;ended=0;unavailable=0}
-while(-not $probe.WaitForExit(1350)){
+while(-not $probe.WaitForExit(900)){
     if([datetime]::UtcNow -gt $deadline){
         if(-not $probe.HasExited){$probe.Kill()}
         throw 'Isolated performance test timed out.'
     }
     if(!(Test-Path -LiteralPath "$report.jsonl")){continue}
-    try{$sample=Get-Content -LiteralPath "$report.jsonl" -Tail 1|ConvertFrom-Json}catch{continue}
-    if(!$sample -or !$sample.playback_ready -or !$sample.child_pid -or $lastSample -eq $sample.ms){continue}
+    $sample=Read-PerformanceSample "$report.jsonl" $reasons
+    if(!$sample){$skipped++;continue}
+    if($sample.ms -le $lastSample -or !$sample.playback_ready){continue}
     $lastSample=$sample.ms
     $childId=[int]$sample.child_pid
     $stats.ready++
@@ -65,7 +77,12 @@ while(-not $probe.WaitForExit(1350)){
         }catch{$state='unavailable';$_.Exception.Message|Add-Content -LiteralPath "$qa/gpu-unavailable.txt" -Encoding UTF8}
     }
     $stats[$state]++
-    [ordered]@{ms=$sample.ms;phase=$sample.phase;child_pid=$childId;state=$state;engines=$matched;max_engine_percent=$value} |
+    $backend=if($sample.backend){[string]$sample.backend}else{'unknown'}
+    $backends[$backend]++
+    $group=$media[@('image','gif','video')[[int]$sample.phase % 3]]
+    $group.ready++
+    if($state -in 'active','idle'){$group.valid++;$group[$state]++}
+    [ordered]@{ms=$sample.ms;phase=$sample.phase;child_pid=$childId;state=$state;backend=$backend;engines=$matched;max_engine_percent=$value} |
         ConvertTo-Json -Compress | Add-Content -LiteralPath "$qa/gpu.jsonl" -Encoding UTF8
 }
 if($probe.ExitCode -ne 0){throw 'Performance fixture failed.'}
@@ -79,11 +96,21 @@ $summary=[ordered]@{
     handles_delta=$last.handles-$first.handles;gdi_delta=$last.gdi-$first.gdi;user_delta=$last.user-$first.user
     peak_total_mib=[math]::Round($result.peak_total_private_bytes/1MB,2)
     cpu_seconds=$result.sampled_cpu_seconds
+    complete=$true;steady_video=$SteadyVideo.IsPresent;skipped_invalid=$skipped;tail_issues=$reasons;decoder_samples=$backends;by_media=$media
+    comparable_video=($media.video.ready -ge 10 -and $media.video.valid -ge 0.8*$media.video.ready)
     gpu_samples=$stats
     gpu_coverage_percent=if($stats.ready){[math]::Round(100*($stats.active+$stats.idle)/$stats.ready,2)}else{$null}
 }
 $summary.passed=($summary.failures -eq 0 -and $result.elapsed_ms -ge $Seconds*1000 -and
-    $result.remaining_children -eq 0 -and $result.max_children -le 1 -and $summary.switches -ge 3 -and
+    $result.remaining_children -eq 0 -and $result.max_children -le 1 -and $summary.switches -ge $(if($SteadyVideo){1}else{3}) -and
     $summary.private_growth_mib -lt 24 -and $summary.handles_delta -lt 32 -and $summary.gdi_delta -lt 10 -and $summary.user_delta -lt 10)
 $summary | ConvertTo-Json | Set-Content -LiteralPath "$qa/summary.json" -Encoding UTF8
+$complete=$true
+} finally {
+    if(!$probe.HasExited){$probe.Kill();[void]$probe.WaitForExit(5000)}
+    if(!$complete){
+        [ordered]@{complete=$false;passed=$false;skipped_invalid=$skipped;tail_issues=$reasons;decoder_samples=$backends;gpu_samples=$stats;by_media=$media} |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$qa/summary.json" -Encoding UTF8
+    }
+}
 if(-not $summary.passed){throw "Review $qa/summary.json for resource growth or incomplete playback."}

@@ -52,6 +52,11 @@ bool recognize(HBITMAP bitmap,uint64_t ticket,int redact){
     auto fn=reinterpret_cast<int(*)(uintptr_t,uint64_t,int)>(GetProcAddress(module,"LightBlockRecognizeV2"));
     return fn&&fn(uintptr_t(bitmap),ticket,redact);
 }
+void inspect_item(wchar_t const* path){
+    if(!module||!exports||!path||!*path)return;
+    auto fn=reinterpret_cast<void(*)(wchar_t const*)>(GetProcAddress(module,"LightBlockInspectItem"));
+    if(fn)fn(path);
+}
 bool folder_preview(wchar_t const* path){
     if(!module||!exports)return false;
     auto fn=reinterpret_cast<int(*)(wchar_t const*)>(GetProcAddress(module,"LightBlockFolderPreview"));

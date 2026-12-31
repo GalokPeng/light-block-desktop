@@ -1,25 +1,12 @@
 #pragma once
 #include "lb.h"
+#include "capture_styles.hpp"
 #include <deque>
 #include <functional>
 #include <optional>
 
 namespace lb::capture {
 enum class Tool { select,rectangle,ellipse,line,arrow,pen,highlight,text,number,mosaic,mosaic_brush,eraser,sequence,image_crop,redaction,spotlight,watermark,magnifier };
-struct Style {
-    COLORREF color{RGB(247,91,86)};
-    int opacity{50},watermark_position{},watermark_pixels{};
-    int width{3},radius{},font_size{24},number{1},block_size{14};
-    bool filled{},dashed{},bold{},italic{},underline{};
-    int numbering{},path{},tips{2},marker{},zoom{2};
-    int outline_width{2},outline_color{-1},back_color{-1},back_opacity{100},back_radius{5},back_padding{10};
-    bool outline{},background{},box_erase{},multiply{},solid_mask{};
-    std::wstring font{L"Segoe UI"};
-    int text_margin() const {
-        return std::max(background&&back_opacity?back_padding:0,outline?outline_width:0);
-    }
-    bool operator==(Style const&) const = default;
-};
 std::wstring badge_label(int value,int format);
 struct Annotation {
     Tool tool{Tool::rectangle};Style style;

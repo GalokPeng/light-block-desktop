@@ -136,7 +136,15 @@ void confirmTrash(){
 }
 void restoreVersion(QString file,QJsonObject entry){
     if(!validSnapshot(entry)||page.selected!=file||page.trashed||!save_page())return;
-    auto doc=page.body->document();QTextCursor c(doc);c.beginEditBlock();c.select(QTextCursor::Document);
+    auto doc=page.body->document();
+    for(const auto& row:entry["runs"].toArray()){
+        auto run=row.toArray();if(run.size()!=9)continue;
+        QFileInfo image(imagePath(doc,run.at(6).toString()));
+        if(!image.isFile()||image.isSymLink()){
+            QMessageBox::warning(page.window,ui::tr("缺少附图","Missing image"),ui::tr("请先从 Windows 回收站还原原图。当前正文未改动。","Restore the image from the Recycle Bin first. Current note unchanged."));return;
+        }
+    }
+    QTextCursor c(doc);c.beginEditBlock();c.select(QTextCursor::Document);
     c.insertText(entry["text"].toString(),QTextCharFormat{});applyStyles(doc,entry["runs"].toArray());c.endEditBlock();
     page.title->setText(entry["title"].toString());page.dirty=true;
     if(save_page())list_notes();
@@ -161,6 +169,7 @@ void revisions(){
     dialog.resize(500,380);
     if(dialog.exec()==QDialog::Accepted&&page.window&&path==page.selected)restoreVersion(path,loadObject(combo.currentData().toString()));
 }
+#include "note_portable.inc"
 void manageMenu(){
     QPointer<QWidget> guard=page.window;auto paths=selectedPaths();QMenu menu(page.window);
     auto categorize=menu.addAction(ui::tr("设置分类…","Set category…"));
@@ -174,8 +183,13 @@ void manageMenu(){
     menu.addSeparator();
     auto arrange=menu.addAction(ui::tr("排列桌面便签","Arrange desktop notes"));
     auto all=menu.addAction(pinsHidden?ui::tr("显示全部便签","Show all notes"):ui::tr("隐藏全部便签","Hide all notes"));
+    menu.addSeparator();
+    auto pack=menu.addAction(ui::tr("导出所选图文便签…","Export selected notes with images…"));
+    pack->setEnabled(!page.trashed&&!paths.isEmpty());
+    auto unpack=menu.addAction(ui::tr("导入图文便签包…","Import portable notes…"));
     auto action=menu.exec(page.manage->mapToGlobal(QPoint(0,page.manage->height())));
     if(!action||!guard)return;
+    if(action==pack||action==unpack){portable_notes::transfer(paths,action==unpack);return;}
     if(action==picture&&one){chooseBackground(guard,paths.first());return;}
     if(action==clear&&one){clearBackground(guard,paths.first());return;}
     if(action==categorize){

@@ -33,16 +33,34 @@ public:
         else state.position=std::clamp<int64_t>(frame,state.first,state.last-1);
         update();if(changed) changed({13,active,int(dragging),state.first,state.last,state.position});
     }
+public:
+    int64_t markerFrame(int i) const {
+        return std::clamp<int64_t>(std::llround(state.mark_ms[i]*state.source_fps/1000.),0,std::max<int64_t>(0,state.frames-1));
+    }
+    void jump(int i){
+        if(i<0||i>=state.mark_count)return;
+        auto frame=markerFrame(i);
+        if(frame<state.first||frame>=state.last)return;
+        active=2;dragging=false;apply(frame);
+    }
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setPen(Qt::NoPen);p.setBrush(QColor("#30363c"));p.drawRoundedRect(QRectF(12,24,width()-24,18),5,5);
         double left=x(state.first),right=x(state.last);p.setBrush(QColor("#43685f"));p.drawRoundedRect(QRectF(left,24,std::max(1.,right-left),18),4,4);
         p.setFont(QFont("Consolas",10));p.setPen(QColor("#dbeee6"));p.drawText(QRectF(12,0,width()/2-12,20),Qt::AlignLeft|Qt::AlignVCenter,QString::number(milliseconds(state.first)/1000.,'f',3)+" s");p.drawText(QRectF(width()/2,0,width()/2-12,20),Qt::AlignRight|Qt::AlignVCenter,QString::number(milliseconds(state.last)/1000.,'f',3)+" s");
         if(!state.pinned)for(int handle=0;handle<2;++handle) { double at=handle==0?left:right;p.setPen(Qt::NoPen);p.setBrush(QColor(active==handle&&hasFocus()?"#b6f0d7":"#88cdb4"));p.drawRoundedRect(QRectF(at-5,21,10,24),3,3);p.setPen(QPen(QColor("#203b30"),1.5));p.drawLine(QPointF(at,28),QPointF(at,38)); }
+        for(int i=0;i<state.mark_count;i++){
+            auto f=markerFrame(i);
+            p.setPen(QPen(f>=state.first&&f<state.last?QColor("#ffd273"):QColor("#837b6b"),2));
+            p.drawLine(QPointF(x(f),44),QPointF(x(f),54));
+        }
         double at=x(state.position);p.setPen(QPen(QColor("#f3f7fa"),1.5));p.drawLine(QPointF(at,24),QPointF(at,48));p.setBrush(QColor("#f3f7fa"));p.setPen(Qt::NoPen);p.drawPolygon(QPolygonF{QPointF(at-4,51),QPointF(at+4,51),QPointF(at,46)});
     }
     void mousePressEvent(QMouseEvent* e) override {
         if(e->button()!=Qt::LeftButton||!state.frames) return;double point=e->position().x(),first=std::abs(point-x(state.first)),last=std::abs(point-x(state.last));// Only the two green handles trim. The white triangle below always scrubs.
+        if(e->position().y()>=44){
+            for(int i=0;i<state.mark_count;i++)if(std::abs(point-x(markerFrame(i)))<=5){jump(i);e->accept();return;}
+        }
         bool on_handle=!state.pinned&&e->position().y()>=20&&e->position().y()<46&&std::min(first,last)<=6;
         active=on_handle?(first<=last?0:1):2;
         grab_offset=on_handle?point-x(active==0?state.first:state.last):0.;
@@ -130,6 +148,46 @@ public:
     }
     QFrame* audio_bar{};QCheckBox *system_audio{},*microphone{};QToolButton *prepare_cancel{},*preview_sound{};
     TrimTimeline* timeline{};
+    QToolButton *markButton{},*chapters{};
+    QStringList keys()const{return {"Ctrl+Shift+M","Ctrl+Shift+F8","Ctrl+Shift+F9",text(state,"关闭快捷键","No shortcut")};}
+    void markerMenu(QToolButton* source){
+        auto menu=new QMenu(source);menu->setAttribute(Qt::WA_DeleteOnClose);
+        if(state.phase==0){
+            auto options=keys();
+            for(int i=0;i<options.size();i++){
+                auto a=menu->addAction(options[i],this,[this,i]{notify({43,i,0,0,0,0});});
+                a->setCheckable(true);a->setChecked(state.mark_key==i);
+            }
+        }else{
+            if(state.mark_count<LB_MARKERS)menu->addAction(t("标记当前位置","Mark current position"),this,[this]{send(46);});
+            QMenu* group=menu;int prev=-1,next=-1;
+            for(int i=0;i<state.mark_count;i++){
+                if(state.mark_count>10&&i%8==0)group=menu->addMenu(QString("%1 – %2").arg(i+1).arg(std::min(i+8,state.mark_count)));
+                auto frame=timeline->markerFrame(i);
+                bool inside=frame>=state.first&&frame<state.last;
+                if(inside&&frame<state.position)prev=i;
+                if(inside&&frame>state.position&&next<0)next=i;
+                auto label=QString::fromWCharArray(state.mark_names[i]).replace("&","&&");
+                auto m=group->addMenu(QString("%1   %2").arg(fine_clock(state.mark_ms[i]),label));
+                m->addAction(t("跳到这里","Jump here"),timeline,[this,i]{timeline->jump(i);})->setEnabled(inside);
+                m->addAction(t("重命名","Rename"),this,[this,i]{
+                    QPointer<RecordingPanel> guard(this);bool ok=false;
+                    auto name=QInputDialog::getText(this,t("标记名称","Marker name"),t("最多 31 个字符","Up to 31 characters"),QLineEdit::Normal,
+                        QString::fromWCharArray(state.mark_names[i]),&ok).trimmed().left(31);
+                    if(!ok||!guard)return;
+                    if(!name.isEmpty()&&name.back().isHighSurrogate())name.chop(1);
+                    UiRecordingCommand c{44,i,0,0,0,0};name.toWCharArray(c.name);notify(c);
+                });
+                m->addAction(t("删除标记","Remove marker"),this,[this,i]{notify({45,i,0,0,0,0});});
+            }
+            if(state.mark_count){
+                menu->addSeparator();
+                menu->addAction(t("上一标记","Previous marker"),timeline,[this,prev]{timeline->jump(prev);})->setEnabled(prev>=0);
+                menu->addAction(t("下一标记","Next marker"),timeline,[this,next]{timeline->jump(next);})->setEnabled(next>=0);
+            }
+        }
+        menu->popup(source->mapToGlobal(QPoint(0,source->height())));
+    }
     RECT anchor{};
     uintptr_t native_owner{};
     bool positioned=false,allowed_visible=true;
@@ -139,6 +197,9 @@ public:
         record=capture_ui::strip(this);auto row=capture_ui::row(record);auto dot=new QLabel;indicator=dot;dot->setFixedWidth(12);dot->setText("●");dot->setStyleSheet("color:#ff6975;font-size:13px;");row->addWidget(dot);timer=new QLabel;timer->setMinimumWidth(108);row->addWidget(timer,1);stop=new QPushButton(t("结束录屏","Stop"));stop->setIcon(capture_ui::icon("stop"));stop->setIconSize(QSize(16,16));stop->setFixedHeight(30);stop->setStyleSheet("QPushButton{background:#af3547;color:#fff;border:1px solid #e16a77;border-radius:7px;padding:0 10px;}QPushButton:hover{background:#bf3f50;}QPushButton:disabled{color:#b89b9e;background:#51383c;border-color:#665056;}");QObject::connect(stop,&QPushButton::clicked,this,[this]{send(state.phase==0?27:state.phase==1?1:9);});ink_toggle=capture_ui::button("pen",t("实时标注 · 标注会录入视频，右键或 Esc 返回操作","Live ink is recorded · Right click or Esc to return"),this);
         ink_toggle->setCheckable(true);row->addWidget(ink_toggle);
         connect(ink_toggle,&QToolButton::toggled,this,[this](bool active){enable_ink(active);});
+        markButton=capture_ui::button("",t("标记快捷键","Marker shortcut"),this);
+        markButton->setToolButtonStyle(Qt::ToolButtonTextOnly);markButton->setFixedWidth(63);row->addWidget(markButton);
+        connect(markButton,&QToolButton::clicked,this,[this]{if(!state.phase)markerMenu(markButton);else send(46);});
         pause_record=add(row,"pause",t("暂停录制","Pause recording"),39);
         row->addWidget(stop);prepare_cancel=add(row,"cancel",t("取消录屏","Cancel recording"),9);outer->addWidget(record);make_ink_bar(outer);
         capture_row=capture_ui::strip(this);row=capture_ui::row(capture_row);
@@ -160,6 +221,9 @@ public:
         QObject::connect(remember,&QPushButton::clicked,this,[this]{notify({42,0,0,0,0,0});});row->addWidget(remember);outer->addWidget(audio_bar);
         actions=capture_ui::strip(this);row=capture_ui::row(actions);play=add(row,"pause",t("暂停 / 播放 · 空格","Pause / play · Space"),6);move=add(row,"move",t("拖动画面移动预览","Drag the picture to move preview"),35);row->addWidget(capture_ui::divider());draw=add(row,"pen",t("画笔标注","Pen"),30);highlight=add(row,"highlight",t("高亮笔","Highlighter"),31);eraser=add(row,"erase",t("局部橡皮擦","Eraser"),32);crop=add(row,"crop",t("裁剪画面","Crop frame"),11);row->addWidget(capture_ui::divider());undo=add(row,"undo",t("撤销 · Ctrl+Z","Undo · Ctrl+Z"),33);redo=add(row,"redo",t("重做 · Ctrl+Y","Redo · Ctrl+Y"),34);reset=add(row,"reset",t("清除标注与画面裁剪","Clear annotations and frame crop"),12);row->addStretch();dimensions=new QLabel;dimensions->setStyleSheet("color:#929da9;padding:0 8px;");row->addWidget(dimensions);row->addWidget(capture_ui::divider());
         pin=add(row,"pin",t("置顶播放","Pin video"),36);pin->setCheckable(true);
+        chapters=capture_ui::button("",t("时间标记","Time markers"),this);
+        chapters->setToolButtonStyle(Qt::ToolButtonTextOnly);chapters->setFixedWidth(70);row->addWidget(chapters);
+        connect(chapters,&QToolButton::clicked,this,[this]{markerMenu(chapters);});
         cancel=add(row,"cancel",t("关闭预览 · Esc","Close preview · Esc"),9);outer->addWidget(actions);
         crop_bar=capture_ui::strip(this);row=capture_ui::row(crop_bar);auto hint=new QLabel(t("拖动框选裁剪区域","Drag to select the crop area"));row->addWidget(hint,1);crop_reset=add(row,"reset",t("重新框选 · 右键","Reselect · Right click"),15);crop_cancel=add(row,"cancel",t("取消裁剪 · Esc","Cancel crop · Esc"),16);crop_apply=add(row,"done",t("应用裁剪 · Enter","Apply crop · Enter"),17);outer->addWidget(crop_bar);
         preview_sound=add(capture_ui::row(actions),"",t("试听声音","Listen to audio"),28);preview_sound->setToolButtonStyle(Qt::ToolButtonTextOnly);preview_sound->setFixedWidth(64);
@@ -227,6 +291,13 @@ public:
         ink_toggle->setEnabled(safe_area&&state.phase==1&&!state.stopping&&!state.record_paused&&state.elapsed_ms>=0);
         if(!ink_toggle->isEnabled())ink_toggle->setChecked(false);
         if(state.phase!=1)ink.reset();
+        markButton->setVisible(state.phase==0||state.phase==1);
+        markButton->setText(!state.phase?t("标记 ▾","Key ▾"):QString("⚑ %1").arg(state.mark_count));
+        markButton->setEnabled(!state.phase||(!state.stopping&&!state.record_paused&&state.elapsed_ms>=0&&state.mark_count<LB_MARKERS));
+        markButton->setToolTip(!state.phase||state.mark_registered?t("添加标记 · ","Mark · ")+keys().value(state.mark_key):
+            t("点击添加标记 · 快捷键未启用或冲突","Click to mark · shortcut off or busy"));
+        chapters->setVisible(state.phase==3&&state.can_mark&&!state.pinned);
+        chapters->setText(t("标记 ","Marks ")+QString::number(state.mark_count));
         pause_record->setVisible(state.phase==1);pause_record->setEnabled(!state.stopping&&(state.record_paused||state.elapsed_ms>0));
         pause_record->setIcon(capture_ui::icon(state.record_paused?"play":"pause"));
         pause_record->setToolTip(state.record_paused?t("继续录制","Resume"):t("暂停录制","Pause"));
@@ -325,6 +396,12 @@ bool audio_ui_test(QString const& folder){
 int tests(wchar_t const* directory) {
     if(!qApp||!directory) return 0;QString folder=QString::fromWCharArray(directory);if(!QDir().mkpath(folder)) return 0;UiRecordingState state{};state.phase=3;state.width=1280;state.height=720;state.source_fps=29.97;state.frames=300;state.last=300;state.duration_ms=10000;state.position=72;state.progress_percent=0;state.gif_fast=1;
     QList<UiRecordingCommand> commands;auto receive=[](void* context,UiRecordingCommand const* command){static_cast<QList<UiRecordingCommand>*>(context)->append(*command);};RecordingPanel panel(state,receive,&commands);panel.ensurePolished();panel.show();QApplication::processEvents();auto render=[&](QString file){panel.adjustSize();QImage image(panel.size()*panel.devicePixelRatioF(),QImage::Format_ARGB32_Premultiplied);image.setDevicePixelRatio(panel.devicePixelRatioF());image.fill(Qt::transparent);panel.render(&image);return image.save(folder+"/"+file)&&capture_ui::transparent_corners(image);};
+    state.can_mark=1;state.mark_count=1;state.mark_ms[0]=2400;
+    panel.set_state(state);panel.timeline->jump(0);
+    if(commands.empty()||commands.last().position!=72||commands.last().action!=13)return 0;
+    state.first=100;panel.set_state(state);auto count=commands.size();panel.timeline->jump(0);
+    if(commands.size()!=count)return 0;
+    state.first=0;
     state.can_undo=state.can_redo=1;panel.set_state(state);bool direct_actions=true;for(auto item:{std::pair{panel.draw,30},std::pair{panel.highlight,31},std::pair{panel.eraser,32},std::pair{panel.move,35},std::pair{panel.undo,33},std::pair{panel.redo,34}}){item.first->click();direct_actions=direct_actions&&!commands.empty()&&commands.last().action==item.second;}bool preview=render("recording-preview.png"),select_only=!panel.format->isEditable()&&!panel.resolution->isEditable()&&!panel.fps->isEditable()&&!panel.gif_speed->isEditable();panel.format->setCurrentIndex(1);bool format_signal=!commands.empty()&&commands.last().action==20&&commands.last().value==1;
     state.format=1;state.resolution=2;state.fps=3;panel.set_state(state);bool gif_options=panel.gif_speed->isVisible()&&panel.gif_speed->currentIndex()==0;bool gif_image=render("recording-gif.png");panel.gif_speed->setCurrentIndex(1);bool independent_gif=!commands.empty()&&commands.last().action==24&&commands.last().value==1&&panel.resolution->currentIndex()==2&&panel.fps->currentIndex()==3;
     state.format=2;panel.set_state(state);bool mkv_options=panel.format->count()==3&&panel.format->currentIndex()==2&&!panel.gif_speed->isVisible();bool mkv_image=render("recording-lossless.png");state.format=0;state.resolution=0;state.fps=0;panel.set_state(state);

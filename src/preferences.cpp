@@ -7,6 +7,8 @@
 #include <random>
 #include <shlwapi.h>
 #include <mutex>
+#include <atomic>
+#include <memory>
 #include <unordered_set>
 namespace lb::prefs {
 namespace {
@@ -14,7 +16,39 @@ std::mutex lock;
 Json doc;
 bool stopped{};
 ULONGLONG next{};
-int lastPeriod=-1;
+struct PeriodState{
+    int done=-1,attempt=-1;
+    unsigned failures{};
+    ULONGLONG retry{},started{};
+    bool waiting(int period,ULONGLONG now)const{return done==period||(attempt==period&&now<retry);}
+    void defer(int period,ULONGLONG now){
+        if(attempt!=period)failures=0;
+        attempt=period;retry=now+std::min(300000ULL,15000ULL<<std::min(failures,5u));
+        ++failures;started=0;
+    }
+    void finish(int period){*this={};done=period;}
+} cycle;
+bool requesting{},forceQueued{};
+struct RotationSearch{
+    HWND owner{};int mode{},period{};
+    std::vector<std::wstring> paths;
+    std::atomic_bool cancelled{},ready{};
+    size_t found=SIZE_MAX;
+};
+std::shared_ptr<RotationSearch> search;
+void cancel_search(){if(search)search->cancelled=true;}
+void CALLBACK probe_rotation(PTP_CALLBACK_INSTANCE,void* value) noexcept {
+    std::unique_ptr<std::shared_ptr<RotationSearch>> keep(static_cast<std::shared_ptr<RotationSearch>*>(value));
+    auto& task=**keep;
+    for(size_t i=0;i<task.paths.size()&&!task.cancelled;++i){
+        DWORD a=GetFileAttributesW(task.paths[i].c_str());
+        if(a!=INVALID_FILE_ATTRIBUTES&&!(a&FILE_ATTRIBUTE_DIRECTORY)){task.found=i;break;}
+    }
+    task.ready=true;
+    DWORD pid{};
+    if(!task.cancelled&&GetWindowThreadProcessId(task.owner,&pid)&&pid==GetCurrentProcessId())
+        PostMessageW(task.owner,WM_TIMER,34,0);
+}
 std::wstring choice;
 std::wstring read(char const* key){
     if(!doc.count)return {};
@@ -144,9 +178,15 @@ bool stop_rotation()try{
     if(!ready()||number("rotation",-1,0,3)!=0)return false;
     stopped=true;return true;
 }catch(...){return false;}
+void manual_wallpaper(){
+    if(requesting)return;
+    cancel_search();forceQueued=false;
+    if(cycle.attempt!=-1)cycle.finish(cycle.attempt);
+    choice.clear();
+}
 void rotate(bool reset,bool force){
     if(force&&g_app.wallpaper.paused){set_status(L"请先恢复桌面播放或结束专注暂停",L"Resume desktop playback or end focus pause first.");return;}
-    if(reset){next=0;lastPeriod=-1;stopped=false;}
+    if(reset||force){cancel_search();forceQueued=force;next=0;cycle={};stopped=false;choice.clear();}
     int mode=number("rotation",0,0,3);
     if(!mode||stopped||g_app.close_requested||g_app.import_thread||!g_app.count)return;
     auto &wall=g_app.wallpaper;if(wall.closing||wall.pending||wall.paused)return;
@@ -156,12 +196,35 @@ void rotate(bool reset,bool force){
     int hour=time.wHour;
     bool daylight=day_time(hour,start,end);
     int period=daylight?1:2;
-    if(!force&&mode==3&&lastPeriod==period)return;
+    if(search){
+        if(!search->ready)return;
+        auto task=std::exchange(search,{});
+        if(!task->cancelled&&task->mode==mode&&(mode!=3||task->period==period)){
+            if(task->found>=task->paths.size()){
+                if(mode==3)cycle.defer(period,now);
+                set_status(L"轮播文件暂不可用，稍后重试",L"Files unavailable. Retrying later.");return;
+            }
+            choice=task->paths[task->found];
+            if(mode==3){cycle.attempt=period;cycle.started=now;cycle.retry=0;}
+            requesting=true;player_request(choice.c_str(),TRUE);requesting=false;
+            return;
+        }
+    }
+    force=std::exchange(forceQueued,false);
+    if(mode==3&&!force){
+        if(cycle.attempt!=-1&&cycle.attempt!=period)cycle={};
+        if(cycle.waiting(period,now))return;
+        if(cycle.started){
+            if(wall.ready&&!wall.failed&&!_wcsicmp(choice.c_str(),wall.pending_path))cycle.finish(period);
+            else if(wall.failed||now-cycle.started>=45000)cycle.defer(period,now);
+            return;
+        }
+    }
     if(!force&&mode!=3){if(!next)next=now+interval;if(now<next)return;}
     next=now+interval;
     auto paths=text(mode==3?(daylight?"daySet":"nightSet"):"rotationSet");
     if(paths.empty()&&number(mode==3?(daylight?"daySetEmpty":"nightSetEmpty"):"rotationSetEmpty",0,0,1)){
-        lastPeriod=period;set_status(L"该轮播列表已空，请重新选择壁纸。",L"Empty rotation list. Select wallpapers to resume.");return;
+        cycle.finish(period);set_status(L"该轮播列表已空，请重新选择壁纸。",L"Empty rotation list. Select wallpapers to resume.");return;
     }
     auto allowed=selected_paths(paths);
     int kinds=number("rotationKinds",7,1,7);
@@ -169,22 +232,38 @@ void rotate(bool reset,bool force){
     for(size_t n=0;n<g_app.count;++n){
         if((kinds & (1<<int(g_app.items[n].kind)))&&(allowed.empty()||allowed.contains(wallpaper_id(g_app.items[n].path))))list.push_back(n);
     }
-    if(list.empty()){lastPeriod=period;set_status(L"轮播图库暂无可用壁纸",L"No available wallpapers in the rotation.");return;}
+    if(list.empty()){if(mode==3)cycle.defer(period,now);set_status(L"轮播图库暂无可用壁纸",L"No available wallpapers in the rotation.");return;}
     auto current=*wall.pending_path?std::wstring(wall.pending_path):std::wstring(g_app.settings.active_path);
     if(current.empty())current=choice;
     size_t selected=SIZE_MAX;
     for(auto n:list)if(!_wcsicmp(current.c_str(),g_app.items[n].path.c_str())){selected=n;break;}
     size_t pick=choose_index(list,selected,mode==2);
-    // The library can contain thousands of paths. Only stat candidates being considered.
-    size_t remaining=list.size();
-    while(remaining&&GetFileAttributesW(g_app.items[list[pick]].path.c_str())==INVALID_FILE_ATTRIBUTES){
-        pick=(pick+1)%list.size();--remaining;
-    }
-    if(!remaining){set_status(L"轮播素材已移除，请重新选择图库",L"Files missing. Choose another rotation library.");lastPeriod=period;return;}
-    lastPeriod=period;choice=g_app.items[list[pick]].path;
-    if(_wcsicmp(current.c_str(),choice.c_str())||force)player_request(choice.c_str(),TRUE);
+    // File system checks can block for seconds on disconnected volumes. One bounded
+    // worker owns copies of paths only. A manual choice invalidates the whole result.
+    auto task=std::make_shared<RotationSearch>();
+    task->owner=g_app.window;task->mode=mode;task->period=period;
+    if(mode==3)cycle.attempt=period;
+    task->paths.reserve(list.size());
+    for(size_t n=0;n<list.size();++n)task->paths.emplace_back(g_app.items[list[(pick+n)%list.size()]].path);
+    auto ctx=std::make_unique<std::shared_ptr<RotationSearch>>(task);
+    if(TrySubmitThreadpoolCallback(probe_rotation,ctx.get(),nullptr)){ctx.release();search=std::move(task);}
+    else if(mode==3)cycle.defer(period,now);
 }
 bool tests(){
+    wchar_t module[32768]{};
+    if(!GetModuleFileNameW(nullptr,module,DWORD(std::size(module))))return false;
+    auto probe=std::make_shared<RotationSearch>();
+    probe->paths={std::wstring(module)+L".offline",module};
+    probe_rotation(nullptr,new std::shared_ptr<RotationSearch>(probe));
+    if(!probe->ready||probe->found!=1)return false;
+    probe->found=SIZE_MAX;probe->ready=false;probe->cancelled=true;
+    probe_rotation(nullptr,new std::shared_ptr<RotationSearch>(probe));
+    if(!probe->ready||probe->found!=SIZE_MAX)return false;
+    PeriodState state;state.defer(1,10);
+    if(!state.waiting(1,100)||state.waiting(1,15010)||state.waiting(2,100))return false;
+    for(int i=0;i<30;++i)state.defer(1,100);
+    if(state.retry!=300100)return false;
+    state.finish(1);if(!state.waiting(1,999999)||state.waiting(2,999999))return false;
     if(day_time(6,7,19)||!day_time(7,7,19)||day_time(19,7,19)||!day_time(2,21,8)||day_time(9,21,8))return false;
     std::vector<size_t> ids{8,12,19};if(choose_index(ids,19,false)||choose_index(ids,8,false)!=1||choose_index(ids,45,false))return false;
     for(auto id:ids)for(int n=0;n<20;++n)if(ids.at(choose_index(ids,id,true))==id)return false;

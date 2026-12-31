@@ -1,5 +1,7 @@
 #pragma once
 #include "ui.hpp"
+#include "note_limits.hpp"
+#include "../src/capture_styles.hpp"
 #include "../src/organizer_limits.hpp"
 #include "../src/plus_api.h"
 #include "dialogs.hpp"
@@ -10,6 +12,21 @@ constexpr int MaxBytes=32*1024*1024;
 constexpr int MaxEncoded=48*1024*1024;
 constexpr int MaxFiles=4096;
 using Files=QMap<QString,QByteArray>;
+enum class Fault { none, count, bytes, note, styles, invalid, changed, write };
+inline thread_local Fault fault{};
+inline std::atomic<Fault> lastFault{};
+inline bool fail(Fault f){fault=f;return false;}
+inline QString reason(Fault f){
+    switch(f){
+    case Fault::count:return ui::tr("文件数超过 4,096。","More than 4,096 files.");
+    case Fault::bytes:return ui::tr("总大小超过 32 MiB。","Data exceeds 32 MiB.");
+    case Fault::note:return ui::tr("便签内容异常或超过上限（正文 1 MiB，格式 9 MiB）。请先另存原件。","Invalid note or size limit exceeded (1 MiB text, 9 MiB styles). Keep the original.");
+    case Fault::styles:return ui::tr("截屏样式 capture-styles.txt 损坏或版本不支持。","Invalid or unsupported capture-styles.txt.");
+    case Fault::changed:return ui::tr("保存期间数据有变，请重试。","Data changed during backup. Retry.");
+    case Fault::write:return ui::tr("请检查剩余空间和写入权限。","Check disk space and permissions.");
+    default:return ui::tr("文件无法读取、损坏或版本不兼容。","Unreadable, invalid or incompatible data.");
+    }
+}
 inline QString path(QString const& root,QString const& key){return QDir(root).filePath(key);}
 inline bool plain(QString const& file){
     auto attributes=GetFileAttributesW(w(QDir::toNativeSeparators(file)));
@@ -39,8 +56,19 @@ inline bool valid(QString const& key,QByteArray const& data){
         auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(data.constData()),data.size()/2);
         return text.contains("[appearance]")&&text.contains("[organizer]")&&!text.contains(QChar(0));
     }
-    if(key.startsWith("notes/"))return data.size()<=4*1024*1024;
-    if(key=="capture-styles.txt")return data.size()<=8192&&data.startsWith("1\n")&&!data.contains('\0');
+    if(key.startsWith("notes/")){
+        if(key.endsWith(".txt"))return (data.size()<=noteBodyBytes&&data.isValidUtf8())||fail(Fault::note);
+        if(key.endsWith(".rich")){
+            if(data.size()>noteRichBytes)return fail(Fault::note);
+            auto obj=QJsonDocument::fromJson(data).object();
+            return (obj["runs"].isArray()&&obj["runs"].toArray().size()<=32768&&obj["hash"].isString())||fail(Fault::note);
+        }
+        return data.size()<=4*1024*1024||fail(Fault::note);
+    }
+    if(key=="capture-styles.txt"){
+        lb::capture::Styles styles{};
+        return lb::capture::parse_styles({data.constData(),size_t(data.size())},styles)||fail(Fault::styles);
+    }
     auto object=QJsonDocument::fromJson(data).object();
     if(key=="note-preferences.json"){
         static QRegularExpression hex(R"(\A#[a-fA-F0-9]{6}\z)");
@@ -99,15 +127,17 @@ inline QByteArray read(QString const& file,int limit){
     return bytes.isEmpty()?QByteArray(""):bytes;
 }
 inline bool collect(QString const& root,Files& out){
+    out.clear();fault=Fault::invalid;
     if(!safe(root))return false;
     QStringList names{"settings.ini","preferences.json","note-preferences.json","organizer.json","library.json","albums.json","appearance.json","rename-presets.json","capture-styles.txt"};
     for(auto const& name:QDir(path(root,"notes")).entryList({"note-*.txt","note-*.txt.ini","note-*.txt.rich"},QDir::Files|QDir::Hidden))
         names<<"notes/"+name;
-    if(names.size()>MaxFiles)return false;
     int left=MaxBytes;
     for(auto const& name:names){
         auto file=path(root,name);
         if(!QFileInfo::exists(file))continue;
+        if(out.size()>=MaxFiles)return fail(Fault::count);
+        if(QFileInfo(file).size()>left)return fail(Fault::bytes);
         auto data=read(file,left);
         if(data.isNull()||!valid(name,data))return false;
         out.insert(name,data);left-=int(data.size());
@@ -120,31 +150,52 @@ inline QByteArray encode(Files const& files){
     auto payload=QJsonDocument(rows).toJson(QJsonDocument::Compact);
     return "LightBlock/1\n"+QCryptographicHash::hash(payload,QCryptographicHash::Sha256).toHex()+"\n"+payload;
 }
-inline bool decode(QByteArray const& bytes,Files& out){
-    out.clear();
+inline bool noteBody(QString const& key){return key.startsWith("notes/note-")&&key.endsWith(".txt")&&allowed(key);}
+inline bool decode(QByteArray const& bytes,Files& out,Files* oversized=nullptr){
+    out.clear();fault=Fault::invalid;
+    if(oversized)oversized->clear();
+    Files large;
     if(bytes.size()>MaxEncoded||!bytes.startsWith("LightBlock/1\n")||bytes.size()<80||bytes[77]!='\n')return false;
     auto payload=bytes.mid(78);
     if(bytes.mid(13,64)!=QCryptographicHash::hash(payload,QCryptographicHash::Sha256).toHex())return false;
     auto rows=QJsonDocument::fromJson(payload).object();
-    if(rows.size()>MaxFiles||!rows.contains("settings.ini"))return false;
+    if(rows.size()>MaxFiles)return fail(Fault::count);
+    if(!rows.contains("settings.ini"))return false;
     QSet<QString> known;int left=MaxBytes;
     for(auto it=rows.begin();it!=rows.end();++it){
         auto key=it.key();auto folded=key.toCaseFolded();
         if(!allowed(key)||!it.value().isString()||known.contains(folded))return false;
         known.insert(folded);
         auto parsed=QByteArray::fromBase64Encoding(it.value().toString().toLatin1(),QByteArray::AbortOnBase64DecodingErrors);
-        if(!parsed||parsed.decoded.size()>left||!valid(key,parsed.decoded))return false;
-        left-=int(parsed.decoded.size());out.insert(key,parsed.decoded);
+        if(!parsed)return false;
+        if(parsed.decoded.size()>left)return fail(Fault::bytes);
+        left-=int(parsed.decoded.size());
+        if(oversized&&key.startsWith("notes/")&&key.endsWith(".txt")&&parsed.decoded.size()>noteBodyBytes&&parsed.decoded.isValidUtf8()){
+            large.insert(key,parsed.decoded);continue;
+        }
+        if(!valid(key,parsed.decoded))return false;
+        out.insert(key,parsed.decoded);
     }
+    if(!large.isEmpty()){out.clear();*oversized=std::move(large);return fail(Fault::note);}
     return true;
+}
+inline QString recoverLargeNotes(QString const& directory,QString const& root,Files const& oversized){
+    auto parent=QDir(directory).canonicalPath(),profile=QDir(root).canonicalPath();
+    if(parent.isEmpty()||profile.isEmpty()||oversized.isEmpty()||(parent+"/").startsWith(profile+"/",Qt::CaseInsensitive))return {};
+    QTemporaryDir folder(parent+"/LightBlock-notes-XXXXXX");if(!folder.isValid())return {};
+    for(auto it=oversized.cbegin();it!=oversized.cend();++it){
+        if(!noteBody(it.key())||it.value().size()<=noteBodyBytes||!it.value().isValidUtf8()||
+           !save(folder.filePath(QFileInfo(it.key()).fileName()),it.value()))return {};
+    }
+    folder.setAutoRemove(false);return folder.path();
 }
 inline bool stableSnapshot(QString const& root,Files& files){
     // Discard mixed revisions if an editor changed a file while the worker read it.
     Files verify;
-    return collect(root,files)&&collect(root,verify)&&files==verify;
+    return collect(root,files)&&collect(root,verify)&&(files==verify||fail(Fault::changed));
 }
 inline bool snapshot(QString const& root,QString const& file){
-    Files files;return stableSnapshot(root,files)&&save(file,encode(files));
+    Files files;return stableSnapshot(root,files)&&(save(file,encode(files))||fail(Fault::write));
 }
 inline std::atomic_int backupState{};
 inline std::atomic<qint64> lastBackup{};
@@ -154,7 +205,7 @@ inline QString statusText(){
     switch(backupState.load()){
     case 1:return last;
     case -1:return ui::tr("自动备份失败 · 目录不可写或不安全。","Backup failed · Cannot access the folder.")+" "+last;
-    case -2:return ui::tr("自动备份失败 · 配置损坏、不可读或超过上限。","Backup failed · Invalid, inaccessible or oversized profile.")+" "+last;
+    case -2:return ui::tr("自动备份失败 · ","Backup failed · ")+reason(lastFault.load())+" "+last;
     case -3:return ui::tr("自动备份失败 · 请检查剩余空间和写入权限。","Backup failed · Check disk space and permissions.")+" "+last;
     default:return ui::tr("正在检查自动备份…","Checking daily backup…");
     }
@@ -171,9 +222,9 @@ inline void daily(QString const& root){
         }
     }
     if(QFileInfo::exists(file)){
-        Files today;if(!decode(read(file,MaxEncoded),today)){backupState=-2;return;}
+        Files today;if(!decode(read(file,MaxEncoded),today)){lastFault=fault;backupState=-2;return;}
     }else{
-        Files files;if(!stableSnapshot(root,files)){backupState=-2;return;}
+        Files files;if(!stableSnapshot(root,files)){lastFault=fault;backupState=-2;return;}
         if(!save(file,encode(files))){backupState=-3;return;}
     }
     lastBackup=QFileInfo(file).lastModified().toMSecsSinceEpoch();backupState=1;
@@ -223,7 +274,6 @@ inline int restore(QString const& root){
     if(!QFile::remove(journal))return -1;
     return reject();
 }
-inline bool noteBody(QString const& key){return key.startsWith("notes/note-")&&key.endsWith(".txt")&&allowed(key);}
 template<class Work> auto processFiles(QWidget* owner,Work job){
     QProgressDialog progress(ui::tr("正在校验备份…","Checking backup…"),{},0,0,owner);
     progress.setCancelButton(nullptr);progress.setWindowModality(Qt::ApplicationModal);
@@ -239,10 +289,9 @@ inline void export_profile(QWidget* owner,std::function<bool()> flush){
     if(!guard||dest.isEmpty())return;
     if(!dest.endsWith(".lbbackup",Qt::CaseInsensitive))dest+=".lbbackup";
     if(!flush())return;
-    auto ok=processFiles(owner,[root,dest]{return snapshot(root,dest);});
+    auto ok=processFiles(owner,[root,dest]{return snapshot(root,dest)?Fault::none:fault;});
     if(!guard)return;
-    if(!ok)QMessageBox::warning(owner,ui::tr("备份失败","Backup failed"),
-        ui::tr("无法读取配置或写入备份，请检查目录权限和 32 MB 大小限制。","Check settings, permissions and the 32 MB limit."));
+    if(ok!=Fault::none)QMessageBox::warning(owner,ui::tr("备份失败","Backup failed"),reason(ok));
     else QMessageBox::information(owner,ui::tr("备份已保存","Backup saved"),QDir::toNativeSeparators(dest));
 }
 inline void import_profile(QWidget* owner,std::function<bool()> flush){
@@ -251,9 +300,9 @@ inline void import_profile(QWidget* owner,std::function<bool()> flush){
     if(!guard||file.isEmpty())return;
     if(!flush())return;
     auto result=processFiles(owner,[file,root]{
-        struct Preview{QByteArray bytes;int created{},changed{},unchanged{},notes{};} out;
+        struct Preview{QByteArray bytes;int created{},changed{},unchanged{},notes{};Fault error{};Files large;} out;
         Files files;auto bytes=read(file,MaxEncoded);
-        if(!decode(bytes,files))return out;
+        if(!decode(bytes,files,&out.large)){out.error=fault;return out;}
         for(auto it=files.cbegin();it!=files.cend();++it){
             auto target=path(root,it.key());
             if(noteBody(it.key()))++out.notes;
@@ -264,9 +313,21 @@ inline void import_profile(QWidget* owner,std::function<bool()> flush){
         out.bytes=std::move(bytes);return out;
     });
     if(!guard)return;
-    auto& [bytes,created,changed,unchanged,notes]=result;
+    auto& [bytes,created,changed,unchanged,notes,error,large]=result;
+    if(!large.isEmpty()){
+        auto title=ui::tr("超长便签","Oversized notes");
+        auto msg=ui::tr("%1 条便签超过 1 MiB，未恢复任何数据。要将这些正文原样另存为文本吗？原备份会保留。",
+                        "%1 notes exceed 1 MiB. Nothing was restored. Save these texts separately? The original backup is retained.").arg(large.size());
+        if(QMessageBox::question(owner,title,msg,QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes||!guard)return;
+        auto dest=dialogs::folder(owner,title);if(dest.isEmpty()||!guard)return;
+        auto folder=processFiles(owner,[dest,root,large]{return recoverLargeNotes(dest,root,large);});
+        if(!guard)return;
+        if(folder.isEmpty())QMessageBox::warning(owner,title,ui::tr("另存失败，请选择数据目录以外的可写位置。","Choose a writable folder outside the application data directory."));
+        else QMessageBox::information(owner,title,QDir::toNativeSeparators(folder));
+        return;
+    }
     if(bytes.isEmpty()){
-        QMessageBox::warning(owner,ui::tr("无法恢复","Cannot restore"),ui::tr("备份损坏、超出限制或版本不兼容。","Damaged, oversized or incompatible backup."));return;
+        QMessageBox::warning(owner,ui::tr("无法恢复","Cannot restore"),reason(error));return;
     }
     auto title=ui::tr("导入备份","Import backup");
     auto summary=ui::tr("恢复预览 · %1 条便签\n文件新增 %2 · 替换 %3 · 不变 %4\n不含壁纸原件和剪贴板历史。\n\n","Restore preview · %1 notes\nFiles added %2 · replaced %3 · unchanged %4\nOriginal media and clipboard history are excluded.\n\n").arg(notes).arg(created).arg(changed).arg(unchanged);
@@ -299,7 +360,35 @@ inline bool fixture_tests(){
     QByteArray ini("\xff\xfe",2);ini.append(reinterpret_cast<const char*>(text.utf16()),text.size()*2);
     if(!valid("note-preferences.json",R"({"tone":2,"minimal":true,"tint":"#a6e4ca","accent":"#2288ff"})")||
        valid("note-preferences.json",R"({"tone":9,"minimal":true,"tint":"#a6e4ca","accent":"#2288ff"})"))return false;
-    Files files{{"settings.ini",ini},{name,"old"},{"organizer.json",R"({"schema":1,"groups":[{"id":"docs"}],"entries":[]})"}};
+    if(!valid(name,QByteArray(noteBodyBytes,'x'))||!valid(name,QByteArray(noteBodyBytes-1,'x'))||
+        valid(name,QByteArray(noteBodyBytes+1,'x'))||valid(name,QByteArray(2*noteBodyBytes,'x'))||valid(name,QByteArray("\xff")))return false;
+    {
+        QTemporaryDir recovery;if(!recovery.isValid())return false;
+        Files decoded,large;QByteArray raw(noteBodyBytes+1,'a');
+        if(decode(encode({{"settings.ini",ini},{name,raw}}),decoded,&large)||!decoded.isEmpty()||large.size()!=1)return false;
+        auto directory=recoverLargeNotes(recovery.path(),root,large);
+        if(directory.isEmpty()||read(path(directory,"note-test.txt"),raw.size())!=raw||!recoverLargeNotes(root,root,large).isEmpty())return false;
+    }
+    QByteArray style;
+    for(int v=1;v<=3;v++){
+        QByteArray row="123 3 0 24 14 0 0 0 0 0 \"Segoe UI\"";
+        if(v>1)row+=" 0 0 2 0 2 0 0 0 0 0";
+        if(v>2)row+=" 2 -1 -1 100 5 10";
+        style=QByteArray::number(v)+"\n"+(row+"\n").repeated(7);
+        Files round;
+        QTemporaryDir isolated;auto test=isolated.path();
+        if(!isolated.isValid()||!apply(test,{{"settings.ini",ini},{name,"original"},{"capture-styles.txt",style}}))return false;
+        daily(test);
+        auto dest=path(test,"pending-restore.lbbackup"),source=path(test,"capture-styles.txt");
+        if(backupState!=1||!snapshot(test,dest)||!save(path(test,name),"new")||restore(test)!=1||read(source,8192)!=style||
+           read(path(test,name),100)!="original"||!snapshot(test,dest))return false;
+        auto good=read(dest,MaxEncoded);
+        if(!save(source,style.left(15))||snapshot(test,dest)||read(dest,MaxEncoded)!=good)return false;
+        if(!decode(encode({{"settings.ini",ini},{"capture-styles.txt",style}}),round)||round.value("capture-styles.txt")!=style||
+           valid("capture-styles.txt",style.left(12))||valid("capture-styles.txt",style+"bad"))return false;
+    }
+    if(valid("capture-styles.txt","1\n")||valid("capture-styles.txt","4"+style.mid(1)))return false;
+    Files files{{"capture-styles.txt",style},{"settings.ini",ini},{name,"old"},{"organizer.json",R"({"schema":1,"groups":[{"id":"docs"}],"entries":[]})"}};
     if(!apply(root,files)||!save(dir.filePath("clipboard.dat"),"private"))return false;
     auto file=dir.filePath("pending-restore.lbbackup");Files decoded;
     if(!snapshot(root,file)||!decode(read(file,MaxEncoded),decoded)||decoded!=files)return false;

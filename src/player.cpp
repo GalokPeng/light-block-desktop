@@ -1,4 +1,6 @@
 #include "lb.h"
+#include "preferences.hpp"
+#include "performance.hpp"
 #include "static_wallpaper.hpp"
 
 namespace {
@@ -135,11 +137,12 @@ void tick(Player &p,ULONGLONG now) {
     if(!p.process && p.pending && !quitting && !(&p==&g_app.wallpaper&&lb::static_wallpaper::busy()) && !launch_child(p)) { p.pending=FALSE;set_status(L"播放进程启动失败，请查看日志",L"Player could not start. See the log."); }
 }
 }
+bool lb::performance::preview_uses_qt() noexcept { return qt_preview; }
 void player_request(const wchar_t *path,BOOL desktop) {
     if(g_app.close_requested) return;
     if(desktop&&deletion_restoring) {set_status(L"正在恢复系统壁纸以安全删除，完成后请再应用",L"Restoring the system wallpaper for safe deletion. Apply again once it finishes.");return;}
     if(path&&!deleting_path.empty()&&!_wcsicmp(path,deleting_path.c_str())&&!deletion_failed) {set_status(L"正在释放这张壁纸，完成后即可删除",L"Releasing this wallpaper before deleting it.");return;}
-    if(desktop) restore_pending=false;
+    if(desktop){lb::prefs::manual_wallpaper();restore_pending=false;}
     last_desktop=desktop!=FALSE;auto &state=desktop?g_app.wallpaper:g_app.player;
     g_app.paused=state.paused;g_app.muted=state.muted;
     if(path&&state.ready&&!state.closing&&!state.pending&&!state.embed&&!_wcsicmp(path,state.pending_path)) return;

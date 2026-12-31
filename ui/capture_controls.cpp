@@ -414,6 +414,7 @@ class CaptureTools final:public QWidget {
             if(g==5){
                 add(9,"M");add(10,"");
                 menu->addAction(icon("smart"),t("智能打码\tShift+[","Auto redact\tShift+["),this,[this]{send(CaptureOcr,1);});
+                menu->addAction(icon("copy"),t("隐私复制 · 检查成品…","Private copy · Review…"),this,[this]{send(CapturePrivacyCopy);});
             }
         }
     }
@@ -704,6 +705,8 @@ public:
         saveMenu_=dropdown(out,t("保存格式与质量","Save format and quality"),files);
         action(out,"cancel",t("关闭 · Esc","Close · Esc"),CaptureClose);
         copy_=action(out,"copy",t("复制 · Ctrl+C","Copy · Ctrl+C"),CaptureCopy);copy_->setObjectName("confirmCapture");
+        copy_->setToolTip(t("复制 · Ctrl+C   隐私复制 · Ctrl+Shift+C","Copy · Ctrl+C   Review · Ctrl+Shift+C"));
+        new QShortcut(QKeySequence("Ctrl+Shift+C"),this,[this]{send(CapturePrivacyCopy);});
         actions->addWidget(outputs_);bars_->addWidget(actions_);
         outputStrip_=strip();bars_->addWidget(outputStrip_);outputStrip_->hide();
         crop_bar_=strip();auto cropActions=capture_ui::row(crop_bar_);cropActions->addWidget(new QLabel(t("拖动边框调整裁剪区域","Drag the edges to crop")));auto acceptCrop=action(cropActions,"done",t("确认裁剪 · Enter","Apply crop · Enter"),CaptureCropApply);acceptCrop->setObjectName("applyImageCrop");auto cancelCrop=action(cropActions,"cancel",t("取消裁剪 · Esc","Cancel crop · Esc"),CaptureCropCancel);cancelCrop->setObjectName("cancelImageCrop");bars_->addWidget(crop_bar_);
@@ -1150,7 +1153,12 @@ void fixture_callback(uintptr_t,int command,int value,wchar_t const*,UiWatermark
     else if(command==CaptureCropApply||command==CaptureCropCancel)f.state.cropping=0;
     if(command!=CaptureClose)update(f.id,&f.state);
 }
+#include "privacy_review.inc"
 int tests(wchar_t const* directory){
+    PrivacyCanvas review;review.source=QImage(400,1200,QImage::Format_RGB32);
+    review.resize(100,300);review.first=review.pixel({5,25});review.tip=review.pixel({99,299});
+    if(review.first!=QPoint(20,100)||review.tip!=QPoint(396,1196)||!review.box().contains(review.first))return 0;
+    review.masks.append(review.box());review.undo();if(!review.masks.isEmpty())return 0;
     QString dir=ui::s(directory);QDir().mkpath(dir);Fixture fixture;auto& s=fixture.state;s.mode=1;s.tool=1;s.watermark={0,30,0,0xffffff,0,L"Microsoft YaHei UI",L""};s.tips=2;s.zoom=2;s.color=0x6868ff;s.width=4;s.font_size=24;s.number=1;s.block_size=14;s.can_undo=1;s.left=100;s.top=100;s.right=1000;s.bottom=540;wcscpy_s(s.font,L"Microsoft YaHei UI");
     QScopedValueRollback<Fixture*> test_scope(active_fixture,&fixture);fixture.id=create(0,fixture_callback,&s);auto id=fixture.id;bool ok=id!=0;auto p=instances[id];if(!p)return false;
     auto click_tool=[&](char const* property,int number,int expected) {
@@ -1271,4 +1279,4 @@ int tests(wchar_t const* directory){
     QJsonObject result{{"passed",ok},{"steady_toolbar",steady},{"motion_details",motionDetails},{"path_toolbar",nodes},{"text_effects",effects},{"style_commands",extra},{"shift_tools",keys},{"wide_screen",wide},{"single_bottom_toolbar",bottom},{"watermark_inline_and_8_positions",inlineMark},{"narrow_624_toolbar",inlineMark},{"pin_context_dark_menu_actions",pin_context},{"pin_popup_native_owner",menu_fixture_owner},{"pin_menu_nonempty_render",menu_fixture_rendered},{"pin_menu_native_to_logical_negative_mixed_dpi",menu_coordinates},{"image_crop_apply_cancel_enter_escape",image_crop},{"number_1_to_9999",numbers},{"compact_number_popup",compact},{"number_type_enter_escape",number_keys},{"underline_keeps_editor_style",underline},{"noneditable_choices",ok},{"parameter_panels",10},{"eraser_size_menu",eraser_controls},{"mosaic_modes_radius_brush_size",mosaic_controls},{"reselect_eraser_24_cycles",interactions},{"toolbar_right_click",interactions},{"native_owner_main_toolbar_survives_eraser",native_alive},{"native_hide_same_geometry_recovers",native_recovered},{"native_text_owner_alive",native_text},{"native_details",native_details},{"effective_dpr",qApp->primaryScreen()->devicePixelRatio()},{"python_runtime",false}};QSaveFile f(dir+"/capture-ui-checks.json");if(!f.open(QIODevice::WriteOnly))return false;auto bytes=QJsonDocument(result).toJson();return f.write(bytes)==bytes.size()&&f.commit()&&ok;
 }
 }
-extern "C" __declspec(dllexport) UiCaptureExports const* LightBlockCaptureUiExports(){static UiCaptureExports api{LB_CAPTURE_UI_ABI,sizeof(UiCaptureExports),create,update,destroy,owns,tests,shift_tool,pin_menu};return &api;}
+extern "C" __declspec(dllexport) UiCaptureExports const* LightBlockCaptureUiExports(){static UiCaptureExports api{LB_CAPTURE_UI_ABI,sizeof(UiCaptureExports),create,update,destroy,owns,tests,shift_tool,pin_menu,review_copy};return &api;}

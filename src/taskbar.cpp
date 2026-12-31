@@ -5,6 +5,7 @@
 #include "desktop_layer.hpp"
 #include <sddl.h>
 #include <fstream>
+#include <deque>
 #include <filesystem>
 #include <unordered_map>
 
@@ -12,6 +13,16 @@ namespace lb::taskbar {
 namespace {
 constexpr CLSID layout_id{0x8a34b1e2,0xc95d,0x49e6,{0x91,0xe7,0x0f,0x38,0x21,0xbe,0xb5,0x6d}};
 constexpr wchar_t channel_base[]=L"Local\\LightBlockNative.TaskbarLayout.v1.";
+enum Reason { shellMissing=1,shellRestored,layoutRepair,layoutTimeout,manual,restored,failed,retired,started };
+struct Trace {
+    struct Event{SYSTEMTIME when;Reason reason;DWORD code;unsigned screen;};
+    std::deque<Event> rows;
+    void push(Reason reason,DWORD code=0,unsigned screen=0){
+        if(!rows.empty()&&rows.front().reason==reason&&rows.front().screen==screen&&rows.front().code==code)return;
+        SYSTEMTIME t{};GetLocalTime(&t);rows.push_front({t,reason,code,screen});
+        if(rows.size()>20)rows.pop_back();
+    }
+} trace;
 struct Client {
     unique_handle process,mapping;
     Control *control{};
@@ -299,6 +310,24 @@ bool start_recovery() {
     CloseHandle(process.hThread);client.process.reset(process.hProcess);client.stopping=true;client.recovering=true;client.recovery_failed=false;client.stop_started=GetTickCount64();if(g_app.window) SetTimer(g_app.window,16,250,nullptr);return true;
 }
 }
+int events(int clear,wchar_t* text,unsigned length){
+    if(clear)trace.rows.clear();
+    if(!text||!length)return 0;
+    text[0]=0;
+    const wchar_t* labels[]={L"",tr(L"资源管理器 · 等待任务栏重建",L"Waiting for Explorer"),
+        tr(L"资源管理器 · 任务栏已恢复",L"Explorer taskbar ready"),tr(L"任务栏布局 · 已重新校准",L"Layout repaired"),
+        tr(L"布局异常 · 正在回退",L"Layout failed · falling back"),tr(L"手动恢复 · 开始",L"Manual restore started"),
+        tr(L"系统任务栏 · 已恢复",L"System taskbar restored"),tr(L"任务栏 · 恢复未完成",L"Recovery incomplete"),
+        tr(L"美化组件 · 意外退出",L"Helper exited"),tr(L"自动恢复 · 开始",L"Recovery started")};
+    for(const auto& row:trace.rows){
+        wchar_t line[200],screen[28]{},error[28]{};
+        if(row.screen)StringCchPrintfW(screen,28,tr(L"屏幕 %u   ",L"Screen %u   "),row.screen);
+        if(row.code)StringCchPrintfW(error,28,L"  (%lu)",row.code);
+        StringCchPrintfW(line,200,L"%02d:%02d:%02d   %s%s%s\r\n",int(row.when.wHour),int(row.when.wMinute),int(row.when.wSecond),screen,labels[row.reason],error);
+        if(FAILED(StringCchCatW(text,length,line)))break;
+    }
+    return int(trace.rows.size());
+}
 void configure() {
     if(!g_app.settings.taskbar_enabled) { shutdown();return; }
     // A retiring helper owns restoration until it exits. Re-enabling queues a
@@ -329,12 +358,13 @@ int restore_status(){
 }
 void retry_restore(){
     if(g_app.close_requested||client.recovering)return;
+    trace.push(manual);
     auto old=g_app.settings.taskbar_enabled;g_app.settings.taskbar_enabled=0;
-    if(!save_config()){g_app.settings.taskbar_enabled=old;last_failure=ERROR_WRITE_FAULT;return;}
+    if(!save_config()){g_app.settings.taskbar_enabled=old;last_failure=ERROR_WRITE_FAULT;trace.push(failed,last_failure);return;}
     client.recovery_failed=false;last_failure=0;
     if(shutdown()){
         if(client.recovery_failed)set_status(L"任务栏恢复失败，请在诊断中心查看原因",L"Recovery failed. See Diagnostics for details.");
-        else set_status(L"已恢复系统任务栏",L"System taskbar restored.");
+        else {trace.push(restored);set_status(L"已恢复系统任务栏",L"System taskbar restored.");}
     }
     else set_status(L"正在恢复系统任务栏…",L"Restoring the system taskbar…");
 }
@@ -429,6 +459,9 @@ bool fullscreen_tests(){
     return rect.bottom==area.after.bottom;
 }
 bool transition_tests() {
+    Trace local;
+    for(int i=0;i<26;++i){local.push(layoutRepair,i,2);local.push(layoutRepair,i,2);}
+    if(local.rows.size()!=20||local.rows.back().code!=6||local.rows.front().code!=25)return false;
     if(client.process||client.control||client.mapping) return false;
     auto wanted=g_app.settings.taskbar_enabled;bool prior=client.stopping;Control control{};
     scope_exit restore([&]{client.process.reset();client.control=nullptr;client.stopping=prior;g_app.settings.taskbar_enabled=wanted;});
@@ -472,22 +505,27 @@ bool shutdown() {
     // settings toggle when the application itself is not exiting.
     if(client.process) { tick();if(client.process) return false; }
     if(!client.recovery_failed&&(recovery_pending()||layout_pending())) {
-        if(start_recovery()) return false;
-        last_failure=ERROR_OPEN_FAILED;client.recovery_failed=true;log_line(L"Taskbar recovery launch failed; receipt retained for next startup");
+        if(start_recovery()){trace.push(started);return false;}
+        last_failure=ERROR_OPEN_FAILED;trace.push(failed,last_failure);client.recovery_failed=true;log_line(L"Taskbar recovery launch failed; receipt retained for next startup");
     }
     return true;
 }
 void tick() {
+    if(client.control){
+        unsigned notice=unsigned(InterlockedExchange(&client.control->notice,0));
+        if((notice&255)>=shellMissing&&(notice&255)<=layoutTimeout)trace.push(Reason(notice&255),0,notice>>8);
+    }
     if(client.process&&client.stopping&&client.stop_started&&WaitForSingleObject(client.process.get(),0)==WAIT_TIMEOUT&&GetTickCount64()-client.stop_started>8000) {log_line(L"Taskbar helper shutdown timed out; using durable recovery receipt");TerminateProcess(client.process.get(),ERROR_TIMEOUT);}
     if(!client.process || WaitForSingleObject(client.process.get(),0)==WAIT_OBJECT_0) {
         DWORD code=0;if(client.process) GetExitCodeProcess(client.process.get(),&code);client.process.reset();KillTimer(g_app.window,16);
         bool retiring=std::exchange(client.stopping,false);
-        if(code)last_failure=code;
+        if(code){last_failure=code;trace.push(retiring?failed:retired,code);}
+        else if(retiring&&!recovery_pending()&&!layout_pending()){trace.push(restored);last_failure=0;}
         bool recovering=std::exchange(client.recovering,false);
-        if(recovering&&(code||recovery_pending()||layout_pending())) {client.recovery_failed=true;g_app.settings.taskbar_enabled=0;save_config();set_status(L"任务栏恢复暂未完成，恢复记录已保留，请在故障诊断中心重试",L"Taskbar recovery is pending. Its recovery record is preserved. Retry in Diagnostics.");return;}
+        if(recovering&&(code||recovery_pending()||layout_pending())) {trace.push(failed,code?code:ERROR_RETRY);client.recovery_failed=true;g_app.settings.taskbar_enabled=0;save_config();set_status(L"任务栏恢复暂未完成，恢复记录已保留，请在故障诊断中心重试",L"Taskbar recovery is pending. Its recovery record is preserved. Retry in Diagnostics.");return;}
         // A successful cleanup must not relaunch a failing helper indefinitely.
         if(code&&!retiring&&!recovering&&g_app.settings.taskbar_enabled){g_app.settings.taskbar_enabled=0;save_config();}
-        if(!recovering&&!client.recovery_failed&&(recovery_pending()||layout_pending())) {if(start_recovery()) {set_status(L"正在检查并恢复系统任务栏…",L"Checking and restoring the Windows taskbar…");return;}}
+        if(!recovering&&!client.recovery_failed&&(recovery_pending()||layout_pending())) {if(start_recovery()) {trace.push(started);set_status(L"正在检查并恢复系统任务栏…",L"Checking and restoring the Windows taskbar…");return;}}
         if(code&&!retiring) { set_status(code==ERROR_BUSY?L"另一个轻块版本正在管理任务栏，请先关闭其任务栏美化":L"任务栏组件未能完成初始化，已停止美化",code==ERROR_BUSY?L"Another Light Block version owns the taskbar. Disable its styling first.":L"Taskbar initialization failed. Styling has been stopped."); }
         else if(!g_app.close_requested&&g_app.settings.taskbar_enabled) configure();
         else if(!g_app.close_requested&&retiring&&!code)set_status(L"已恢复系统任务栏",L"System taskbar restored.");
@@ -508,17 +546,30 @@ int helper_main(int argc,wchar_t **argv) {
     FILETIME created{},exit{},kernel{},user{};if(!GetProcessTimes(parent.get(),&created,&exit,&kernel,&user) || control->parent_created!=((ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime)) return ERROR_INVALID_PARAMETER;
     com_apartment apartment(COINIT_APARTMENTTHREADED);if(FAILED(apartment.result())) return ERROR_NOT_SUPPORTED;
     AppPolicy policy;LayoutSession session;Visibility visibility;ShellEpoch epoch;LayoutStatus last_layout{};LayoutHeartbeat beat;
+    bool missing=false;LONG repairs=-1;
+    auto report=[control](Reason r,HWND bar){
+        unsigned display=0;MONITORINFOEXW info{};info.cbSize=sizeof info;
+        if(bar&&GetMonitorInfoW(MonitorFromWindow(bar,MONITOR_DEFAULTTONULL),&info)){
+            auto pos=wcslen(info.szDevice);while(pos&&iswdigit(info.szDevice[pos-1]))--pos;
+            display=wcstoul(info.szDevice+pos,nullptr,10);
+        }
+        InterlockedExchange(&control->notice,LONG((display<<8)|unsigned(r)));
+    };
     while(WaitForSingleObject(parent.get(),120)==WAIT_TIMEOUT && InterlockedCompareExchange(&control->enabled,0,0)) {
         MSG message;while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) { TranslateMessage(&message);DispatchMessageW(&message); }
         LONG before=InterlockedCompareExchange(&control->sequence,0,0);if(before&1) continue;Control wanted=*control;MemoryBarrier();if(before!=InterlockedCompareExchange(&control->sequence,0,0)) continue;
         HWND bar=FindWindowW(L"Shell_TrayWnd",nullptr);auto now_awake=awake_ms();epoch.observe(bar,window_pid(bar),now_awake);if(!bar){
+            if(!missing)report(shellMissing,nullptr);missing=true;repairs=-1;
             if(visibility.bar)visibility.restore();
             last_layout={};continue;
         }
         if(!session.same(bar)) { visibility.restore();last_layout={};beat={};HRESULT result=session.initialize(bar);if(FAILED(result)) { if(epoch.expired(awake_ms(),12000)) { log_line(L"taskbar attach failed 0x%08lX",DWORD(result));return ERROR_NOT_SUPPORTED; }continue; } }
         session.appearance(wanted);LayoutStatus status{};
-        if(session.status(status)&&usable_layout(status)&&beat.fresh(status.sequence,now_awake)) {epoch.healthy(now_awake);last_layout=status;}
-        else {if(status.state==3||status.state==4) {log_line(L"taskbar layout stopped, state=%ld error=%ld",status.state,status.error);return ERROR_NOT_SUPPORTED;}if(epoch.expired(now_awake,15000)) {log_line(L"taskbar layout status timed out");return ERROR_TIMEOUT;}}
+        if(session.status(status)&&usable_layout(status)&&beat.fresh(status.sequence,now_awake)) {epoch.healthy(now_awake);last_layout=status;
+            if(missing)report(shellRestored,bar);
+            else if(repairs>=0&&status.repairs>repairs)report(layoutRepair,bar);
+            repairs=status.repairs;missing=false;}
+        else {if(status.state==3||status.state==4) {report(layoutTimeout,bar);log_line(L"taskbar layout stopped, state=%ld error=%ld",status.state,status.error);return ERROR_NOT_SUPPORTED;}if(epoch.expired(now_awake,15000)) {log_line(L"taskbar layout status timed out");return ERROR_TIMEOUT;}}
         // Layout reconstruction may briefly stop publishing geometry. Continue
         // visibility checks using the last layout instead of freezing hidden state.
         if(!wanted.expand_work_area||!last_layout.state||epoch.expired(now_awake,1500)) {

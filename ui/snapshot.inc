@@ -1,4 +1,5 @@
 bool snapshots(QString const& directory) {
+    if(!QDir().mkpath(directory)||!shortcut_check::tests(directory))return false;
     // Hidden QWidget::render temporarily exposes descendants, but does not run
     // their normal show/layout lifecycle. Realize the fixture offscreen so
     // expanded forms contribute their actual minimum heights to QScrollArea.
@@ -312,10 +313,23 @@ bool snapshots(QString const& directory) {
         for(auto key:original.keys())relink&=moved[key].toString()==next;
         report["album_relink"]=relink;ok=relink&&ok;
         bool scoped=true;
+        // Count calls at the ABI boundary without instrumenting production timers.
+        static int reads;static decltype(api.setting) readSetting;
+        readSetting=api.setting;
+        api.setting=[](int id,UiSetting* value){++reads;return readSetting(id,value);};
+        QJsonArray readsByPage;bool limited=true;
         for(int page:{1,2,3,4,5,0}){
-            navigate(page);update_context();
+            navigate(page);update_context();reads=0;
+            refresh_state();
+            readsByPage.append(reads);
+            if(page==5)limited&=reads==0;
+            if(page==0)limited&=reads>=2;
             if(page&&status_->text().contains("选择壁纸"))scoped&=status_->isHidden();
         }
+        api.setting=readSetting;
+        report["settings_reads_by_page_123450"]=readsByPage;
+        report["skip_hidden_settings"]=limited;
+        ok=ok&&limited;
         auto prior=selected_;
         for(int n=0;n<items_.size();++n){
             selected_=n;update_context();scoped&=(monitor_->isHidden()==(items_[n].kind==0));

@@ -100,7 +100,12 @@ class NoteEdit final:public QTextEdit{
     }
     void contextMenuEvent(QContextMenuEvent* e)override{
         auto path=pictureAt(e->pos());
-        if(!path.isEmpty()&&photoAction){photoAction(path,true);return;}
+        if(!path.isEmpty()&&photoAction){
+            auto point=e->pos()+QPoint(horizontalScrollBar()->value(),verticalScrollBar()->value());
+            setProperty("photoHit",document()->documentLayout()->hitTest(point,Qt::ExactHit));
+            QPointer<NoteEdit> guard(this);photoAction(path,true);
+            if(guard)setProperty("photoHit",QVariant());return;
+        }
         QTextEdit::contextMenuEvent(e);
     }
 public:
@@ -384,6 +389,13 @@ void NoteEdit::attach(QImage img,QTextCursor anchor){
     });
     task->setFuture(QtConcurrent::run(storeImage,key,img,notesRoot(),id));
 }
+// Remove exactly one selected occurrence; its resource stays available for undo and revisions.
+bool detachPhoto(QTextDocument* doc,int pos,QString const& path){
+    if(pos<0||pos>=doc->characterCount()-1||doc->characterAt(pos)!=QChar::ObjectReplacementCharacter)return false;
+    QTextCursor c(doc);c.setPosition(pos);c.setPosition(pos+1,QTextCursor::KeepAnchor);
+    if(c.charFormat().toImageFormat().name()!=imageUri(imageId(path)))return false;
+    c.removeSelectedText();return true;
+}
 // Context actions follow the image under the pointer. There is no second image strip.
 class Gallery:public QObject{
     NoteEdit* editor_;QString file_;QStringList files_;int pos_{};bool recognizing_{};
@@ -397,17 +409,25 @@ public:
     explicit Gallery(NoteEdit* editor,QWidget* parent):QObject(parent),editor_(editor){
         preview_=new QAction(ui::tr("查看原图","View original"),this);
         ocr_=new QAction(ui::tr("提取文字到正文","Extract text locally"),this);ocr_->setObjectName("noteOCR");
-        remove_=new QAction(ui::tr("移除图片…","Remove image…"),this);
+        remove_=new QAction(ui::tr("将附图移到回收站…","Move attachment to Recycle Bin…"),this);
         editor->photoAction=[this](QString path,bool menu){
             int i=files_.indexOf(path);if(i<0)return;pos_=i;
             if(!menu){preview_->trigger();return;}
-            QMenu options;options.addAction(preview_);options.addAction(ocr_);options.addSeparator();options.addAction(remove_);
+            QMenu options;options.addAction(preview_);options.addAction(ocr_);options.addSeparator();
+            const auto hit=editor_->property("photoHit");
+            if(hit.isValid()&&!editor_->isReadOnly()){
+                auto doc=QPointer<QTextDocument>(editor_->document());
+                options.addAction(ui::tr("仅从正文移除这一处","Remove this occurrence"),this,[this,doc,hit,path]{
+                    if(doc&&doc==editor_->document()&&!editor_->isReadOnly())detachPhoto(doc,hit.toInt(),path);
+                });
+            }
+            options.addAction(remove_);
             options.exec(QCursor::pos());
         };
         connect(remove_,&QAction::triggered,this,[this]{
             if(files_.isEmpty()||editor_->isReadOnly())return;
             auto path=files_[pos_];QPointer<Gallery> self(this);
-            if(QMessageBox::question(editor_,ui::tr("移除图片","Remove image"),ui::tr("将这张图片移到 Windows 回收站？","Move this image to the Windows Recycle Bin?"),QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes||!self||!files_.contains(path))return;
+            if(QMessageBox::question(editor_,ui::tr("移除图片","Remove image"),ui::tr("将移除本便签中的所有引用，并把原图移到 Windows 回收站。撤销和历史版本无法找回原图，需从系统回收站还原。继续吗？","Remove every occurrence and move the file to the Windows Recycle Bin? Undo and versions cannot restore the file. Restore it from the Recycle Bin if needed."),QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes||!self||!files_.contains(path))return;
             if(QFile::moveToTrash(path)){
                 auto d=editor_->document();QTextCursor c(d);c.beginEditBlock();
                 for(int at=d->characterCount()-2;at>=0;--at){
@@ -415,7 +435,11 @@ public:
                     c.setPosition(at);c.setPosition(at+1,QTextCursor::KeepAnchor);
                     if(c.charFormat().toImageFormat().name()==imageUri(imageId(path)))c.removeSelectedText();
                 }
-                c.endEditBlock();imagesChanged(file_);
+                c.endEditBlock();
+                QImage placeholder(204,60,QImage::Format_RGB32);placeholder.fill(QColor("#495567"));
+                {QPainter p(&placeholder);p.setPen(Qt::white);p.drawText(placeholder.rect(),Qt::AlignCenter,ui::tr("图片已移除 · 请检查回收站","Removed · Check Recycle Bin"));}
+                d->addResource(QTextDocument::ImageResource,QUrl(imageUri(imageId(path))),placeholder);
+                imagesChanged(file_);
             }else if(editor_->message)editor_->message(ui::tr("无法移至回收站，已保留原图","Image retained. Could not move to Recycle Bin."));
         });
         connect(preview_,&QAction::triggered,this,[this]{

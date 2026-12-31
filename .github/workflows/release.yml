@@ -214,3 +214,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python tools/publish_feed.py
+      - name: Verify both update sites and public manifest without fetching Setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/verify_update_feed.py

@@ -1,3 +1,17 @@
+# v2.4.3 · 收纳层级、便签迁移与隐私复制 / Organizer, note transfer and privacy review
+
+- 展开或移动收纳盒时，重叠的置顶便签会暂时让位。收起或移开后便签恢复置顶，定时置顶不受影响。优化收纳动画，减少主窗口空闲刷新。
+- 右键收纳图标可只读检查快捷方式目标。故障诊断中心新增本次运行的任务栏恢复记录。
+- 支持将图文便签导出为 .lbnotes，导入前可预览，导入后创建新便签。可单独移除正文中的一处图片引用并保留原图。
+- 修复截屏样式与备份的兼容问题，统一便签正文容量检查，改进备份文件计数和异常提示。
+- 截屏或编辑贴图时按 Ctrl+Shift+C，可检查并遮挡敏感内容后再复制。录屏时按 Ctrl+Shift+M 添加时间标记，回看时可跳转、改名或删除。
+- 改善离线磁盘上的昼夜轮播重试和壁纸下载队列恢复。完善版本清单核验及性能测试采样。
+- Overlapping pinned notes yield to the expanded organizer and return when it closes or moves away. Organizer animations reuse more of the previous frame, and idle pages refresh less often.
+- Inspect shortcut targets without launching them and review recent taskbar recovery events in Diagnostics.
+- Transfer notes and images in .lbnotes files, preview imports and remove individual image references without deleting the original. Backup and restore now apply consistent limits and recognize saved screenshot styles.
+- Press Ctrl+Shift+C to review and mask a screenshot before copying. Press Ctrl+Shift+M during recording to add markers you can revisit, rename or remove.
+- Improved wallpaper retries on disconnected drives, download queue recovery, update manifest verification and performance sampling.
+
 # v2.4.2 · 独立更新清单 / Separate update manifest
 
 - 官网和轻块桌面改为读取独立的 latest.json，检查更新时不再访问安装包或下载校验文件。

@@ -266,6 +266,22 @@ inline void diagnostics(QWidget* parent){
         outcome->setText(result<0?tr("恢复中…","Restoring…"):result?QString("%1 · %2").arg(result).arg(s(reason).trimmed()):tr("未发现恢复异常","No recovery error"));
     };
     sync();QTimer poll;QObject::connect(&poll,&QTimer::timeout,&dialog,sync);poll.start(800);
+    auto events=button(tr("任务栏恢复记录…","Taskbar recovery history…"),[&]{
+        QDialog log(&dialog);log.resize(510,380);log.setWindowTitle(tr("任务栏恢复记录","Taskbar recovery history"));
+        QVBoxLayout box(&log);QPlainTextEdit text;text.setReadOnly(true);
+        auto refresh=[&](int clear){
+            wchar_t data[4096]{};
+            auto n=ext->taskbar_events(clear,data,4096);
+            text.setPlainText(n?s(data):tr("本次运行暂无恢复记录。","No recovery events in this session."));
+        };
+        refresh(0);box.addWidget(label(tr("仅保留本次运行最近 20 次变化，不写入磁盘。","Last 20 changes in this session only.")));
+        box.addWidget(&text);
+        auto line=new QHBoxLayout;box.addLayout(line);
+        line->addWidget(button(tr("刷新","Refresh"),[&]{refresh(0);}));
+        line->addWidget(button(tr("清空记录","Clear history"),[&]{refresh(1);}));
+        line->addWidget(button(tr("返回诊断","Back"),[&]{log.accept();}));log.exec();
+    });
+    grid->addRow(events);
     grid->addRow(tr("最近的异常","Recent issue"),label(reason,"muted",true));
     v->addStretch();tip(v,tr("报告仅含上方状态、错误码和显示器数量，不含原始日志、设备名、文件路径、截图或剪贴板内容。","Only status, codes and screen count are exported. No raw logs, device names, paths, captures or clipboard content."));
     v->addWidget(button(tr("导出脱敏报告…","Export sanitized report…"),[&,report]{

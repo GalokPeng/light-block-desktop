@@ -48,9 +48,9 @@ template<class Snapshot> bool transfer(Snapshot& v,bool reading,bool recovery=fa
         std::ifstream f(file,std::ios::binary|std::ios::ate);if(!f||f.tellg()<0||f.tellg()>std::streamoff(budget))return false;
         d.bytes.resize(size_t(f.tellg()));f.seekg(0);if(!f.read(d.bytes.data(),std::streamsize(d.bytes.size())))return false;
     }
-    DWORD magic=0x3344424c;d.field(magic);
-    if(magic!=0x3144424c&&magic!=0x3244424c&&magic!=0x3344424c)return false;
-    d.extended=magic!=0x3144424c;d.effects=magic==0x3344424c;
+    DWORD magic=v.markers.empty()?0x3344424c:0x3444424c;d.field(magic);
+    if(magic!=0x3144424c&&magic!=0x3244424c&&magic!=0x3344424c&&magic!=0x3444424c)return false;
+    d.extended=magic!=0x3144424c;d.effects=magic>=0x3344424c;
     for(DWORD expected:{attr.nFileSizeLow,attr.nFileSizeHigh,attr.ftLastWriteTime.dwLowDateTime,attr.ftLastWriteTime.dwHighDateTime, DWORD(v.source_width),DWORD(v.source_height)}){
         auto n=expected;d.field(n);if(n!=expected)return false;
     }
@@ -68,6 +68,16 @@ template<class Snapshot> bool transfer(Snapshot& v,bool reading,bool recovery=fa
        ((c.right||c.bottom||c.left||c.top)&&(c.right<=c.left||c.bottom<=c.top)))return false;
     d.bounded(v.choice_format,0,2);d.bounded(v.choice_resolution,0,3);d.bounded(v.choice_fps,0,5);d.bounded(v.choice_quality,0,2);d.flag(v.choice_gif_fast);
     int count=int(v.annotations.size());d.bounded(count,0,4096);if(reading)v.annotations.resize(count);for(auto& a:v.annotations)d.mark(a);
+    if(reading)v.markers.clear();
+    if(magic==0x3444424c){
+        int count=int(v.markers.size());d.bounded(count,0,LB_MARKERS);if(reading)v.markers.resize(count);
+        int64_t prev=-1;
+        for(auto& m:v.markers){
+            d.field(m.ms);d.string(m.title,31);
+            if(m.ms<=prev||m.ms>86400000||m.title.find(L'\0')!=std::wstring::npos)return false;
+            prev=m.ms;
+        }
+    }
     if(reading)return d.at==d.bytes.size();
     auto tmp=file;tmp+=L".tmp";
     unique_handle handle(CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));if(!handle)return false;

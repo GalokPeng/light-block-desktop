@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <wchar.h>
 // Plain values only: Qt/GCC and the native engine use independent C++ runtimes.
-enum { LB_CAPTURE_UI_ABI=8 };
+enum { LB_CAPTURE_UI_ABI=9 };
 enum UiCaptureCommand {
     CaptureSelectTool=1,CaptureUndo,CaptureRedo,CapturePin,CaptureSave,CaptureCopy,
     CaptureClose,CaptureRecord,CaptureLongshot,CaptureReset,CaptureFull,CaptureSmart,CaptureOcr,
@@ -13,7 +13,7 @@ enum UiCaptureCommand {
     CaptureMultiply,CaptureOutline,CaptureBackground,CaptureEraseMode,CaptureClear,
     CaptureSolidMask,CaptureMagnifier,CaptureZoom,
     CaptureOutlineWidth,CaptureOutlineColor,CaptureBackColor,CaptureBackOpacity,CaptureBackRadius,CaptureBackPadding,
-    CaptureEndPath,CaptureCancelPath,CaptureStepBack,CaptureLineTool,CaptureStyleDrag,CaptureNote
+    CaptureEndPath,CaptureCancelPath,CaptureStepBack,CaptureLineTool,CaptureStyleDrag,CaptureNote,CapturePrivacyCopy
 };
 // Same physical shortcuts in the session and toolbar. No global registration.
 struct CaptureKey { int key,tool; const wchar_t *zh,*en; };
@@ -42,6 +42,7 @@ struct UiCaptureState {
     int numbering,path,tips,marker,multiply,outline,background,box_erase,solid_mask,zoom;
 };
 using UiCaptureCallback=void (*)(uintptr_t owner,int command,int value,wchar_t const* text,UiWatermark const* watermark);
+struct UiPrivacyBox { int x,y,w,h; };
 struct UiCaptureExports {
     uint32_t version,size;
     uintptr_t (*create)(uintptr_t owner,UiCaptureCallback,UiCaptureState const*);
@@ -51,5 +52,6 @@ struct UiCaptureExports {
     int (*tests)(wchar_t const* directory);
     int (*shift_tool)(uintptr_t handle,int key);
     int (*pin_menu)(uintptr_t owner,int flags,int physical_x,int physical_y);
+    int (*review_copy)(uintptr_t bitmap,int english,UiPrivacyBox*,int capacity);
 };
 using GetCaptureUiExports=UiCaptureExports const* (*)();

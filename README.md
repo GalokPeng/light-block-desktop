@@ -4,7 +4,7 @@
 <p align="center"><a href="https://github.com/GalokPeng/light-block-desktop/releases"><strong>下载最新安装包</strong></a> · <a href="#功能展示">功能展示</a> · <a href="https://light-block-desktop.vercel.app/?lang=zh">产品官网</a> · <a href="README.en.md">English</a> · <a href="https://light-block-desktop.vercel.app/guide/">使用教程</a> · <a href="CHANGES.md">更新日志</a></p>
 
 
-**v2.4.2 正式版。** 官网与客户端检查更新时只读取版本清单。主动下载或更新时才会获取安装包，客户端在安装前会验证文件大小和 SHA-256。
+**v2.4.3 正式版。** 展开收纳盒时，挡住它的置顶便签会暂时让位。新增图文便签迁移、截屏隐私复制、录屏时间标记和快捷方式检查。
 
 ## 下载与安装
 

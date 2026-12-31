@@ -11,8 +11,9 @@ static_assert(sizeof(LayoutStatus)==104);
 struct Control {
     LONG sequence,enabled,color,opacity,radius;
     ULONGLONG parent_created;
-    LONG expand_work_area,auto_hide;
+    LONG expand_work_area,auto_hide,notice;
 };
+int events(int clear,wchar_t*,unsigned);
 void configure();
 void retry_restore();
 int restore_status();

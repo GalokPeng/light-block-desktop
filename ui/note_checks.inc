@@ -102,6 +102,47 @@
     auto docPos=edit->document()->findBlock(split);
     auto rect=edit->document()->documentLayout()->blockBoundingRect(docPos);
     report["inline_image_hit"]=edit->document()->documentLayout()->imageAt(rect.topLeft()+QPointF(12,12)).startsWith("lbnote:/");
+    {
+        QTemporaryDir dest;
+        auto b=portable_notes::build({photoTest},fixture_notes_root);
+        auto pack=dest.filePath("迁移包.lbnotes"),target=dest.filePath("isolated");
+        bool ok=b.valid&&b.pictures==1&&portable_notes::publish(b,pack,fixture_notes_root);
+        auto copy=portable_notes::inspect(pack,target,{});
+        ok=ok&&copy.valid&&portable_notes::commit(copy);
+        if(ok){
+            auto imported=copy.files.back().second;
+            ok=read(imported)==read(photoTest)&&images(imported).size()==1&&
+               !boundedImage(images(imported).first(),100).isNull()&&loadObject(imported+".rich")==loadObject(photoTest+".rich");
+        }
+        // A collision after attachments have moved must roll back the partial import.
+        auto retry=portable_notes::inspect(pack,target,QSet<QString>{b.titles.value(0)});
+        if(!retry.valid||retry.duplicates!=1||retry.files.isEmpty())ok=false;
+        else{
+            auto occupied=retry.files.back().second;
+            ok=ok&&write(occupied,"keep")&&!portable_notes::commit(retry)&&read(occupied)=="keep";
+            for(const auto& pair:retry.files)if(pair.second!=occupied&&QFileInfo::exists(pair.second))ok=false;
+        }
+        report["portable_collision_rollback"]=ok;
+        QFile brokenPack(pack);if(brokenPack.open(QIODevice::Append)){brokenPack.write("x");brokenPack.close();}
+        report["portable_notes_roundtrip"]=ok&&!portable_notes::inspect(pack,target,{}).valid;
+        auto doc=edit->document();
+        bool detached=!photoFiles.empty()&&detachPhoto(doc,split,photoFiles.first())&&!hasImage(doc)&&QFileInfo::exists(photoFiles.first());
+        edit->undo();report["detach_image_undo"]=detached&&hasImage(doc);
+        if(!photoFiles.empty()){
+            auto name=photoFiles.first(),hold=name+".held";
+            auto moved=QFile::rename(name,hold);
+            auto incomplete=portable_notes::build({photoTest},fixture_notes_root);
+            report["portable_missing_asset"]=moved&&QFile::rename(hold,name)&&!incomplete.valid&&incomplete.missing==1;
+            QTextDocument repeated;QTextCursor c(&repeated),from(doc);
+            from.setPosition(split);from.setPosition(split+1,QTextCursor::KeepAnchor);
+            auto image=from.charFormat().toImageFormat();
+            c.insertImage(image);c.insertText(" / ");c.insertImage(image);
+            auto twice=repeated.toPlainText();
+            bool single=detachPhoto(&repeated,4,name)&&repeated.toPlainText().count(QChar::ObjectReplacementCharacter)==1;
+            repeated.undo();
+            report["detach_only_one_occurrence"]=single&&repeated.toPlainText()==twice&&QFileInfo::exists(name);
+        }
+    }
     // Simulate an interrupted save and an independent disk edit.
     edit->appendPlainText("draft-image-marker");
     auto snapOk=draft(photoTest,edit->document(),"media conflict")&&write(photoTest,"other content");

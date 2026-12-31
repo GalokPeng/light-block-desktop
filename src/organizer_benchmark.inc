@@ -50,8 +50,8 @@ static bool measure_motion(HWND window) {
         place(shelf.target,&work);
         if(visible)ShowWindow(window,SW_SHOWNOACTIVATE);
         pump(80);
-        std::vector<double> gaps,cost;
-        int transitions=0;
+        std::vector<double> gaps,cost,upload,paintCost;
+        int transitions=0;shelf.reused_pixels=shelf.submitted_pixels=0;
         log_line(L"Organizer bench mode=%s dpi=%u width=%d",visible?L"visible":L"hidden",shelf.dpi,width(work));
         for(int i=0;i<8;++i){
             bool open=i%2==0;
@@ -70,7 +70,7 @@ static bool measure_motion(HWND window) {
                 double portion=double(frame.height-base_height())/(height-base_height());
                 if(portion<=0||portion>=.98)continue;
                 if(last>0)gaps.push_back(frame.finish-last);
-                cost.push_back(frame.cost);
+                cost.push_back(frame.cost);upload.push_back(frame.upload);paintCost.push_back(frame.cost-frame.upload);
                 last=frame.finish;
             }
             transitions+=int(frames.size());
@@ -81,6 +81,8 @@ static bool measure_motion(HWND window) {
             return values[size_t(std::ceil(values.size()*.95))-1];
         };
         int late=int(std::count_if(gaps.begin(),gaps.end(),[](double g){return g>25;}));
+        log_line(L"Organizer motion paint_p95=%.2f upload_p95=%.2f",p95(paintCost),p95(upload));
+        log_line(L"Organizer motion reused=%llu painted=%llu",static_cast<unsigned long long>(shelf.reused_pixels),static_cast<unsigned long long>(shelf.submitted_pixels));
         log_line(L"Organizer motion 1000+ entries, 144 DPI, height=%d transitions=8 presents=%d active_gaps=%d p95_gap=%.2f ms p95_render=%.2f ms over25=%d",height,transitions,int(gaps.size()),p95(gaps),p95(cost),late);
     }
     return true;

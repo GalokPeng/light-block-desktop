@@ -13,6 +13,7 @@ inline bool excluded(std::wstring const& path){return matches(path,text("exclude
 bool history_paused();
 bool clipboard_allowed(HWND source);
 void rotate(bool reset=false,bool force=false);
+void manual_wallpaper();
 bool stop_rotation();
 bool tests();
 }

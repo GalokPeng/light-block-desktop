@@ -40,26 +40,31 @@ inline uint32_t composite(uint32_t background,uint32_t black,uint32_t white,BYTE
     return result;
 }
 class Buffer {
-    HDC dc_{};HBITMAP bitmap_{};HGDIOBJ old_{};uint32_t* pixels_{};int width_{},height_{};
+    HDC dc_{};HBITMAP bitmap_{};HGDIOBJ old_{};uint32_t* pixels_{};int width_{},height_{},origin_{};
 public:
     Buffer()=default;Buffer(Buffer const&)=delete;Buffer& operator=(Buffer const&)=delete;
     ~Buffer(){clear();}
-    void clear(){if(dc_&&old_)SelectObject(dc_,old_);if(bitmap_)DeleteObject(bitmap_);if(dc_)DeleteDC(dc_);dc_=nullptr;bitmap_=nullptr;old_=nullptr;pixels_=nullptr;width_=height_=0;}
-    bool reserve(int w,int h){
-        if(w<=0||h<=0||w>16384||h>16384)return false;
-        if(dc_&&w<=width_&&h<=height_)return true;
+    void clear(){if(dc_&&old_)SelectObject(dc_,old_);if(bitmap_)DeleteObject(bitmap_);if(dc_)DeleteDC(dc_);dc_=nullptr;bitmap_=nullptr;old_=nullptr;pixels_=nullptr;width_=height_=origin_=0;}
+    // Present a moving viewport over a single DIB. The organizer keeps rows
+    // fixed in memory while its animated header changes the visible origin.
+    bool reserve(int w,int h,int origin=0){
+        if(w<=0||h<=0||w>16384||origin<0||origin>16384||h>16384-origin)return false;
+        h+=origin;
+        if(dc_&&w<=width_&&h<=height_){origin_=origin;return true;}
         int nw=(w+127)/128*128,nh=(h+127)/128*128;
         // Reuse the surface during animation; allocation happens only on growth.
         HDC dc=CreateCompatibleDC(nullptr);if(!dc)return false;
         BITMAPINFO info{};info.bmiHeader={sizeof(BITMAPINFOHEADER),nw,-nh,1,32,BI_RGB,0,0,0,0,0};void* bits=nullptr;
         HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-        if(!bitmap){DeleteDC(dc);return false;}clear();dc_=dc;bitmap_=bitmap;pixels_=static_cast<uint32_t*>(bits);width_=nw;height_=nh;old_=SelectObject(dc_,bitmap_);return true;
+        if(!bitmap){DeleteDC(dc);return false;}clear();dc_=dc;bitmap_=bitmap;pixels_=static_cast<uint32_t*>(bits);width_=nw;height_=nh;origin_=origin;old_=SelectObject(dc_,bitmap_);return true;
     }
-    HDC dc()const{return dc_;}uint32_t* pixels()const{return pixels_;}int stride()const{return width_;}
+    HDC dc()const{return dc_;}uint32_t* pixels()const{return pixels_?pixels_+size_t(origin_)*width_:nullptr;}
+    uint32_t* storage()const{return pixels_;}int origin()const{return origin_;}
+    int stride()const{return width_;}
     void trim(int w,int h){if(dc_&&(width_>(w+127)/128*128||height_>(h+127)/128*128)){clear();reserve(w,h);}}
     bool present(HWND window,int w,int h,BYTE opacity,float radius,bool opaque=true,RECT const* dirty=nullptr,POINT* destination=nullptr){
-        if(!dc_||w>width_||h>height_)return false;GdiFlush();mask(pixels_,width_,w,h,radius,opaque,dirty);
-        POINT source{};SIZE size{w,h};BLENDFUNCTION blend{AC_SRC_OVER,0,opacity,AC_SRC_ALPHA};
+        if(!dc_||w>width_||h>height_-origin_)return false;GdiFlush();mask(pixels(),width_,w,h,radius,opaque,dirty);
+        POINT source{0,origin_};SIZE size{w,h};BLENDFUNCTION blend{AC_SRC_OVER,0,opacity,AC_SRC_ALPHA};
         if(dirty){
             UPDATELAYEREDWINDOWINFO info{sizeof info};
             info.psize=&size;info.pptDst=destination;info.hdcSrc=dc_;info.pptSrc=&source;info.pblend=&blend;

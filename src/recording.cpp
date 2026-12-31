@@ -20,6 +20,11 @@ namespace {
 struct Edits { RECT crop{};std::filesystem::path overlay; };
 struct MediaInfo { int width{},height{};int64_t duration{};double fps{24};bool audio{}; };
 struct EditSnapshot {RECT crop{};std::vector<capture::Annotation> items;};
+struct Chapter {
+    int64_t ms{};
+    std::wstring title;
+    bool operator==(Chapter const&)const=default;
+};
 struct Checkpoint {
     std::filesystem::path source;
     int source_width{},source_height{};
@@ -28,8 +33,11 @@ struct Checkpoint {
     std::vector<capture::Annotation> annotations;
     int choice_format{},choice_resolution{},choice_fps{},choice_quality{};
     bool choice_gif_fast{};
+    std::vector<Chapter> markers;
 };
 struct Session {
+    std::vector<Chapter> markers;
+    int mark_key{};bool mark_registered{};
     std::shared_ptr<Checkpoint> last_checkpoint;
     std::future<bool> autosave;
     ULONGLONG next_check{},last_write{};
@@ -80,10 +88,10 @@ static void checkpoint(Session& v,ULONGLONG now){
        EqualRect(&v.edits.crop,&p->edits.crop)&&v.choice_format==p->choice_format&&
        v.choice_resolution==p->choice_resolution&&v.choice_fps==p->choice_fps&&
        v.choice_quality==p->choice_quality&&v.choice_gif_fast==p->choice_gif_fast&&
-       v.annotations==p->annotations)return;
+       v.markers==p->markers&&v.annotations==p->annotations)return;
     try{
         auto next=std::make_shared<Checkpoint>(Checkpoint{v.source,v.source_width,v.source_height,
-            v.range,v.edits,v.annotations,v.choice_format,v.choice_resolution,v.choice_fps,v.choice_quality,v.choice_gif_fast});
+            v.range,v.edits,v.annotations,v.choice_format,v.choice_resolution,v.choice_fps,v.choice_quality,v.choice_gif_fast,v.markers});
         v.autosave=std::async(std::launch::async,[next]{return drafts::transfer(*next,false);});
         v.last_checkpoint=std::move(next);v.last_write=now;
     }catch(...){v.next_check=now+10000;log_line(L"Could not start recording checkpoint");}
@@ -112,7 +120,9 @@ void begin_preview_fallback(Session &state);
 void request_play(Session& state);
 Player& preview_player(Session const& state){if(auto player=player_result_state(state.host))return *player;static Player empty;return empty;}
 bool owns_player(Session const& state) { return state.host&&player_result_state(state.host)!=nullptr; }
-void release_stop_hotkey(Session &state) { if(state.stop_hotkey){configure_tool_hotkeys(g_app.settings.hotkeys_enabled!=0,false);state.stop_hotkey=false;} }
+void release_stop_hotkey(Session &state) {
+    if(state.mark_registered){UnregisterHotKey(state.frame,48);state.mark_registered=false;}
+    if(state.stop_hotkey){configure_tool_hotkeys(g_app.settings.hotkeys_enabled!=0,false);state.stop_hotkey=false;} }
 void set_status(Session &state,wchar_t const* text) { state.message=text?text:L"";if(state.label) SetWindowTextW(state.label,text); }
 bool valid_recording_size(RECT region){auto width=int64_t(region.right)-region.left,height=int64_t(region.bottom)-region.top;return width>=2&&height>=2&&width*height<=32*1024*1024;}
 bool monitor_unchanged(HMONITOR monitor,RECT bounds,decltype(&GetMonitorInfoW) query=&GetMonitorInfoW){MONITORINFO current{sizeof current};return monitor&&query(monitor,&current)&&EqualRect(&current.rcMonitor,&bounds);}
@@ -164,6 +174,12 @@ int64_t recording_elapsed(Session const& state,ULONGLONG now) {
     const auto start=state.started_at.load();
     return start&&now>=start?int64_t(now-start)+state.completed_us/1000:-1;
 }
+bool add_marker(Session& state,int64_t ms){
+    if(ms<0||ms>86400000||state.markers.size()>=LB_MARKERS)return false;
+    auto pos=std::lower_bound(state.markers.begin(),state.markers.end(),ms,[](auto const& m,int64_t n){return m.ms<n;});
+    if(pos!=state.markers.end()&&pos->ms==ms)return false;
+    state.markers.insert(pos,{ms,{}});return true;
+}
 UiRecordingState ui_state(Session const& state) {
     UiRecordingState out{};out.phase=state.phase;out.english=g_app.english;out.paused=!owns_player(state)||preview_player(state).paused;out.stopping=state.stopping;out.stop_hotkey=state.stop_hotkey;
     out.capture_rate=state.settings.record_capture_fps?state.settings.record_capture_fps:24;
@@ -179,10 +195,27 @@ UiRecordingState ui_state(Session const& state) {
     out.frames=state.range.frames;out.first=state.range.first;out.last=state.range.last;out.position=state.range.position;
     auto duration=state.range.milliseconds(state.range.last)-state.range.milliseconds(state.range.first);
     out.progress_percent=int(std::clamp<int64_t>(state.progress.load()/10/std::max<int64_t>(1,duration),0,99));
+    out.can_mark=state.phase==1||(state.phase==3&&state.draft);out.mark_key=state.mark_key;out.mark_registered=state.mark_registered;
+    if(state.phase==3||state.phase==1){
+        for(auto const& m:state.markers){
+            if(out.mark_count>=LB_MARKERS)break;
+            out.mark_ms[out.mark_count]=m.ms;
+            StringCchCopyW(out.mark_names[out.mark_count++],32,m.title.c_str());
+        }
+    }
     StringCchCopyW(out.status,240,state.message.c_str());return out;
 }
 void ui_command(void* context,UiRecordingCommand const* command) {
     auto owner=find_session(static_cast<Session*>(context));if(!command||!owner||owner->close_requested)return;auto &state=*owner;
+    if(command->action==43&&state.phase==0){
+        state.mark_key=std::clamp(command->value,0,3);update_controls(state);return;
+    }
+    if(command->action==44||command->action==45){
+        if(state.phase!=3||command->value<0||size_t(command->value)>=state.markers.size())return;
+        if(command->action==44)state.markers[command->value].title.assign(command->name,wcsnlen(command->name,31));
+        else state.markers.erase(state.markers.begin()+command->value);
+        update_controls(state);return;
+    }
     if(command->action==37||command->action==38){
         if(state.phase!=0||state.paused_input)return;
         if(command->action==37){
@@ -599,6 +632,11 @@ void recording_command(Session &state,int action) {
     if(state.close_requested) return;
     auto identity=&state;auto began=state.began;
     switch(action) {
+    case 46:
+        if(state.phase==1&&!state.stopping&&!state.paused_input)
+            add_marker(state,recording_elapsed(state,GetTickCount64()));
+        else if(state.phase==3&&state.draft)add_marker(state,state.range.milliseconds(state.range.position));
+        update_controls(state);break;
     case 39:
         if(state.phase!=1||state.stopping||state.joining)break;
         if(state.paused_input){
@@ -718,7 +756,7 @@ LRESULT CALLBACK frame_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     case WM_CLOSE:state->close_requested=true;*state->audio_stop=true;state->control.cancel=true;SetTimer(g_app.window,18,100,nullptr);return 0;
     case WM_KEYDOWN:{bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0;int action=wp==VK_ESCAPE?9:wp==VK_SPACE?6:ctrl&&wp=='S'?7:ctrl&&wp=='C'?8:ctrl&&wp=='Z'?33:ctrl&&wp=='Y'?34:0;if(action)recording_command(*state,action);return 0;}
     case WM_APP+84:recording_command(*state,int(wp));return 0;
-    case WM_HOTKEY:if(wp==1&&state->phase==1) recording_command(*state,1);return 0;
+    case WM_HOTKEY:if(wp==48&&state->mark_registered&&state->phase==1)recording_command(*state,46);else if(wp==1&&state->phase==1) recording_command(*state,1);return 0;
     }return DefWindowProcW(window,message,wp,lp);
 }
 void close_windows(Session &state) {
@@ -767,6 +805,10 @@ void prepare_encoder(Session& current){
 }
 void begin_recording(Session& current){
     if(current.phase!=0)return;if(!monitor_unchanged(current.monitor,current.monitor_bounds)){set_status(current,tr(L"显示器布局已变化，请关闭并重新框选录制区域。",L"The display layout changed. Close this selection and select a recording region again."));update_controls(current);return;}current.phase=1;current.began=GetTickCount64();current.encoder_probe.cancel=true;*current.audio_stop=false;current.audio_merging=false;
+    if(!current.mark_registered&&current.mark_key!=3&&g_app.settings.hotkeys_enabled){
+        UINT key=current.mark_key==1?VK_F8:current.mark_key==2?VK_F9:'M';
+        current.mark_registered=RegisterHotKey(current.frame,48,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,key)!=FALSE;
+    }
     configure_tool_hotkeys(g_app.settings.hotkeys_enabled!=0,true);current.stop_hotkey=tool_hotkey_registered(11);
     int fps=std::clamp(current.settings.record_capture_fps?current.settings.record_capture_fps:24,5,60);
     update_controls(current);protect_recording_controls(current);
@@ -1295,6 +1337,8 @@ bool export_test(std::wstring const& directory) {
         Session saved;saved.source=source;saved.source_width=800;saved.source_height=450;saved.range.reset(1000,24);
         saved.range.first=4;saved.range.last=19;saved.range.position=10;saved.edits.crop={10,12,600,300};
         capture::Annotation a;a.tool=capture::Tool::text;a.style.bold=true;a.text=L"继续编辑";a.points={{30,50}};saved.annotations={a};
+        if(add_marker(saved,-1)||!add_marker(saved,600)||!add_marker(saved,125)||add_marker(saved,125))return false;
+        saved.markers.front().title=L"开头";
         saved.draft=true;saved.phase=3;checkpoint(saved,1000);
         if(!saved.autosave.valid())return false;
         saved.autosave.wait();checkpoint(saved,2600);
@@ -1304,7 +1348,7 @@ bool export_test(std::wstring const& directory) {
         if(!saved.autosave.valid())return false;
         saved.autosave.wait();checkpoint(saved,5900);
         Session recovered;recovered.source=source;recovered.source_width=800;recovered.source_height=450;recovered.range.reset(1000,24);
-        if(!drafts::transfer(recovered,true)||recovered.range.first!=5||recovered.range.position!=11||recovered.annotations!=saved.annotations)return false;
+        if(!drafts::transfer(recovered,true)||recovered.markers!=saved.markers||recovered.range.first!=5||recovered.range.position!=11||recovered.annotations!=saved.annotations)return false;
         saved.range.first=4;saved.range.position=10;
         // Exercise the same asynchronous close path as an actual preview.
         if(session||!results.empty())return false;
